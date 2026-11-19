@@ -39,6 +39,7 @@ pub use provider_registry::{
     supported_providers, ProtocolFamily, ProviderMetadata, ProviderProfile,
 };
 pub use providers::responses::{ResponsesContinuation, ResponsesState};
+pub use providers::supports_reasoning_option;
 pub use providers::{OpenAiCompatibleProvider, OpenAiCompatibleProviderConfig, ReasoningDialect};
 pub use rate_limit::{apply_global_settings, global_settings, RateLimitSection, RateLimitSettings};
 pub use resolver::{resolve_config, ResolveError, ResolveInput, ResolvedConfig};

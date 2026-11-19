@@ -16,6 +16,8 @@ async fn controlled_open_requires_a_bound_backend() {
         api_key_env: None,
         api_key_file: Some(credential.clone()),
         context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
     };
 
     let manager = Arc::new(BackendManager::new_controlled());
@@ -185,6 +187,8 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
     };
     let mut sessions = Vec::new();
     for id in ["restored-a", "restored-b"] {

@@ -21,7 +21,7 @@ use agent_contracts::tool::ToolRegistry;
 use agent_contracts::{LlmProvider, LoopEventSink, ProviderCapabilities};
 use agent_types::context::{FeatureFlags, TokenBudgetConfig};
 use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
-use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
+use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
 use llm_client::{LlmProviderWrapper, ResponsesContinuation, ResponsesState};
@@ -63,6 +63,9 @@ pub struct ControlledModelProfile {
     pub api_key_env: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub context_window: Option<u32>,
+    #[serde(default)]
+    pub default_reasoning: ReasoningEffort,
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
 impl ControlledModelProfile {
@@ -82,7 +85,26 @@ impl ControlledModelProfile {
             self.context_window.unwrap_or(32_768) >= 4096,
             "profile context window must be at least 4096"
         );
+        let options = self.reasoning_options();
+        anyhow::ensure!(
+            options.contains(&self.default_reasoning)
+                && options.iter().enumerate().all(|(index, effort)| {
+                    !options[..index].contains(effort)
+                        && llm_client::supports_reasoning_option(
+                            &self.provider,
+                            &self.model,
+                            *effort,
+                        )
+                }),
+            "invalid model reasoning options"
+        );
         Ok(())
+    }
+
+    pub fn reasoning_options(&self) -> &[ReasoningEffort] {
+        self.reasoning_efforts
+            .as_deref()
+            .unwrap_or(&[ReasoningEffort::Default])
     }
 
     async fn read_credential(&self) -> anyhow::Result<String> {
@@ -718,6 +740,7 @@ impl ControlledSession {
         &self,
         text: String,
         tools: Vec<String>,
+        reasoning: ReasoningEffort,
         events: Arc<dyn LoopEventSink>,
         cancel: CancellationToken,
     ) -> (
@@ -729,10 +752,12 @@ impl ControlledSession {
             self.resolver.tools.clone(),
             Some(&tools.into_iter().collect()),
         ));
+        let mut request = self.entry.clone().into_turn_request(text);
+        request.reasoning_effort = Some(reasoning);
         let result = self
             .service
             .run_turn_with_interaction(
-                self.entry.clone().into_turn_request(text),
+                request,
                 Some(events),
                 None,
                 None,

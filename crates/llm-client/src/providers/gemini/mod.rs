@@ -9,7 +9,7 @@ use agent_types::{
     AssistantMessage, LlmRequest, LlmResponse, StopReason, StreamChunk, ToolUseBlock,
 };
 
-mod convert;
+pub(super) mod convert;
 mod types;
 
 use convert::{

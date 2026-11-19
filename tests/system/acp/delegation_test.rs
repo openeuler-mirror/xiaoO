@@ -1809,3 +1809,137 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
     model.await.unwrap();
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn model_and_reasoning_are_frozen_per_turn_and_import_resets_reasoning() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, pending) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "scripted");
+        assert!(request.get("reasoning_effort").is_none());
+        reply(&mut socket, "scripted", "original", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "switched");
+        assert_eq!(request["reasoning_effort"], "xhigh");
+        started.send(()).unwrap();
+        proceed.await.unwrap();
+        reply(&mut socket, "switched", "changed", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "switched");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["role"] == "assistant" && message["content"] == "changed" }));
+        socket
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut fixture = Fixture::configured(&endpoint, "ask", json!({}), |config| {
+        config.replace(
+            "[models.other]\nprovider = \"openai\"\nmodel = \"scripted\"",
+            "[models.other]\nprovider = \"openai\"\nmodel = \"switched\"\nreasoning_efforts = [\"high\", \"max\"]\ndefault_reasoning = \"high\""
+        ).replace("ACP_TEST_OTHER_KEY", "ACP_TEST_KEY")
+    }).await;
+    fixture.prompt(40).await;
+    let reply = finish_fixture_prompt(&mut fixture, 40).await;
+    let turn = "org.openeuler.xiaoo/turn";
+    assert_eq!(
+        reply["result"]["_meta"][turn],
+        json!({"modelProfile":"mock","reasoning":"default"})
+    );
+
+    let select = "session/set_config_option";
+    let option = |session: &Value, id: &str, value: &str| {
+        json!({
+            "sessionId":session,"configId":id,"value":value
+        })
+    };
+    let switched = fixture
+        .agent
+        .request(41, select, option(&fixture.session, "model", "other"))
+        .await;
+    assert_eq!(
+        switched["result"]["configOptions"][1]["currentValue"],
+        "high"
+    );
+    let invalid = fixture
+        .agent
+        .request(42, select, option(&fixture.session, "reasoning", "off"))
+        .await;
+    assert_eq!(
+        invalid["error"]["message"],
+        "reasoning option is unavailable for this model"
+    );
+    let selected = fixture
+        .agent
+        .request(43, select, option(&fixture.session, "reasoning", "max"))
+        .await;
+    assert_eq!(
+        selected["result"]["configOptions"][1]["currentValue"],
+        "max"
+    );
+    fixture.prompt(44).await;
+    tokio::time::timeout(DEADLINE, pending)
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, value) in [("model", "mock"), ("reasoning", "high")] {
+        let busy = fixture
+            .agent
+            .request(45, select, option(&fixture.session, id, value))
+            .await;
+        assert_eq!(busy["error"]["message"], "session is busy");
+    }
+    release.send(()).unwrap();
+    let reply = finish_fixture_prompt(&mut fixture, 44).await;
+    assert_eq!(
+        reply["result"]["_meta"][turn],
+        json!({"modelProfile":"other","reasoning":"max"})
+    );
+    let export = portable_export(&mut fixture, 46).await;
+    let state = &export["result"]["state"];
+    assert_eq!(state["modelProfile"], "other");
+    assert!(state.get("reasoning").is_none());
+
+    let imported = fixture
+        .agent
+        .request(
+            47,
+            "_org.openeuler.xiaoo/session/import",
+            json!({
+                "cwd":fixture.host,"mcpServers":[],"state":state
+            }),
+        )
+        .await;
+    assert_eq!(
+        imported["result"]["configOptions"][1]["currentValue"],
+        "high"
+    );
+    fixture.session = imported["result"]["sessionId"].clone();
+    fixture.prompt(48).await;
+    let failed = finish_fixture_prompt(&mut fixture, 48).await;
+    assert_eq!(failed["error"]["message"], "prompt failed");
+    assert_eq!(
+        failed["error"]["data"]["turn"],
+        json!({"modelProfile":"other","reasoning":"high"})
+    );
+    fixture.close().await;
+    model.await.unwrap();
+}

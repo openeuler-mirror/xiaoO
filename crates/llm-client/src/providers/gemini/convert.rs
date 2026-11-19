@@ -193,7 +193,7 @@ pub(crate) fn build_gemini_request_body(request: &LlmRequest, model: &str) -> Ge
 /// request. Only models whitelisted by [`supports_disabling_thinking`]
 /// send the zero budget; anything unrecognized stays on the safe side
 /// and omits.
-fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<i32> {
+pub(crate) fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<i32> {
     match effort {
         ReasoningEffort::Default => None,
         ReasoningEffort::Off => supports_disabling_thinking(model).then_some(0),

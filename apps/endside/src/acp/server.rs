@@ -23,7 +23,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 use xiaoo_api::{
-    chat::AgentId,
+    chat::{AgentId, ReasoningEffort},
     events::{LoopEndSummary, LoopEventSink, ToolResultEvent},
 };
 use xiaoo_shared::gateway::{
@@ -46,6 +46,7 @@ use crate::build_identity::{COMMIT, VERSION};
 const PROFILE_META: &str = "org.openeuler.xiaoo/acp";
 const BUILD_META: &str = "org.openeuler.xiaoo/build";
 const USAGE_META: &str = "org.openeuler.xiaoo/usage";
+const TURN_META: &str = "org.openeuler.xiaoo/turn";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPDATE_BUFFER: usize = 256;
 
@@ -76,6 +77,7 @@ struct Session {
 
 struct SessionState {
     profile: String,
+    reasoning: ReasoningEffort,
     interaction: bool,
     history: History,
     export_blocked: bool,
@@ -197,7 +199,12 @@ impl Server {
                 .is_some_and(|caps| caps.form.is_some())
     }
 
-    fn options(&self, profile: &str, interaction: bool) -> Vec<acp::SessionConfigOption> {
+    fn options(
+        &self,
+        profile: &str,
+        reasoning: ReasoningEffort,
+        interaction: bool,
+    ) -> Vec<acp::SessionConfigOption> {
         let values = self
             .config
             .models
@@ -209,6 +216,15 @@ impl Server {
                 acp::SessionConfigOption::select("model", "Model", profile.to_string(), values)
                     .category(acp::SessionConfigOptionCategory::Model),
             ];
+        let efforts = self.config.models[profile]
+            .reasoning_options()
+            .iter()
+            .map(|effort| acp::SessionConfigSelectOption::new(effort.as_str(), effort.as_str()))
+            .collect::<Vec<_>>();
+        options.push(
+            acp::SessionConfigOption::select("reasoning", "Reasoning", reasoning.as_str(), efforts)
+                .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+        );
         if self.interaction_capable() {
             let values = vec![
                 acp::SessionConfigSelectOption::new("unattended", "Unattended"),
@@ -383,6 +399,7 @@ impl Server {
                 role_profile: role_profile.map(str::to_owned),
                 state: Mutex::new(SessionState {
                     profile: profile.to_owned(),
+                    reasoning: configured.default_reasoning,
                     interaction: false,
                     history,
                     export_blocked: false,
@@ -391,7 +408,13 @@ impl Server {
                 }),
             }),
         );
-        Ok(acp::NewSessionResponse::new(id).config_options(self.options(profile, false)))
+        Ok(
+            acp::NewSessionResponse::new(id).config_options(self.options(
+                profile,
+                configured.default_reasoning,
+                false,
+            )),
+        )
     }
 
     async fn export_session(&self, request: ExportRequest) -> Result<Value, Error> {
@@ -476,8 +499,11 @@ impl Server {
                 ))
                 .map_err(|_| Error::new(-32000, "history replay could not be delivered"))?;
         }
-        Ok(acp::LoadSessionResponse::new()
-            .config_options(self.options(&state.profile, state.interaction)))
+        Ok(acp::LoadSessionResponse::new().config_options(self.options(
+            &state.profile,
+            state.reasoning,
+            state.interaction,
+        )))
     }
 
     async fn set_config_option(
@@ -491,37 +517,53 @@ impl Server {
             .value
             .as_value_id()
             .ok_or_else(|| invalid("config option requires a selection identifier"))?;
-        if request.config_id.to_string() == "interaction" {
-            if !self.interaction_capable() {
-                return Err(invalid("interactive elicitation is not authorized"));
+        let value = value.to_string();
+        match request.config_id.to_string().as_str() {
+            "interaction" => {
+                if !self.interaction_capable() {
+                    return Err(invalid("interactive elicitation is not authorized"));
+                }
+                state.interaction = match value.as_str() {
+                    "unattended" => false,
+                    "interactive" => true,
+                    _ => return Err(invalid("unknown interaction mode")),
+                };
             }
-            state.interaction = match value.to_string().as_str() {
-                "unattended" => false,
-                "interactive" => true,
-                _ => return Err(invalid("unknown interaction mode")),
-            };
-            return Ok(acp::SetSessionConfigOptionResponse::new(
-                self.options(&state.profile, state.interaction),
-            ));
+            "reasoning" => {
+                let effort = value
+                    .parse::<ReasoningEffort>()
+                    .map_err(|_| invalid("unknown reasoning option"))?;
+                if !self.config.models[&state.profile]
+                    .reasoning_options()
+                    .contains(&effort)
+                {
+                    return Err(invalid("reasoning option is unavailable for this model"));
+                }
+                state.reasoning = effort;
+            }
+            "model" => {
+                let configured = self
+                    .config
+                    .models
+                    .get(&value)
+                    .ok_or_else(|| invalid("unknown model profile"))?;
+                session
+                    .runtime
+                    .select_model(configured)
+                    .await
+                    .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
+                if state.profile != value {
+                    state.reasoning = configured.default_reasoning;
+                }
+                state.profile = value;
+            }
+            _ => return Err(invalid("unknown session option")),
         }
-        if request.config_id.to_string() != "model" {
-            return Err(invalid("unknown session option"));
-        }
-        let profile = value.to_string();
-        let configured = self
-            .config
-            .models
-            .get(&profile)
-            .ok_or_else(|| invalid("unknown model profile"))?;
-        session
-            .runtime
-            .select_model(configured)
-            .await
-            .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
-        state.profile = profile;
-        Ok(acp::SetSessionConfigOptionResponse::new(
-            self.options(&state.profile, state.interaction),
-        ))
+        Ok(acp::SetSessionConfigOptionResponse::new(self.options(
+            &state.profile,
+            state.reasoning,
+            state.interaction,
+        )))
     }
 
     async fn prompt(
@@ -577,9 +619,14 @@ impl Server {
         let cancel = self.disconnect.child_token();
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
-        let task_tools = tools.clone();
-        let interaction = state.interaction;
+        let settings = PromptSettings {
+            tools: tools.clone(),
+            interaction: state.interaction,
+            profile: state.profile.clone(),
+            reasoning: state.reasoning,
+        };
         let task = tokio::spawn(async move {
+            let turn_meta = settings.metadata();
             let mut capture = PromptCapture {
                 history,
                 changed_workspace: false,
@@ -587,8 +634,7 @@ impl Server {
             let mut result = run_prompt(
                 &task_session,
                 text,
-                task_tools,
-                interaction,
+                settings,
                 task_cancel,
                 &request.session_id,
                 &connection,
@@ -605,7 +651,8 @@ impl Server {
                 state.export_blocked |= capture.changed_workspace;
                 if task_session.runtime.rollback(boundary).await.is_err() {
                     state.export_blocked = true;
-                    result = Err(Error::new(-32000, "prompt state could not be rolled back"));
+                    result = Err(Error::new(-32000, "prompt state could not be rolled back")
+                        .data(json!({"turn": turn_meta})));
                 }
             }
             // Serialize terminal response and idle admission for this session.
@@ -841,11 +888,23 @@ struct PromptCapture {
     changed_workspace: bool,
 }
 
+struct PromptSettings {
+    tools: Vec<String>,
+    interaction: bool,
+    profile: String,
+    reasoning: ReasoningEffort,
+}
+
+impl PromptSettings {
+    fn metadata(&self) -> Value {
+        json!({"modelProfile": self.profile, "reasoning": self.reasoning})
+    }
+}
+
 async fn run_prompt(
     session: &Session,
     text: String,
-    tools: Vec<String>,
-    interaction: bool,
+    settings: PromptSettings,
     cancel: CancellationToken,
     id: &acp::SessionId,
     connection: &ConnectionTo<Client>,
@@ -862,10 +921,17 @@ async fn run_prompt(
         text: SyncMutex::default(),
         reasoning: SyncMutex::default(),
     });
+    let turn_meta = settings.metadata();
     if let Some(delegation) = &session.delegation {
-        delegation.start(cancel.clone(), updates.clone(), interaction);
+        delegation.start(cancel.clone(), updates.clone(), settings.interaction);
     }
-    let turn = session.runtime.prompt(text, tools, output, cancel.clone());
+    let turn = session.runtime.prompt(
+        text,
+        settings.tools,
+        settings.reasoning,
+        output,
+        cancel.clone(),
+    );
     tokio::pin!(turn);
 
     let mut history_error = None;
@@ -899,6 +965,7 @@ async fn run_prompt(
         emit(update);
     }
     let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
+    let error_data = || json!({"usage": usage, "turn": turn_meta});
     if let Some(delegation) = &session.delegation {
         let (outcome, changed_workspace) = delegation.settle().await;
         capture.changed_workspace = changed_workspace;
@@ -911,16 +978,15 @@ async fn run_prompt(
             DelegationOutcome::Uncertain => Some("operation_result_unknown"),
         };
         if let Some(message) = message {
-            return Err(Error::new(-32000, message).data(json!({"usage": usage})));
+            return Err(Error::new(-32000, message).data(error_data()));
         }
     }
     if let Some(error) = history_error {
-        return Err(Error::new(-32000, error.to_string()).data(json!({"usage": usage})));
+        return Err(Error::new(-32000, error.to_string()).data(error_data()));
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
         return Err(
-            Error::new(-32000, "prompt output could not be delivered in order")
-                .data(json!({"usage": usage})),
+            Error::new(-32000, "prompt output could not be delivered in order").data(error_data()),
         );
     }
     let reason = match result {
@@ -929,16 +995,18 @@ async fn run_prompt(
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
         Err(_) => {
-            return Err(Error::new(-32000, "prompt failed").data(json!({"usage": usage})));
+            return Err(Error::new(-32000, "prompt failed").data(error_data()));
         }
     };
     if reason != acp::StopReason::Cancelled {
         capture
             .history
             .ensure_complete()
-            .map_err(|error| Error::new(-32000, error.to_string()).data(json!({"usage": usage})))?;
+            .map_err(|error| Error::new(-32000, error.to_string()).data(error_data()))?;
     }
-    Ok(acp::PromptResponse::new(reason).meta(meta(USAGE_META, usage)))
+    let mut metadata = meta(USAGE_META, usage);
+    metadata.insert(TURN_META.into(), turn_meta);
+    Ok(acp::PromptResponse::new(reason).meta(metadata))
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {

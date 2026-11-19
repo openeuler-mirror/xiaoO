@@ -166,6 +166,13 @@ An empty list disables tools for that prompt. The tools-list extension
 reports the effective tools, role and turn limit, and accepts the same
 optional `allowedTools` parameter as an idle preview.
 
+Use `session/set_config_option` to select the model profile or reasoning
+level while the session is idle. Profiles can declare `reasoning_efforts`
+and `default_reasoning`. The prompt reports the selected values in
+`_meta["org.openeuler.xiaoo/turn"]`, or in `error.data.turn` for a failed
+turn. Export records the active model profile. An imported session starts
+with that profile's configured reasoning default.
+
 Set `provider = "openai-responses"` on a model profile to use the Responses
 endpoint. The same provider name is available in regular xiaoO model
 configuration. Set the API base to the gateway's versioned base URL or its
