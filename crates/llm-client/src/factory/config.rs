@@ -74,7 +74,10 @@ impl RequestHeadersConfig {
         if entries.is_empty() {
             return Ok(None);
         }
-        if protocol != Some(ProtocolFamily::OpenAiCompatible) {
+        if !matches!(
+            protocol,
+            Some(ProtocolFamily::OpenAiCompatible | ProtocolFamily::OpenAiResponses)
+        ) {
             return Err(LlmError::ConfigError(
                 "custom request headers require an OpenAI-compatible provider".into(),
             ));

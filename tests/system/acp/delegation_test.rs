@@ -95,6 +95,15 @@ struct Fixture {
 
 impl Fixture {
     async fn start(endpoint: &str, permission: &str, capabilities: Value) -> Self {
+        Self::configured(endpoint, permission, capabilities, |config| config).await
+    }
+
+    async fn configured(
+        endpoint: &str,
+        permission: &str,
+        capabilities: Value,
+        configure: impl FnOnce(String) -> String,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let host = root.path().join("workspace");
@@ -131,11 +140,11 @@ stdin = "none"
         let config = root.path().join("acp.toml");
         fs::write(
             &config,
-            format!(
+            configure(format!(
                 "default_model = \"mock\"\n[delegation]\npermission = \"{permission}\"\nexclusive_writer = true\n{}context_window = 65536\n{}",
                 profile("mock", "scripted", endpoint, "ACP_TEST_KEY"),
                 profile("other", "scripted", endpoint, "ACP_TEST_OTHER_KEY")
-            ),
+            )),
         )
         .unwrap();
         let mut agent = spawn_agent(&config, &host, &home);
@@ -1181,4 +1190,194 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
         .find(|message| message["role"] == "tool")
         .unwrap();
     assert_eq!(result["content"], saved_result["blocks"][0]["output"]);
+}
+
+#[tokio::test]
+async fn responses_restores_stateless_tool_continuation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (pending, started) = oneshot::channel();
+    let model = tokio::spawn(async move {
+        for phase in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (path, request) = read_request_with_path(&mut socket).await;
+            assert_eq!(path, "/v1/responses");
+            assert_eq!(request["store"], false);
+            assert_eq!(request["stream"], true);
+            let input = request["input"].as_array().unwrap();
+            if phase > 0 {
+                assert!(
+                    input.windows(3).any(|group| {
+                        group[0]["encrypted_content"] == "fixture-encrypted-reasoning"
+                            && group[1]["type"] == "function_call"
+                            && group[1]["call_id"] == "fixture-call"
+                            && group[2]["type"] == "function_call_output"
+                            && group[2]["call_id"] == "fixture-call"
+                    }),
+                    "{request}"
+                );
+            }
+            if phase == 3 {
+                pending.send(()).unwrap();
+                std::future::pending::<()>().await;
+                break;
+            }
+            let output = if phase == 0 {
+                json!([
+                    {"type":"reasoning", "id":"rs_fixture", "encrypted_content":"fixture-encrypted-reasoning", "summary":[]},
+                    {"type":"function_call", "call_id":"fixture-call", "name":"todo_write",
+                        "arguments":"{\"todos\":[{\"content\":\"finish\",\"status\":\"completed\"}]}"}
+                ])
+            } else {
+                json!([{"type":"message","content":[{"type":"output_text","text":"done"}]}])
+            };
+            let usage = if phase == 0 {
+                json!({"input_tokens":10,"output_tokens":5,"total_tokens":15})
+            } else {
+                Value::Null
+            };
+            let done = json!({"type":"response.completed", "response":{
+                "status":"completed", "output": output, "usage": usage
+            }});
+            send_sse(&mut socket, format!("data: {done}\n\n")).await;
+        }
+    });
+    let configure =
+        |config: String| config.replace("provider = \"openai\"", "provider = \"openai-responses\"");
+    let mut original = Fixture::configured(&endpoint, "ask", json!({}), configure).await;
+    original.prompt(4).await;
+    let boundary = finish_fixture_prompt(&mut original, 4).await;
+    assert_eq!(boundary["result"]["stopReason"], "end_turn", "{boundary}");
+    assert_eq!(boundary["result"]["_meta"][USAGE]["status"], "partial");
+    let state = portable_export(&mut original, 5).await["result"]["state"].clone();
+    assert_eq!(state["version"], 2);
+    let cwd = original.host.clone();
+
+    let mut restored = Fixture::configured(&endpoint, "ask", json!({}), configure).await;
+    let import_method = "_org.openeuler.xiaoo/session/import";
+    let mut changed = state.clone();
+    changed["messages"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|message| message["role"] != "tool" && message["role"] != "assistant");
+    let missing = restored
+        .agent
+        .request(
+            6,
+            import_method,
+            json!({
+                "cwd":cwd, "state":changed, "mcpServers":[]
+            }),
+        )
+        .await;
+    assert_eq!(missing["error"]["message"], "invalid portable context");
+    for (id, value, message) in [
+        (
+            7,
+            Value::from("Z".repeat(2 * 1024 * 1024)),
+            "invalid or unsupported portable state",
+        ),
+        (
+            8,
+            Value::from("isolated-test-token"),
+            "portable state contains a configured credential",
+        ),
+        (
+            15,
+            Value::from("different-opaque-reasoning"),
+            "session model or runtime could not be initialized",
+        ),
+    ] {
+        let mut changed = state.clone();
+        changed["responses"]["entries"][0]["items"][0]["encrypted_content"] = value;
+        let rejected = restored
+            .agent
+            .request(
+                id,
+                import_method,
+                json!({
+                    "cwd":cwd, "state":changed,"mcpServers":[]
+                }),
+            )
+            .await;
+        assert_eq!(rejected["error"]["message"], message);
+    }
+    let mut wrong_route = Fixture::configured(
+        &format!("{endpoint}/different"),
+        "ask",
+        json!({}),
+        configure,
+    )
+    .await;
+    let rejected = wrong_route
+        .agent
+        .request(
+            9,
+            import_method,
+            json!({
+                "cwd":cwd, "state":state,"mcpServers":[]
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "session model or runtime could not be initialized"
+    );
+    wrong_route.close().await;
+    let opened = restored
+        .agent
+        .request(
+            10,
+            import_method,
+            json!({
+                "cwd":cwd, "state":state,"mcpServers":[]
+            }),
+        )
+        .await;
+    let id = opened["result"]["sessionId"].clone();
+    assert!(id.is_string(), "{opened}");
+    assert_ne!(id, original.session);
+    restored.session = id;
+    assert_eq!(
+        portable_export(&mut restored, 11).await["result"]["state"],
+        state
+    );
+    restored.prompt(12).await;
+    let reply = finish_fixture_prompt(&mut restored, 12).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    assert_eq!(reply["result"]["_meta"][USAGE]["status"], "unavailable");
+    let stable = portable_export(&mut restored, 13).await;
+    restored.prompt(14).await;
+    tokio::time::timeout(DEADLINE, started)
+        .await
+        .unwrap()
+        .unwrap();
+    restored
+        .agent
+        .send(
+            None,
+            "session/cancel",
+            json!({"sessionId":restored.session}),
+        )
+        .await;
+    let cancelled = finish_fixture_prompt(&mut restored, 14).await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+    assert_eq!(portable_export(&mut restored, 13).await, stable);
+    restored.close().await;
+    original.close().await;
+    model.abort();
+}
+
+async fn finish_fixture_prompt(fixture: &mut Fixture, id: u32) -> Value {
+    loop {
+        let message = fixture.agent.next().await;
+        if message.get("method").is_none() {
+            assert_eq!(message["id"], id);
+            return message;
+        }
+        assert_eq!(message["method"], "session/update", "{message}");
+    }
 }

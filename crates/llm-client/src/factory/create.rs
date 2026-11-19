@@ -110,7 +110,20 @@ fn create_provider_by_protocol(
         redactor.headers(&request_headers);
         Some(Arc::new(redactor))
     };
+    let mut responses = None;
     let raw: Arc<dyn LlmProvider> = match protocol {
+        ProtocolFamily::OpenAiResponses => {
+            let key = api_key
+                .ok_or_else(|| LlmError::ConfigError("Responses API key required".into()))?;
+            let provider = crate::providers::responses::ResponsesProvider::new(
+                &api_base,
+                model,
+                key,
+                request_headers,
+            )?;
+            responses = Some(provider.state());
+            Arc::new(provider)
+        }
         ProtocolFamily::OpenAiCompatible => {
             let api_key = if profile.api_key_required {
                 api_key.ok_or_else(|| {
@@ -164,6 +177,7 @@ fn create_provider_by_protocol(
     );
     Ok(LlmProviderWrapper::new(gated, agent_id, runtime_view)
         .with_protocol(protocol)
+        .with_responses_state(responses)
         .with_trace_redactor(trace_redactor))
 }
 

@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolFamily {
     OpenAiCompatible,
+    OpenAiResponses,
     Anthropic,
     Gemini,
     Ollama,
@@ -15,6 +16,7 @@ impl ProtocolFamily {
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "openai" | "openai-compatible" => Some(Self::OpenAiCompatible),
+            "openai-responses" => Some(Self::OpenAiResponses),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "gemini" | "google" => Some(Self::Gemini),
             "ollama" => Some(Self::Ollama),
@@ -26,6 +28,7 @@ impl ProtocolFamily {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "openai",
+            Self::OpenAiResponses => "openai-responses",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
@@ -41,7 +44,7 @@ impl ProtocolFamily {
     /// window (dynamic probing is authoritative).
     pub fn static_context_window(&self) -> usize {
         match self {
-            Self::OpenAiCompatible | Self::Ollama | Self::Zhipu => 128_000,
+            Self::OpenAiCompatible | Self::OpenAiResponses | Self::Ollama | Self::Zhipu => 128_000,
             Self::Anthropic => 200_000,
             Self::Gemini => 1_000_000,
         }
@@ -414,6 +417,18 @@ const PROVIDER_SPECS: &[ProviderSpec] = &[
             api_key_required: true,
             supports_model_catalog: true,
             reasoning_dialect: ReasoningDialect::Zhipu,
+        },
+    },
+    ProviderSpec {
+        aliases: &["openai-responses"],
+        profile: ProviderProfile {
+            provider_name: "openai-responses",
+            display_name: "OpenAI Responses",
+            protocol_family: ProtocolFamily::OpenAiResponses,
+            default_base_url: Some("https://api.openai.com/v1"),
+            default_api_key_env: Some("OPENAI_API_KEY"),
+            api_key_required: true,
+            ..BASE_PROFILE
         },
     },
 ];

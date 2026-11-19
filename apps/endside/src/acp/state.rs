@@ -5,11 +5,12 @@ use agent_client_protocol::schema::v1 as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xiaoo_shared::gateway::controlled_state::{
-    PortableContext, PortableMessage, PortableTodo, PortableTodoStatus,
+    PortableContext, PortableMessage, PortableTodo, PortableTodoStatus, ResponsesContinuation,
 };
 
 pub const STATE_FORMAT: &str = "xiaoo-acp-conversation";
 pub const STATE_VERSION: u32 = 1;
+pub const RESPONSES_STATE_VERSION: u32 = 2;
 const STATE_BYTES: usize = 2 * 1024 * 1024;
 const HISTORY_BYTES: usize = 512 * 1024;
 const HISTORY_EVENTS: usize = 8192;
@@ -40,6 +41,8 @@ pub struct Conversation {
     pub messages: Vec<PortableMessage>,
     pub plan: Vec<PortableTodo>,
     pub history: Vec<HistoryEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<ResponsesContinuation>,
 }
 
 #[derive(Debug)]
@@ -54,7 +57,12 @@ impl Conversation {
         check_size(raw)?;
         let state = Self::deserialize(raw)?;
         anyhow::ensure!(
-            state.format == STATE_FORMAT && state.version == STATE_VERSION,
+            state.format == STATE_FORMAT
+                && match state.version {
+                    STATE_VERSION => state.responses.is_none(),
+                    RESPONSES_STATE_VERSION => state.responses.is_some(),
+                    _ => false,
+                },
             "unsupported portable state format or version"
         );
         Ok(state)
@@ -70,11 +78,16 @@ impl Conversation {
             .map_err(|_| EncodeError::IncompleteHistory)?;
         let raw = serde_json::to_value(Self {
             format: STATE_FORMAT.into(),
-            version: STATE_VERSION,
+            version: if context.responses.is_some() {
+                RESPONSES_STATE_VERSION
+            } else {
+                STATE_VERSION
+            },
             model_profile: profile.into(),
             messages: context.messages,
             plan: context.plan,
             history: history.events.clone(),
+            responses: context.responses,
         })
         .map_err(|_| EncodeError::Serialization)?;
         check_size(&raw).map_err(|_| EncodeError::SizeLimit)?;

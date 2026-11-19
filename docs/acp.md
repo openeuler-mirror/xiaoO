@@ -146,6 +146,19 @@ returned state as UTF-8 JSON under client control.
 
 Version 1 uses `format: "xiaoo-acp-conversation"` and `version: 1`.
 
+Set `provider = "openai-responses"` on a model profile to use the Responses
+endpoint. The same provider name is available in regular xiaoO model
+configuration. Set the API base to the gateway's versioned base URL or its
+full `/responses` URL.
+
+The state capability lists readable and writable versions. Export uses version
+2 when a Responses tool message has encrypted reasoning to replay. The
+`responses` attachment is bounded by the same overall 2 MiB limit. Its items
+are bound to retained assistant tool messages and the configured model, route
+and credentials. Each entry authenticates the ordered reasoning items and
+their tool-call positions. Import rejects an unsigned attachment or one that
+cannot be used on the configured route. Version 1 remains readable.
+
 | State field | Contents |
 | --- | --- |
 | `modelProfile` | Logical model profile ID approved by the launcher. Both the saved ID and any override must be configured. The launcher resolves the selected provider and credentials anew. |

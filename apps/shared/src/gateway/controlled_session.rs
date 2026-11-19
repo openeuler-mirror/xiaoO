@@ -24,7 +24,7 @@ use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
-use llm_client::LlmProviderWrapper;
+use llm_client::{LlmProviderWrapper, ResponsesContinuation, ResponsesState};
 use operation_backend::ClientBackend;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -118,6 +118,7 @@ impl ControlledModelProfile {
         })
         .await
         .map_err(|_| anyhow::anyhow!("model configuration could not be resolved"))?;
+        let responses = provider.responses_state();
         let metered = MeteredProvider {
             inner: provider.inner(),
             usage,
@@ -126,6 +127,7 @@ impl ControlledModelProfile {
             name: self.model.clone(),
             context_window: context_window as usize,
             provider: Arc::new(LlmProviderWrapper::new(Arc::new(metered), None, None)),
+            responses,
         })
     }
 }
@@ -134,6 +136,17 @@ struct ResolvedModel {
     name: String,
     context_window: usize,
     provider: Arc<LlmProviderWrapper>,
+    responses: Option<ResponsesState>,
+}
+
+impl ResolvedModel {
+    fn restore_responses(&self, continuation: Option<ResponsesContinuation>) -> anyhow::Result<()> {
+        match &self.responses {
+            Some(state) => state.restore(continuation)?,
+            None => anyhow::ensure!(continuation.is_none(), "Responses model profile required"),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -336,6 +349,7 @@ pub struct ControlledSession {
 pub struct ControlledTurnBoundary {
     loop_state: Option<LoopStateSnapshot>,
     plan: Vec<CheckpointTodoItem>,
+    responses: Option<ResponsesContinuation>,
 }
 
 impl ControlledSession {
@@ -479,6 +493,7 @@ impl ControlledSession {
         initial.validate()?;
         let usage = Arc::new(Mutex::new(TurnUsage::default()));
         let model = profile.resolve(usage.clone()).await?;
+        model.restore_responses(initial.responses)?;
         let resolver = Arc::new(ControlledResolver {
             model: RwLock::new(model),
             cwd: cwd.clone(),
@@ -540,6 +555,14 @@ impl ControlledSession {
         Ok(ControlledTurnBoundary {
             loop_state: record.loop_state,
             plan: checkpoint_todos(&self.entry.session_id),
+            responses: self
+                .resolver
+                .model
+                .read()
+                .await
+                .responses
+                .as_ref()
+                .and_then(ResponsesState::snapshot),
         })
     }
 
@@ -550,6 +573,11 @@ impl ControlledSession {
         self.service
             .restore_controlled_turn(&self.entry.session_id, boundary.loop_state)
             .await?;
+        self.resolver
+            .model
+            .read()
+            .await
+            .restore_responses(boundary.responses)?;
         restore_checkpoint_todos(&self.entry.session_id, boundary.plan);
         Ok(())
     }
@@ -560,12 +588,24 @@ impl ControlledSession {
             .loop_state
             .map(|state| state.messages)
             .unwrap_or_default();
+        let responses = self
+            .resolver
+            .model
+            .read()
+            .await
+            .responses
+            .as_ref()
+            .and_then(|state| {
+                state.prune(&messages);
+                state.snapshot()
+            });
         let context = PortableContext {
             messages: messages
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<anyhow::Result<_>>()?,
             plan: encode_plan(boundary.plan)?,
+            responses,
         };
         context.validate()?;
         Ok(context)
@@ -596,6 +636,16 @@ impl ControlledSession {
 
     pub async fn select_model(&self, profile: &ControlledModelProfile) -> anyhow::Result<()> {
         let model = profile.resolve(self.usage.clone()).await?;
+        let boundary = self.boundary().await?;
+        let previous = self.resolver.model.read().await;
+        let responses = previous.responses.as_ref().and_then(|state| {
+            if let Some(loop_state) = boundary.loop_state.as_ref() {
+                state.prune(&loop_state.messages);
+            }
+            state.snapshot()
+        });
+        drop(previous);
+        model.restore_responses(responses)?;
         *self.resolver.model.write().await = model;
         Ok(())
     }
@@ -622,6 +672,21 @@ impl ControlledSession {
             )
             .await
             .map(|turn| turn.outcome);
+        if result
+            .as_ref()
+            .is_ok_and(|outcome| !matches!(outcome, TurnOutcome::Cancelled))
+        {
+            if let Some(responses) = &self.resolver.model.read().await.responses {
+                if let Some(state) = self
+                    .store
+                    .load(&self.entry.session_id)
+                    .await
+                    .and_then(|record| record.loop_state)
+                {
+                    responses.prune(&state.messages);
+                }
+            }
+        }
         let usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
         let usage = usage.report(result.is_err() || matches!(result, Ok(TurnOutcome::Cancelled)));
         let result = match result {
