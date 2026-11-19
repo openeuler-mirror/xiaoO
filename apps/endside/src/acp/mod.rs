@@ -1,4 +1,5 @@
 mod delegation;
+mod elicitation;
 mod server;
 mod state;
 
@@ -54,6 +55,13 @@ impl Config {
             ensure!(!id.is_empty(), "role profile identifier must be nonempty");
             role.validate()?;
         }
+        ensure!(
+            config
+                .delegation
+                .question_timeout_ms
+                .is_none_or(|ms| (1..=120_000).contains(&ms)),
+            "question_timeout_ms must be between 1 and 120000"
+        );
         Ok(config)
     }
 }

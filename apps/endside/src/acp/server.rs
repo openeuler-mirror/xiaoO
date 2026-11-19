@@ -76,6 +76,7 @@ struct Session {
 
 struct SessionState {
     profile: String,
+    interaction: bool,
     history: History,
     export_blocked: bool,
     active: Option<ActivePrompt>,
@@ -155,6 +156,7 @@ impl Server {
                 PROFILE_META,
                 json!({
                 "mode": mode, "version": 1, "turnToolPolicy": true,
+                "elicitationForm": self.interaction_capable(),
                 "roleProfiles": self.config.roles.keys().collect::<Vec<_>>(),
                     "state": {"format": STATE_FORMAT, "version": STATE_VERSION,
                         "readVersions": [STATE_VERSION, RESPONSES_STATE_VERSION],
@@ -185,17 +187,45 @@ impl Server {
             .ok_or_else(|| invalid("unknown session"))
     }
 
-    fn options(&self, profile: &str) -> Vec<acp::SessionConfigOption> {
+    fn interaction_capable(&self) -> bool {
+        self.config.delegation.enabled()
+            && self.config.delegation.allow_interaction
+            && self
+                .client_capabilities
+                .get()
+                .and_then(|caps| caps.elicitation.as_ref())
+                .is_some_and(|caps| caps.form.is_some())
+    }
+
+    fn options(&self, profile: &str, interaction: bool) -> Vec<acp::SessionConfigOption> {
         let values = self
             .config
             .models
             .keys()
             .map(|id| acp::SessionConfigSelectOption::new(id.clone(), id.clone()))
             .collect::<Vec<_>>();
-        vec![
-            acp::SessionConfigOption::select("model", "Model", profile.to_string(), values)
-                .category(acp::SessionConfigOptionCategory::Model),
-        ]
+        let mut options =
+            vec![
+                acp::SessionConfigOption::select("model", "Model", profile.to_string(), values)
+                    .category(acp::SessionConfigOptionCategory::Model),
+            ];
+        if self.interaction_capable() {
+            let values = vec![
+                acp::SessionConfigSelectOption::new("unattended", "Unattended"),
+                acp::SessionConfigSelectOption::new("interactive", "Interactive"),
+            ];
+            options.push(acp::SessionConfigOption::select(
+                "interaction",
+                "Interaction",
+                if interaction {
+                    "interactive"
+                } else {
+                    "unattended"
+                },
+                values,
+            ));
+        }
+        options
     }
 
     async fn new_session(
@@ -312,6 +342,7 @@ impl Server {
                 connection,
                 session_id.clone(),
                 self.config.delegation.permission,
+                self.config.delegation.question_timeout_ms,
             ));
             (
                 ControlledSession::open_delegated(
@@ -352,6 +383,7 @@ impl Server {
                 role_profile: role_profile.map(str::to_owned),
                 state: Mutex::new(SessionState {
                     profile: profile.to_owned(),
+                    interaction: false,
                     history,
                     export_blocked: false,
                     active: None,
@@ -359,7 +391,7 @@ impl Server {
                 }),
             }),
         );
-        Ok(acp::NewSessionResponse::new(id).config_options(self.options(profile)))
+        Ok(acp::NewSessionResponse::new(id).config_options(self.options(profile, false)))
     }
 
     async fn export_session(&self, request: ExportRequest) -> Result<Value, Error> {
@@ -444,10 +476,11 @@ impl Server {
                 ))
                 .map_err(|_| Error::new(-32000, "history replay could not be delivered"))?;
         }
-        Ok(acp::LoadSessionResponse::new().config_options(self.options(&state.profile)))
+        Ok(acp::LoadSessionResponse::new()
+            .config_options(self.options(&state.profile, state.interaction)))
     }
 
-    async fn select_model(
+    async fn set_config_option(
         &self,
         request: acp::SetSessionConfigOptionRequest,
     ) -> Result<acp::SetSessionConfigOptionResponse, Error> {
@@ -457,7 +490,20 @@ impl Server {
         let value = request
             .value
             .as_value_id()
-            .ok_or_else(|| invalid("model must be a profile identifier"))?;
+            .ok_or_else(|| invalid("config option requires a selection identifier"))?;
+        if request.config_id.to_string() == "interaction" {
+            if !self.interaction_capable() {
+                return Err(invalid("interactive elicitation is not authorized"));
+            }
+            state.interaction = match value.to_string().as_str() {
+                "unattended" => false,
+                "interactive" => true,
+                _ => return Err(invalid("unknown interaction mode")),
+            };
+            return Ok(acp::SetSessionConfigOptionResponse::new(
+                self.options(&state.profile, state.interaction),
+            ));
+        }
         if request.config_id.to_string() != "model" {
             return Err(invalid("unknown session option"));
         }
@@ -474,7 +520,7 @@ impl Server {
             .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
         state.profile = profile;
         Ok(acp::SetSessionConfigOptionResponse::new(
-            self.options(&state.profile),
+            self.options(&state.profile, state.interaction),
         ))
     }
 
@@ -532,6 +578,7 @@ impl Server {
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
         let task_tools = tools.clone();
+        let interaction = state.interaction;
         let task = tokio::spawn(async move {
             let mut capture = PromptCapture {
                 history,
@@ -541,6 +588,7 @@ impl Server {
                 &task_session,
                 text,
                 task_tools,
+                interaction,
                 task_cancel,
                 &request.session_id,
                 &connection,
@@ -797,6 +845,7 @@ async fn run_prompt(
     session: &Session,
     text: String,
     tools: Vec<String>,
+    interaction: bool,
     cancel: CancellationToken,
     id: &acp::SessionId,
     connection: &ConnectionTo<Client>,
@@ -814,7 +863,7 @@ async fn run_prompt(
         reasoning: SyncMutex::default(),
     });
     if let Some(delegation) = &session.delegation {
-        delegation.start(cancel.clone(), updates.clone());
+        delegation.start(cancel.clone(), updates.clone(), interaction);
     }
     let turn = session.runtime.prompt(text, tools, output, cancel.clone());
     tokio::pin!(turn);
@@ -925,7 +974,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             async move |request: acp::SetSessionConfigOptionRequest,
                         responder: Responder<acp::SetSessionConfigOptionResponse>,
                         _| {
-                responder.respond_with_result(select.select_model(request).await)
+                responder.respond_with_result(select.set_config_option(request).await)
             },
             agent_client_protocol::on_receive_request!(),
         )

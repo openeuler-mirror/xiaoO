@@ -99,8 +99,16 @@ callback in both modes. The in-memory tools do not request workspace access.
 returns the session's active tool names and sources as
 `{ "tools": [{ "name": "...", "source": "builtin" }] }`.
 Tool progress and todo plans use `session/update`. An actual
-`ask_user_question` call ends the prompt with `interaction_required`.
-Interactive elicitation is unavailable.
+`ask_user_question` call in unattended mode ends the prompt with
+`interaction_required`. For interactive clients, set `allow_interaction = true` in `[delegation]`
+and advertise `clientCapabilities.elicitation.form`. Then select
+`interaction = interactive` through `session/set_config_option` while idle.
+Questions use standard `elicitation/create` form requests tied to the tool
+call. Configure the wait using `question_timeout_ms` (default 20000).
+Secret questions stop before any tool announcement or form request. Declined
+responses, timeouts, invalid answers and encoded results larger than 32 KiB
+also end the prompt with `interaction_required`. Explicit session
+cancellation returns `cancelled`.
 
 The session's absolute `cwd` identifies a logical root in the client's Linux
 workspace. The agent resolves paths lexically and rejects traversal above

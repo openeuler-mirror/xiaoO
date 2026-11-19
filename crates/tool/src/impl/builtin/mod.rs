@@ -107,3 +107,8 @@ impl std::io::Write for ClientResultWriter {
         Ok(())
     }
 }
+
+pub use ask_user_question::{
+    validate_question_input, AnswerItem, AskUserQuestionInput, AskUserQuestionOutput,
+    ConfirmAnswer, QuestionItem,
+};

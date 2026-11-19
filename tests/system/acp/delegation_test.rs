@@ -1583,3 +1583,229 @@ async fn turn_tool_policy_narrows_model_dispatch_and_restore() {
     fixture.close().await;
     model.await.unwrap();
 }
+
+#[tokio::test]
+async fn elicitation_requires_a_current_valid_answer_to_resume() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for (index, phase) in [
+            "unattended",
+            "accept",
+            "secret",
+            "decline",
+            "timeout",
+            "cancel",
+            "invalid",
+            "oversized",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert_eq!(
+                request["messages"].as_array().unwrap().last().unwrap()["content"],
+                phase
+            );
+            let questions = match phase {
+                "secret" => vec![json!({"kind":"text_input","prompt":"Enter a secret","is_secret":true})],
+                "oversized" => (1..=4)
+                    .map(|n| json!({"kind":"text_input","prompt":format!("{n}: {}", "\"".repeat(3_000))}))
+                    .collect(),
+                _ => vec![json!({"kind":"confirm","prompt":"Continue?"})],
+            };
+            reply_with_tool(
+                &mut socket,
+                index,
+                "ask_user_question",
+                json!({"questions":questions}),
+            )
+            .await;
+            if phase == "accept" {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let output = request["messages"].as_array().unwrap().last().unwrap();
+                assert_eq!(output["role"], "tool");
+                let answer: Value =
+                    serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+                assert_eq!(answer["answers"][0]["answer"], "yes");
+                reply(&mut socket, "scripted", "confirmed", None).await;
+            }
+        }
+    });
+    let form_caps = json!({"elicitation":{"form":{}}});
+    let mut unauthorized = Fixture::start(&endpoint, "ask", form_caps.clone()).await;
+    let mode = |session: &Value| json!({"sessionId":session,"configId":"interaction","value":"interactive"});
+    let select = "session/set_config_option";
+    let rejected = unauthorized
+        .agent
+        .request(19, select, mode(&unauthorized.session))
+        .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "interactive elicitation is not authorized"
+    );
+    unauthorized.close().await;
+
+    let mut fixture = Fixture::configured(&endpoint, "ask", form_caps, |config| {
+        config.replace(
+            "exclusive_writer = true",
+            "exclusive_writer = true\nallow_interaction = true\nquestion_timeout_ms = 600",
+        )
+    })
+    .await;
+    for (index, phase) in [
+        "unattended",
+        "accept",
+        "secret",
+        "decline",
+        "timeout",
+        "cancel",
+        "invalid",
+        "oversized",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if phase == "accept" {
+            let selected = fixture
+                .agent
+                .request(20, select, mode(&fixture.session))
+                .await;
+            assert!(selected["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| {
+                    option["id"] == "interaction" && option["currentValue"] == "interactive"
+                }));
+        }
+        let id = 30 + index as u32;
+        let before = portable_export(&mut fixture, 21).await;
+        fixture
+            .agent
+            .send(
+                Some(id),
+                "session/prompt",
+                json!({
+                    "sessionId":fixture.session, "prompt":[{"type":"text","text":phase}]
+                }),
+            )
+            .await;
+        let mut question = None;
+        let mut announced = None;
+        let mut completed = false;
+        let terminal = loop {
+            let frame = fixture.agent.next().await;
+            match frame["method"].as_str() {
+                Some("session/update") => {
+                    let update = &frame["params"]["update"];
+                    if update["sessionUpdate"] == "tool_call" {
+                        announced = Some(update["toolCallId"].clone());
+                    }
+                    completed |= update["status"] == "completed";
+                }
+                Some("$/cancel_request") => (),
+                Some("elicitation/create") => {
+                    assert!(question.is_none());
+                    assert!(!matches!(phase, "secret" | "unattended"));
+                    let params = &frame["params"];
+                    assert_eq!(params["sessionId"], fixture.session);
+                    assert_eq!(params["toolCallId"], *announced.as_ref().unwrap());
+                    assert_eq!(params["mode"], "form");
+                    assert_eq!(
+                        params["requestedSchema"]["properties"]["question_1"]["type"],
+                        if phase == "oversized" {
+                            "string"
+                        } else {
+                            "boolean"
+                        }
+                    );
+                    question = Some(frame.clone());
+                    match phase {
+                        "accept" => {
+                            let busy = fixture
+                                .agent
+                                .request(22, select, mode(&fixture.session))
+                                .await;
+                            assert_eq!(busy["error"]["message"], "session is busy");
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{"question_1":true}}),
+                                )
+                                .await;
+                        }
+                        "oversized" => {
+                            let answer = "\"".repeat(4_096);
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{
+                                        "question_1":answer,"question_2":answer,
+                                        "question_3":answer,"question_4":answer,
+                                    }}),
+                                )
+                                .await;
+                        }
+                        "decline" => fixture.answer(&frame, json!({"action":"decline"})).await,
+                        "invalid" => {
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{"question_1":"yes"}}),
+                                )
+                                .await
+                        }
+                        "cancel" => {
+                            fixture
+                                .agent
+                                .send(None, "session/cancel", json!({"sessionId":fixture.session}))
+                                .await
+                        }
+                        "timeout" => (),
+                        _ => unreachable!(),
+                    }
+                }
+                None => {
+                    assert_eq!(frame["id"], id);
+                    break frame;
+                }
+                _ => panic!("unexpected frame: {frame}"),
+            }
+        };
+        assert_eq!(
+            question.is_some(),
+            !matches!(phase, "secret" | "unattended")
+        );
+        if phase == "oversized" {
+            assert!(!fixture.home.join(".xiaoo/truncated_tool_output").exists());
+        }
+        assert_eq!(completed, phase == "accept");
+        if phase == "secret" {
+            assert!(announced.is_none());
+        }
+        match phase {
+            "accept" => assert_eq!(terminal["result"]["stopReason"], "end_turn"),
+            "cancel" => assert_eq!(terminal["result"]["stopReason"], "cancelled"),
+            _ => assert_eq!(terminal["error"]["message"], "interaction_required"),
+        }
+        if phase == "timeout" {
+            fixture
+                .answer(
+                    &question.unwrap(),
+                    json!({"action":"accept","content":{"question_1":true}}),
+                )
+                .await;
+        }
+        if phase != "accept" {
+            assert_eq!(portable_export(&mut fixture, 21).await, before);
+        }
+    }
+    model.await.unwrap();
+    fixture.close().await;
+}

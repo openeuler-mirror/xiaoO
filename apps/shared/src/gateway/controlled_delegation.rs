@@ -30,6 +30,7 @@ pub use tool::r#impl::tool_input::parse_tool_input;
 pub trait ControlledToolClient: ClientOperations {
     async fn start_tool(&self, name: &str, input: &Value) -> Result<String, OperationError>;
     fn finish_tool(&self, id: &str, name: &str, completed_input: Option<&Value>);
+    async fn answer_question(&self, input: &Value) -> Result<String, OperationError>;
 }
 
 struct ControlledBuiltinSource(Vec<DiscoveredTool>);
@@ -103,6 +104,18 @@ impl ToolExecutor for ControlledExecutor {
         call: &FinalToolCall,
         runtime: &dyn RuntimeView,
     ) -> Result<ToolExecutorOutput, ToolExecutionError> {
+        if call.tool_name == "ask_user_question" {
+            return self
+                .client
+                .answer_question(&call.input)
+                .await
+                .map(|output| ToolExecutorOutput::Completed {
+                    raw_outcome: RawToolOutcome::Success { output },
+                })
+                .map_err(|_| ToolExecutionError::Cancelled {
+                    message: "question was not answered".into(),
+                });
+        }
         let id = self
             .client
             .start_tool(&call.tool_name, &call.input)
@@ -238,3 +251,8 @@ impl ToolFilter for RestrictedFilter {
             .flatten()
     }
 }
+
+pub use tool::r#impl::{
+    validate_question_input, AnswerItem, AskUserQuestionInput, AskUserQuestionOutput,
+    ConfirmAnswer, QuestionItem,
+};

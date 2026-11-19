@@ -25,3 +25,8 @@ pub use plugin::{
 };
 pub use runtime_services::{SubagentRoleConfig, ToolRuntimeServices};
 pub use source_loader::{load_tool_sources, load_tool_sources_with_services};
+
+pub use builtin::{
+    validate_question_input, AnswerItem, AskUserQuestionInput, AskUserQuestionOutput,
+    ConfirmAnswer, QuestionItem,
+};
