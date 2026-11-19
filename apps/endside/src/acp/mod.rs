@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use xiaoo_shared::gateway::controlled_session::ControlledModelProfile;
+use xiaoo_shared::gateway::controlled_session::{ControlledModelProfile, ControlledRole};
 
 use crate::build_identity;
 
@@ -17,6 +17,9 @@ struct Config {
     #[serde(default)]
     delegation: delegation::DelegationConfig,
     models: BTreeMap<String, ControlledModelProfile>,
+    #[serde(default)]
+    roles: BTreeMap<String, ControlledRole>,
+    default_role: Option<String>,
 }
 
 impl Config {
@@ -39,6 +42,17 @@ impl Config {
                 "invalid model profile identifier"
             );
             profile.validate()?;
+        }
+        ensure!(
+            match &config.default_role {
+                Some(id) => config.roles.contains_key(id),
+                None => config.roles.is_empty(),
+            },
+            "default_role must name a configured role"
+        );
+        for (id, role) in &config.roles {
+            ensure!(!id.is_empty(), "role profile identifier must be nonempty");
+            role.validate()?;
         }
         Ok(config)
     }

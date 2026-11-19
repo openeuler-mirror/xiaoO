@@ -27,6 +27,7 @@ async fn controlled_open_requires_a_bound_backend() {
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
+        ControlledRole::default(),
         PortableContext::default(),
     )
     .await
@@ -60,6 +61,7 @@ async fn controlled_open_requires_a_bound_backend() {
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
+        ControlledRole::default(),
         PortableContext {
             plan: vec![PortableTodo {
                 id: None,
@@ -190,6 +192,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
             id.into(),
             temp.path().to_owned(),
             &profile,
+            ControlledRole::default(),
             PortableContext {
                 messages: Vec::new(),
                 responses: None,

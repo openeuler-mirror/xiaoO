@@ -1,13 +1,15 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use agent_contracts::{
     runtime::runtime_view::RuntimeView,
     tool::{
-        DiscoveredTool, ToolExecutor, ToolRegistry, ToolRegistryBuilder, ToolSource, ToolSpecView,
+        DiscoveredTool, ToolExecutor, ToolFilter, ToolRegistry, ToolRegistryBuilder, ToolSource,
+        ToolSpecView,
     },
 };
 use agent_types::{
-    common::ids::AgentId,
+    common::ids::{AgentId, ToolId},
     tool::{
         FinalToolCall, RawToolOutcome, ToolExecutionError, ToolExecutorOutput, ToolRegistryConfig,
         ToolVisibilityConfig,
@@ -158,4 +160,81 @@ fn bound_output(text: &mut String) {
     }
     text.truncate(end);
     text.push_str("\n[Client tool output truncated. Request a narrower result.]");
+}
+
+pub(crate) fn restrict(
+    registry: Arc<dyn ToolRegistry>,
+    names: Option<&HashSet<String>>,
+) -> Arc<dyn ToolRegistry> {
+    match names {
+        Some(names) => Arc::new(RestrictedRegistry {
+            registry,
+            names: Arc::new(names.clone()),
+        }),
+        None => registry,
+    }
+}
+
+struct RestrictedRegistry {
+    registry: Arc<dyn ToolRegistry>,
+    names: Arc<HashSet<String>>,
+}
+
+impl ToolRegistry for RestrictedRegistry {
+    fn get_executor(&self, id: &ToolId) -> Option<Arc<dyn ToolExecutor>> {
+        self.get_spec(id)?;
+        self.registry.get_executor(id)
+    }
+
+    fn get_spec(&self, id: &ToolId) -> Option<&dyn ToolSpecView> {
+        self.registry
+            .get_spec(id)
+            .filter(|spec| self.names.contains(&spec.name().0))
+    }
+
+    fn list_specs(&self) -> Vec<&dyn ToolSpecView> {
+        self.registry
+            .list_specs()
+            .into_iter()
+            .filter(|spec| self.names.contains(&spec.name().0))
+            .collect()
+    }
+
+    fn filter_for(&self, agent_id: &AgentId) -> Box<dyn ToolFilter> {
+        Box::new(RestrictedFilter {
+            filter: self.registry.filter_for(agent_id),
+            names: self.names.clone(),
+        })
+    }
+}
+
+struct RestrictedFilter {
+    filter: Box<dyn ToolFilter>,
+    names: Arc<HashSet<String>>,
+}
+
+impl ToolFilter for RestrictedFilter {
+    fn visible_tools(&self) -> Vec<&dyn ToolSpecView> {
+        self.filter
+            .visible_tools()
+            .into_iter()
+            .filter(|spec| self.names.contains(&spec.name().0))
+            .collect()
+    }
+
+    fn allows_tool_name(&self, name: &str) -> bool {
+        self.names.contains(name) && self.filter.allows_tool_name(name)
+    }
+
+    fn get_spec_for_name(&self, name: &str) -> Option<Arc<dyn ToolSpecView>> {
+        self.allows_tool_name(name)
+            .then(|| self.filter.get_spec_for_name(name))
+            .flatten()
+    }
+
+    fn get_executor_for_name(&self, name: &str) -> Option<Arc<dyn ToolExecutor>> {
+        self.allows_tool_name(name)
+            .then(|| self.filter.get_executor_for_name(name))
+            .flatten()
+    }
 }

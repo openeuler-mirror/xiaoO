@@ -1419,3 +1419,167 @@ async fn finish_fixture_prompt(fixture: &mut Fixture, id: u32) -> Value {
         assert_eq!(message["method"], "session/update", "{message}");
     }
 }
+
+#[tokio::test]
+async fn turn_tool_policy_narrows_model_dispatch_and_restore() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, pending) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["function"]["name"], "todo_write");
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fixture role.\n"));
+        let args = json!({"todos":[{"content":"finished","status":"completed"}]});
+        reply_with_tool(&mut socket, 0, "todo_write", args.clone()).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let resumed = read_request(&mut socket).await;
+        assert!(resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"));
+        reply(&mut socket, "scripted", "done", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert!(request["tools"].is_null());
+        started.send(()).unwrap();
+        proceed.await.unwrap();
+        reply_with_tool(&mut socket, 1, "todo_write", args).await;
+    });
+    let mut fixture = Fixture::configured(&endpoint, "ask", json!({}), |config| format!(
+        "default_role = \"reader\"\n{config}\n[roles.writer]\nsystem_prompt = \"Fixture role.\"\nmax_turns = 4\ntools = [\"todo_write\"]\n[roles.reader]\ntools = []\n"
+    )).await;
+    let opened = fixture
+        .agent
+        .request(
+            20,
+            "session/new",
+            json!({
+                "cwd":fixture.host, "mcpServers":[], "_meta":{PROFILE:{"roleProfile":"writer"}}
+            }),
+        )
+        .await;
+    assert!(opened["result"]["sessionId"].is_string(), "{opened}");
+    fixture.session = opened["result"]["sessionId"].clone();
+    let list = "_org.openeuler.xiaoo/tools/list";
+    let listed = fixture
+        .agent
+        .request(21, list, json!({"sessionId":fixture.session}))
+        .await;
+    assert_eq!(
+        listed["result"],
+        json!({"tools":[{"name":"todo_write", "source":"builtin"}],
+        "roleProfile":"writer","maxTurns":4,"discoverySources":["builtin"]})
+    );
+    let requested = |names: Value| json!({PROFILE:{"allowedTools":names}});
+    let rpc_prompt = |session: &Value, tools| {
+        json!({
+            "sessionId":session, "prompt":[{"type":"text","text":"Finish a todo."}], "_meta":requested(tools)
+        })
+    };
+    let rejected = fixture
+        .agent
+        .request(
+            22,
+            "session/prompt",
+            rpc_prompt(&fixture.session, json!(["bash"])),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "requested tool is outside the session allowlist"
+    );
+    let preview = fixture
+        .agent
+        .request(
+            23,
+            list,
+            json!({"sessionId":fixture.session, "allowedTools":[]}),
+        )
+        .await;
+    assert_eq!(preview["result"]["tools"], json!([]));
+    fixture.prompt(24).await;
+    assert_eq!(
+        finish_fixture_prompt(&mut fixture, 24).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let saved = portable_export(&mut fixture, 25).await;
+    let state = &saved["result"]["state"];
+    assert!(state.get("roleProfile").is_none() && state.get("allowedTools").is_none());
+    assert!(state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "tool"));
+    fixture
+        .agent
+        .send(
+            Some(26),
+            "session/prompt",
+            rpc_prompt(&fixture.session, json!([])),
+        )
+        .await;
+    tokio::time::timeout(DEADLINE, pending)
+        .await
+        .unwrap()
+        .unwrap();
+    let active = fixture
+        .agent
+        .request(27, list, json!({"sessionId":fixture.session}))
+        .await;
+    assert_eq!(active["result"]["tools"], json!([]));
+    release.send(()).unwrap();
+    assert_eq!(
+        finish_fixture_prompt(&mut fixture, 26).await["error"]["message"],
+        "prompt failed"
+    );
+    assert_eq!(portable_export(&mut fixture, 25).await, saved);
+    fixture.assert_tools(&["todo_write"]).await;
+
+    let import = "_org.openeuler.xiaoo/session/import";
+    let imported = fixture
+        .agent
+        .request(
+            28,
+            import,
+            json!({
+                "state":state,"cwd":fixture.host,"mcpServers":[],"roleProfile":"reader"
+            }),
+        )
+        .await;
+    let id = &imported["result"]["sessionId"];
+    assert!(id.is_string(), "{imported}");
+    let listed = fixture
+        .agent
+        .request(29, list, json!({"sessionId":id}))
+        .await;
+    assert_eq!(listed["result"]["tools"], json!([]));
+    assert_eq!(listed["result"]["roleProfile"], "reader");
+    let legacy = fixture
+        .agent
+        .request(
+            30,
+            import,
+            json!({
+                "state":{"backend_id":"old","llm":{},"loop_state":{},"responses_state":{}},
+                "cwd":fixture.host,"mcpServers":[]
+            }),
+        )
+        .await;
+    assert_eq!(
+        legacy["error"]["message"],
+        "invalid or unsupported portable state"
+    );
+    fixture.close().await;
+    model.await.unwrap();
+}

@@ -12,6 +12,7 @@ use agent_client_protocol::{
     schema::{v1 as acp, ProtocolVersion},
     Agent, ByteStreams, Client, ConnectionTo, Error, Responder,
 };
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::{
     sync::{mpsc, oneshot, Mutex},
@@ -26,8 +27,10 @@ use xiaoo_api::{
     events::{LoopEndSummary, LoopEventSink, ToolResultEvent},
 };
 use xiaoo_shared::gateway::{
-    controlled_delegation::ClientOperationCapabilities, controlled_session::ControlledSession,
-    controlled_state::PortableContext, TurnOutcome,
+    controlled_delegation::ClientOperationCapabilities,
+    controlled_session::{ControlledRole, ControlledSession},
+    controlled_state::PortableContext,
+    TurnOutcome,
 };
 
 use super::{
@@ -53,6 +56,7 @@ const UPDATE_BUFFER: usize = 256;
 #[request(method = "_org.openeuler.xiaoo/tools/list", response = Value)]
 struct ToolsListRequest {
     session_id: acp::SessionId,
+    allowed_tools: Option<Vec<String>>,
 }
 
 struct Server {
@@ -67,6 +71,7 @@ struct Session {
     runtime: ControlledSession,
     delegation: Option<Arc<Delegation>>,
     state: Mutex<SessionState>,
+    role_profile: Option<String>,
 }
 
 struct SessionState {
@@ -80,10 +85,38 @@ struct SessionState {
 struct ActivePrompt {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    tools: Vec<String>,
 }
 
 fn invalid(message: &str) -> Error {
     Error::new(-32602, message)
+}
+
+fn profile_name<'a>(meta: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, Error> {
+    match meta {
+        None => Ok(None),
+        Some(Value::Object(options)) => options
+            .get(key)
+            .map(|name| {
+                name.as_str()
+                    .ok_or_else(|| invalid("profile must be an identifier"))
+            })
+            .transpose(),
+        _ => Err(invalid("invalid xiaoO session options")),
+    }
+}
+
+fn requested_tools(meta: Option<&Value>) -> Result<Option<Vec<String>>, Error> {
+    match meta {
+        None => Ok(None),
+        Some(Value::Object(options)) => options
+            .get("allowedTools")
+            .map(|value| {
+                Vec::<String>::deserialize(value).map_err(|_| invalid("invalid allowedTools"))
+            })
+            .transpose(),
+        _ => Err(invalid("invalid xiaoO prompt options")),
+    }
 }
 
 impl Server {
@@ -121,7 +154,8 @@ impl Server {
             .meta(meta(
                 PROFILE_META,
                 json!({
-                    "mode": mode, "version": 1,
+                "mode": mode, "version": 1, "turnToolPolicy": true,
+                "roleProfiles": self.config.roles.keys().collect::<Vec<_>>(),
                     "state": {"format": STATE_FORMAT, "version": STATE_VERSION,
                         "readVersions": [STATE_VERSION, RESPONSES_STATE_VERSION],
                         "writeVersions": [STATE_VERSION, RESPONSES_STATE_VERSION]},
@@ -180,18 +214,12 @@ impl Server {
             .meta
             .as_ref()
             .and_then(|meta| meta.get(PROFILE_META));
-        let profile = match selected {
-            Some(Value::Object(options)) => match options.get("modelProfile") {
-                Some(Value::String(profile)) => profile,
-                None => &self.config.default_model,
-                _ => return Err(invalid("modelProfile must be a profile identifier")),
-            },
-            None => &self.config.default_model,
-            _ => return Err(invalid("invalid xiaoO session options")),
-        };
+        let profile = profile_name(selected, "modelProfile")?.unwrap_or(&self.config.default_model);
+        let role = profile_name(selected, "roleProfile")?;
         self.create_session(
             cwd,
             profile,
+            role,
             PortableContext::default(),
             History::default(),
             None,
@@ -234,6 +262,7 @@ impl Server {
         self.create_session(
             cwd,
             profile,
+            request.role_profile.as_deref(),
             context,
             history,
             Some(&request.state),
@@ -246,6 +275,7 @@ impl Server {
         &self,
         cwd: PathBuf,
         profile: &str,
+        role_profile: Option<&str>,
         context: PortableContext,
         history: History,
         imported: Option<&Value>,
@@ -256,6 +286,16 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
+        let role_profile = role_profile.or(self.config.default_role.as_deref());
+        let role = match role_profile {
+            Some(id) => self
+                .config
+                .roles
+                .get(id)
+                .cloned()
+                .ok_or_else(|| invalid("unknown role profile"))?,
+            None => ControlledRole::default(),
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let session_id = acp::SessionId::new(id.clone());
         let (runtime, delegation) = if self.config.delegation.enabled() {
@@ -280,6 +320,7 @@ impl Server {
                     configured,
                     capabilities,
                     delegation.clone(),
+                    role,
                     context,
                 )
                 .await,
@@ -287,7 +328,7 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(id, cwd.clone(), configured, context).await,
+                ControlledSession::open(id, cwd.clone(), configured, role, context).await,
                 None,
             )
         };
@@ -308,6 +349,7 @@ impl Server {
                 cwd,
                 runtime,
                 delegation,
+                role_profile: role_profile.map(str::to_owned),
                 state: Mutex::new(SessionState {
                     profile: profile.to_owned(),
                     history,
@@ -454,6 +496,19 @@ impl Server {
         if let Err(error) = require_idle(&state) {
             return responder.respond_with_error(error);
         }
+        let selected = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(PROFILE_META));
+        let tools = match requested_tools(selected).and_then(|tools| {
+            session
+                .runtime
+                .turn_tool_names(tools.as_deref())
+                .map_err(|_| invalid("requested tool is outside the session allowlist"))
+        }) {
+            Ok(tools) => tools,
+            Err(error) => return responder.respond_with_error(error),
+        };
         if session
             .delegation
             .as_ref()
@@ -476,6 +531,7 @@ impl Server {
         let cancel = self.disconnect.child_token();
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
+        let task_tools = tools.clone();
         let task = tokio::spawn(async move {
             let mut capture = PromptCapture {
                 history,
@@ -484,6 +540,7 @@ impl Server {
             let mut result = run_prompt(
                 &task_session,
                 text,
+                task_tools,
                 task_cancel,
                 &request.session_id,
                 &connection,
@@ -507,19 +564,38 @@ impl Server {
             let _ = responder.respond_with_result(result);
             state.active = None;
         });
-        state.active = Some(ActivePrompt { cancel, task });
+        state.active = Some(ActivePrompt {
+            cancel,
+            task,
+            tools,
+        });
         Ok(())
     }
 
     async fn tools_list(&self, request: ToolsListRequest) -> Result<Value, Error> {
         let session = self.session(&request.session_id).await?;
-        let tools = session
-            .runtime
-            .tool_names()
+        let state = session.state.lock().await;
+        let names = match &state.active {
+            Some(active) if request.allowed_tools.is_none() => active.tools.clone(),
+            _ => {
+                require_idle(&state)?;
+                session
+                    .runtime
+                    .turn_tool_names(request.allowed_tools.as_deref())
+                    .map_err(|_| invalid("requested tool is outside the session allowlist"))?
+            }
+        };
+        let sources = if names.is_empty() {
+            vec![]
+        } else {
+            vec!["builtin"]
+        };
+        let tools = names
             .into_iter()
             .map(|name| json!({"name": name, "source": "builtin"}))
             .collect::<Vec<_>>();
-        Ok(json!({"tools": tools}))
+        Ok(json!({"tools": tools, "roleProfile": session.role_profile,
+            "maxTurns": session.runtime.max_turns(), "discoverySources": sources}))
     }
 
     async fn cancel(&self, id: &acp::SessionId) -> Result<(), Error> {
@@ -720,6 +796,7 @@ struct PromptCapture {
 async fn run_prompt(
     session: &Session,
     text: String,
+    tools: Vec<String>,
     cancel: CancellationToken,
     id: &acp::SessionId,
     connection: &ConnectionTo<Client>,
@@ -739,7 +816,7 @@ async fn run_prompt(
     if let Some(delegation) = &session.delegation {
         delegation.start(cancel.clone(), updates.clone());
     }
-    let turn = session.runtime.prompt(text, output, cancel.clone());
+    let turn = session.runtime.prompt(text, tools, output, cancel.clone());
     tokio::pin!(turn);
 
     let mut history_error = None;

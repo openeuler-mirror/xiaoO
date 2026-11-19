@@ -30,6 +30,7 @@ pub struct ImportRequest {
     pub cwd: PathBuf,
     pub mcp_servers: Vec<acp::McpServer>,
     pub model_profile: Option<String>,
+    pub role_profile: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

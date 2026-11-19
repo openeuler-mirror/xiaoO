@@ -146,6 +146,18 @@ returned state as UTF-8 JSON under client control.
 
 Version 1 uses `format: "xiaoo-acp-conversation"` and `version: 1`.
 
+The launcher can configure `[roles.<id>]` with `system_prompt`,
+`max_turns`, and `tools`, and selects `default_role` when any roles are
+configured. Select an approved `roleProfile` in the ACP namespace in
+`session/new` metadata or as a top-level import parameter. The role is
+initialized from the current launcher configuration on each import.
+
+For a single prompt, set `allowedTools` under
+`_meta["org.openeuler.xiaoo/acp"]` to a subset of the session allowlist.
+An empty list disables tools for that prompt. The tools-list extension
+reports the effective tools, role and turn limit, and accepts the same
+optional `allowedTools` parameter as an idle preview.
+
 Set `provider = "openai-responses"` on a model profile to use the Responses
 endpoint. The same provider name is available in regular xiaoO model
 configuration. Set the API base to the gateway's versioned base URL or its
