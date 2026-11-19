@@ -1046,25 +1046,39 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
         replay["error"]["message"], "history contains a configured credential",
         "{replay}"
     );
-    let mut history_only = saved.clone();
-    history_only["history"] = json!([
-        {"type":"user", "text":"original prompt"},
-        {"type":"thought", "text":"separate-"},
-        {"type":"assistant", "text":"unrelated answer"},
-        {"type":"thought", "text":"fixture-credential"}
-    ]);
-    let imported = first
-        .agent
-        .request(
+    for (id, history) in [
+        (
             17,
-            "_org.openeuler.xiaoo/session/import",
-            json!({"state": history_only, "cwd": cwd, "mcpServers": []}),
-        )
-        .await;
-    assert_eq!(
-        imported["error"]["message"], "portable state contains a configured credential",
-        "{imported}"
-    );
+            json!([
+                {"type":"user", "text":"original prompt"},
+                {"type":"thought", "text":"separate-"},
+                {"type":"assistant", "text":"unrelated answer"},
+                {"type":"thought", "text":"fixture-credential"}
+            ]),
+        ),
+        (
+            18,
+            json!([
+                {"type":"user", "text":"separate-"},
+                {"type":"user", "text":"fixture-credential"}
+            ]),
+        ),
+    ] {
+        let mut history_only = saved.clone();
+        history_only["history"] = history;
+        let imported = first
+            .agent
+            .request(
+                id,
+                "_org.openeuler.xiaoo/session/import",
+                json!({"state": history_only, "cwd": cwd, "mcpServers": []}),
+            )
+            .await;
+        assert_eq!(
+            imported["error"]["message"], "portable state contains a configured credential",
+            "{imported}"
+        );
+    }
     let rejected = portable_export(&mut first, 11).await;
     assert_eq!(
         rejected["error"]["message"],

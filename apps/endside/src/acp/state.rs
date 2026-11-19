@@ -311,20 +311,21 @@ impl History {
     }
 
     pub fn logical_messages(&self) -> Vec<String> {
-        // Text and reasoning append independently until the next user or tool call.
+        // Adjacent user chunks have no message boundary in replay.
+        // Assistant text and reasoning append independently between user runs and tool calls.
         self.events
-            .split(|event| {
-                matches!(
-                    event,
-                    HistoryEvent::User { .. } | HistoryEvent::ToolCall { .. }
-                )
+            .chunk_by(|left, right| {
+                let left_is_user = matches!(left, HistoryEvent::User { .. });
+                let right_is_user = matches!(right, HistoryEvent::User { .. });
+                left_is_user == right_is_user && !matches!(right, HistoryEvent::ToolCall { .. })
             })
             .flat_map(|events| {
                 let mut text = String::new();
                 let mut thought = String::new();
                 for event in events {
                     match event {
-                        HistoryEvent::Assistant { text: delta } => text.push_str(delta),
+                        HistoryEvent::User { text: delta }
+                        | HistoryEvent::Assistant { text: delta } => text.push_str(delta),
                         HistoryEvent::Thought { text: delta } => thought.push_str(delta),
                         _ => (),
                     }
