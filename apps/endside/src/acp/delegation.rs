@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     future::Future,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -70,6 +70,7 @@ struct ActiveTurn {
     question: AtomicBool,
     interaction: bool,
     changed_workspace: AtomicBool,
+    mcp_calls: AtomicUsize,
 }
 
 pub(crate) enum DelegationOutcome {
@@ -115,6 +116,7 @@ impl Delegation {
             question: AtomicBool::default(),
             interaction,
             changed_workspace: AtomicBool::default(),
+            mcp_calls: AtomicUsize::default(),
         }));
     }
 
@@ -130,6 +132,9 @@ impl Delegation {
         turn.cancel.cancel();
         turn.tasks.close();
         if timeout(SETTLE_TIMEOUT, turn.tasks.wait()).await.is_err() {
+            self.uncertain.store(true, Ordering::Release);
+        }
+        if turn.mcp_calls.load(Ordering::Acquire) != 0 {
             self.uncertain.store(true, Ordering::Release);
         }
         let calls =
@@ -329,6 +334,29 @@ impl ControlledToolClient for Delegation {
             result.as_ref().ok().map(|_| input),
         );
         result
+    }
+
+    fn begin_mcp_call(&self) -> Result<(), OperationError> {
+        let turn = self.turn()?;
+        turn.mcp_calls.fetch_add(1, Ordering::AcqRel);
+        turn.changed_workspace.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn finish_mcp_call(&self, confirmed: bool) {
+        if let Some(turn) = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            if confirmed {
+                turn.mcp_calls.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                self.uncertain.store(true, Ordering::Release);
+                turn.cancel.cancel();
+            }
+        }
     }
 
     fn finish_tool(&self, id: &str, name: &str, completed_input: Option<&Value>) {

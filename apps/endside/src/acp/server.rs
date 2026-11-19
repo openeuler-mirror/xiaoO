@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -28,6 +28,7 @@ use xiaoo_api::{
 };
 use xiaoo_shared::gateway::{
     controlled_delegation::ClientOperationCapabilities,
+    controlled_mcp::ControlledMcpSet,
     controlled_session::{ControlledRole, ControlledSession},
     controlled_state::PortableContext,
     TurnOutcome,
@@ -73,6 +74,8 @@ struct Session {
     delegation: Option<Arc<Delegation>>,
     state: Mutex<SessionState>,
     role_profile: Option<String>,
+    mcp: ControlledMcpSet,
+    mcp_bindings: BTreeSet<String>,
 }
 
 struct SessionState {
@@ -151,6 +154,7 @@ impl Server {
         };
         let capabilities = acp::AgentCapabilities::new()
             .load_session(true)
+            .mcp_capabilities(acp::McpCapabilities::new().http(!self.config.mcp_servers.is_empty()))
             .session_capabilities(
                 acp::SessionCapabilities::new().close(acp::SessionCloseCapabilities::new()),
             )
@@ -187,6 +191,34 @@ impl Server {
             .get(id)
             .cloned()
             .ok_or_else(|| invalid("unknown session"))
+    }
+
+    fn mcp_bindings(&self, servers: &[acp::McpServer]) -> Result<BTreeSet<String>, Error> {
+        if self.config.mcp_servers.is_empty() && !servers.is_empty() {
+            return Err(invalid("the controlled profile requires empty mcpServers"));
+        }
+        let mut names = BTreeSet::new();
+        for server in servers {
+            let acp::McpServer::Http(server) = server else {
+                return Err(invalid(
+                    "the controlled profile only supports Streamable HTTP MCP",
+                ));
+            };
+            if !server.headers.is_empty()
+                || server.meta.as_ref().is_some_and(|meta| !meta.is_empty())
+            {
+                return Err(invalid("client MCP headers and metadata are unsupported"));
+            }
+            let allowed = self
+                .config
+                .mcp_servers
+                .get(&server.name)
+                .is_some_and(|profile| profile.accepts_url(&server.url));
+            if !allowed || !names.insert(server.name.clone()) {
+                return Err(invalid("MCP server is unapproved or duplicated"));
+            }
+        }
+        Ok(names)
     }
 
     fn interaction_capable(&self) -> bool {
@@ -250,11 +282,8 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
-        let cwd = validate_workspace(
-            &request.cwd,
-            &request.mcp_servers,
-            &request.additional_directories,
-        )?;
+        let cwd = validate_workspace(&request.cwd, &request.additional_directories)?;
+        let mcp = self.mcp_bindings(&request.mcp_servers)?;
 
         let selected = request
             .meta
@@ -266,6 +295,7 @@ impl Server {
             cwd,
             profile,
             role,
+            mcp,
             PortableContext::default(),
             History::default(),
             None,
@@ -280,7 +310,7 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
-        let cwd = validate_workspace(&request.cwd, &request.mcp_servers, &[])?;
+        let cwd = validate_workspace(&request.cwd, &[])?;
         let state = Conversation::decode(&request.state)
             .map_err(|_| invalid("invalid or unsupported portable state"))?;
         let saved_profile = self
@@ -305,10 +335,12 @@ impl Server {
             .map_err(|_| invalid("invalid portable context"))?;
         let history =
             History::import(state.history).map_err(|_| invalid("invalid portable history"))?;
+        let mcp = self.mcp_bindings(&request.mcp_servers)?;
         self.create_session(
             cwd,
             profile,
             request.role_profile.as_deref(),
+            mcp,
             context,
             history,
             Some(&request.state),
@@ -322,6 +354,7 @@ impl Server {
         cwd: PathBuf,
         profile: &str,
         role_profile: Option<&str>,
+        mcp_bindings: BTreeSet<String>,
         context: PortableContext,
         history: History,
         imported: Option<&Value>,
@@ -344,6 +377,14 @@ impl Server {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let session_id = acp::SessionId::new(id.clone());
+        if !mcp_bindings.is_empty() {
+            for profile in self.config.models.values() {
+                profile.remember_credential().await;
+            }
+        }
+        let mcp = ControlledMcpSet::connect(&self.config.mcp_servers, &mcp_bindings)
+            .await
+            .map_err(|_| Error::new(-32000, "approved MCP servers could not be initialized"))?;
         let (runtime, delegation) = if self.config.delegation.enabled() {
             let client = self
                 .client_capabilities
@@ -367,6 +408,7 @@ impl Server {
                     configured,
                     capabilities,
                     delegation.clone(),
+                    &mcp,
                     role,
                     context,
                 )
@@ -385,10 +427,19 @@ impl Server {
             if let Ok(runtime) = runtime {
                 let _ = runtime.close().await;
             }
+            let _ = mcp.close().await;
             return Err(invalid("portable state contains a configured credential"));
         }
-        let runtime = runtime
-            .map_err(|_| Error::new(-32000, "session model or runtime could not be initialized"))?;
+        let runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                let _ = mcp.close().await;
+                return Err(Error::new(
+                    -32000,
+                    "session model or runtime could not be initialized",
+                ));
+            }
+        };
         let id = session_id;
         self.sessions.lock().await.insert(
             id.clone(),
@@ -397,6 +448,8 @@ impl Server {
                 runtime,
                 delegation,
                 role_profile: role_profile.map(str::to_owned),
+                mcp,
+                mcp_bindings,
                 state: Mutex::new(SessionState {
                     profile: profile.to_owned(),
                     reasoning: configured.default_reasoning,
@@ -467,16 +520,16 @@ impl Server {
         request: acp::LoadSessionRequest,
         connection: ConnectionTo<Client>,
     ) -> Result<acp::LoadSessionResponse, Error> {
-        let cwd = validate_workspace(
-            &request.cwd,
-            &request.mcp_servers,
-            &request.additional_directories,
-        )?;
+        let cwd = validate_workspace(&request.cwd, &request.additional_directories)?;
+        let mcp = self.mcp_bindings(&request.mcp_servers)?;
         let session = self.session(&request.session_id).await?;
         let state = session.state.lock().await;
         require_idle(&state)?;
         if cwd != session.cwd {
             return Err(invalid("cwd must match the session logical root"));
+        }
+        if mcp != session.mcp_bindings {
+            return Err(invalid("MCP servers must match the session binding"));
         }
         let history = state
             .history
@@ -680,14 +733,14 @@ impl Server {
                     .map_err(|_| invalid("requested tool is outside the session allowlist"))?
             }
         };
-        let sources = if names.is_empty() {
-            vec![]
-        } else {
-            vec!["builtin"]
-        };
+        let mut sources = BTreeSet::new();
         let tools = names
             .into_iter()
-            .map(|name| json!({"name": name, "source": "builtin"}))
+            .map(|name| {
+                let source = session.mcp.source(&name).unwrap_or("builtin");
+                sources.insert(source);
+                json!({"name": name, "source": source})
+            })
             .collect::<Vec<_>>();
         Ok(json!({"tools": tools, "roleProfile": session.role_profile,
             "maxTurns": session.runtime.max_turns(), "discoverySources": sources}))
@@ -728,7 +781,11 @@ impl Server {
             }
             match session.runtime.close().await {
                 Ok(()) => {
+                    let released = session.mcp.close().await;
                     server.sessions.lock().await.remove(&id);
+                    released.map_err(|_| {
+                        Error::new(-32000, "MCP session release could not be confirmed")
+                    })?;
                     Ok(acp::CloseSessionResponse::new())
                 }
                 Err(_) => {
@@ -748,14 +805,7 @@ impl Server {
     }
 }
 
-fn validate_workspace(
-    cwd: &Path,
-    servers: &[acp::McpServer],
-    extra: &[PathBuf],
-) -> Result<PathBuf, Error> {
-    if !servers.is_empty() {
-        return Err(invalid("the controlled profile requires empty mcpServers"));
-    }
+fn validate_workspace(cwd: &Path, extra: &[PathBuf]) -> Result<PathBuf, Error> {
     if !extra.is_empty() {
         return Err(invalid("additional roots are unsupported"));
     }

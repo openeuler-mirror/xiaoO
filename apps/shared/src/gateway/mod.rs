@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod btw;
 pub mod channel_interaction;
 pub mod controlled_delegation;
+pub mod controlled_mcp;
 pub mod controlled_session;
 pub mod controlled_state;
 mod e2b_runtime;

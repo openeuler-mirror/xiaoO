@@ -237,6 +237,10 @@ stdin = "none"
             .request(99, "session/close", json!({"sessionId": self.session}))
             .await;
         assert!(response.get("result").is_some(), "{response}");
+        self.wait_for_exit().await;
+    }
+
+    async fn wait_for_exit(mut self) {
         drop(self.agent.input);
         assert!(tokio::time::timeout(DEADLINE, self.agent.child.wait())
             .await
@@ -1943,3 +1947,6 @@ async fn model_and_reasoning_are_frozen_per_turn_and_import_resets_reasoning() {
     fixture.close().await;
     model.await.unwrap();
 }
+
+#[path = "http_mcp_test.rs"]
+mod http_mcp;

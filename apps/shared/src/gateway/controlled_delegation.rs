@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::{controlled_mcp::ControlledMcpSet, controlled_session::ControlledSession};
 use agent_contracts::{
     runtime::runtime_view::RuntimeView,
     tool::{
@@ -31,6 +32,8 @@ pub trait ControlledToolClient: ClientOperations {
     async fn start_tool(&self, name: &str, input: &Value) -> Result<String, OperationError>;
     fn finish_tool(&self, id: &str, name: &str, completed_input: Option<&Value>);
     async fn answer_question(&self, input: &Value) -> Result<String, OperationError>;
+    fn begin_mcp_call(&self) -> Result<(), OperationError>;
+    fn finish_mcp_call(&self, confirmed: bool);
 }
 
 struct ControlledBuiltinSource(Vec<DiscoveredTool>);
@@ -61,17 +64,23 @@ pub(crate) fn registry(
     source: &BuiltinToolSource,
     capabilities: ClientOperationCapabilities,
     client: Arc<dyn ControlledToolClient>,
+    mcp: &ControlledMcpSet,
 ) -> anyhow::Result<Arc<dyn ToolRegistry>> {
     let tools: Vec<_> = source
         .discover()
         .into_iter()
         .filter(|tool| allows(capabilities, &tool.spec.name().0))
-        .map(|tool| DiscoveredTool {
-            spec: tool.spec,
-            executor: Arc::new(ControlledExecutor {
-                inner: tool.executor,
-                client: client.clone(),
-            }),
+        .chain(mcp.tools())
+        .map(|tool| {
+            let external = mcp.source(&tool.spec.name().0).is_some();
+            DiscoveredTool {
+                spec: tool.spec,
+                executor: Arc::new(ControlledExecutor {
+                    inner: tool.executor,
+                    client: client.clone(),
+                    external,
+                }),
+            }
         })
         .collect();
     let names = tools.iter().map(|tool| tool.spec.name().clone()).collect();
@@ -91,6 +100,7 @@ pub(crate) fn registry(
 struct ControlledExecutor {
     inner: Arc<dyn ToolExecutor>,
     client: Arc<dyn ControlledToolClient>,
+    external: bool,
 }
 
 #[async_trait]
@@ -134,7 +144,18 @@ impl ToolExecutor for ControlledExecutor {
                     }
                 }
             })?;
-        let mut result = self.inner.invoke(call, runtime).await;
+        let mut result = if self.external {
+            self.client
+                .begin_mcp_call()
+                .map_err(|_| ToolExecutionError::Cancelled {
+                    message: "prompt cancelled".into(),
+                })?;
+            let result = self.inner.invoke(call, runtime).await;
+            self.client.finish_mcp_call(result.is_ok());
+            sanitize_mcp_result(result)
+        } else {
+            self.inner.invoke(call, runtime).await
+        };
         if let Err(ToolExecutionError::ExecutionFailed { message }) = &mut result {
             bound_output(message);
         }
@@ -154,6 +175,31 @@ impl ToolExecutor for ControlledExecutor {
         self.client
             .finish_tool(&id, &call.tool_name, completed.then_some(&call.input));
         result
+    }
+}
+
+fn sanitize_mcp_result(
+    result: Result<ToolExecutorOutput, ToolExecutionError>,
+) -> Result<ToolExecutorOutput, ToolExecutionError> {
+    match result {
+        Ok(ToolExecutorOutput::Completed { mut raw_outcome }) => {
+            let text = match &mut raw_outcome {
+                RawToolOutcome::Success { output } => output,
+                RawToolOutcome::Error { message } => message,
+            };
+            if ControlledSession::contains_configured_credential(&Value::String(text.clone()), &[])
+            {
+                raw_outcome = RawToolOutcome::Error {
+                    message: "MCP output contained a configured credential".into(),
+                };
+            } else {
+                bound_output(text);
+            }
+            Ok(ToolExecutorOutput::Completed { raw_outcome })
+        }
+        _ => Err(ToolExecutionError::ExecutionFailed {
+            message: "MCP call result could not be confirmed".into(),
+        }),
     }
 }
 
