@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as SyncMutex, OnceLock,
@@ -26,11 +27,15 @@ use xiaoo_api::{
 };
 use xiaoo_shared::gateway::{
     controlled_delegation::ClientOperationCapabilities, controlled_session::ControlledSession,
-    TurnOutcome,
+    controlled_state::PortableContext, TurnOutcome,
 };
 
 use super::{
     delegation::{Delegation, DelegationOutcome},
+    state::{
+        Conversation, ExportRequest, History, HistoryEvent, ImportRequest, STATE_FORMAT,
+        STATE_VERSION,
+    },
     Config,
 };
 use crate::build_identity::{COMMIT, VERSION};
@@ -58,6 +63,7 @@ struct Server {
 }
 
 struct Session {
+    cwd: PathBuf,
     runtime: ControlledSession,
     delegation: Option<Arc<Delegation>>,
     state: Mutex<SessionState>,
@@ -65,6 +71,8 @@ struct Session {
 
 struct SessionState {
     profile: String,
+    history: History,
+    export_blocked: bool,
     active: Option<ActivePrompt>,
     closing: bool,
 }
@@ -106,10 +114,14 @@ impl Server {
             "controlled-text"
         };
         let capabilities = acp::AgentCapabilities::new()
+            .load_session(true)
             .session_capabilities(
                 acp::SessionCapabilities::new().close(acp::SessionCloseCapabilities::new()),
             )
-            .meta(meta(PROFILE_META, json!({"mode": mode, "version": 1})));
+            .meta(meta(PROFILE_META, json!({
+                "mode": mode, "version": 1,
+                "state": {"format": STATE_FORMAT, "version": STATE_VERSION, "readVersions": [STATE_VERSION]},
+            })));
         Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(capabilities)
             .agent_info(acp::Implementation::new("xiaoo", VERSION))
@@ -153,15 +165,11 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
-        if !request.mcp_servers.is_empty() {
-            return Err(invalid("the controlled profile requires empty mcpServers"));
-        }
-        if !request.additional_directories.is_empty() {
-            return Err(invalid("additional roots are unsupported"));
-        }
-        if !request.cwd.is_absolute() {
-            return Err(invalid("cwd must be absolute"));
-        }
+        validate_workspace(
+            &request.cwd,
+            &request.mcp_servers,
+            &request.additional_directories,
+        )?;
 
         let selected = request
             .meta
@@ -176,6 +184,68 @@ impl Server {
             None => &self.config.default_model,
             _ => return Err(invalid("invalid xiaoO session options")),
         };
+        self.create_session(
+            request.cwd,
+            profile,
+            PortableContext::default(),
+            History::default(),
+            None,
+            connection,
+        )
+        .await
+    }
+
+    async fn import_session(
+        &self,
+        request: ImportRequest,
+        connection: ConnectionTo<Client>,
+    ) -> Result<acp::NewSessionResponse, Error> {
+        self.require_initialize()?;
+        validate_workspace(&request.cwd, &request.mcp_servers, &[])?;
+        let state = Conversation::decode(&request.state)
+            .map_err(|_| invalid("invalid or unsupported portable state"))?;
+        let saved_profile = self
+            .config
+            .models
+            .get(&state.model_profile)
+            .ok_or_else(|| invalid("unknown saved model profile"))?;
+        let profile = request
+            .model_profile
+            .as_deref()
+            .unwrap_or(&state.model_profile);
+        if profile != state.model_profile && saved_profile.contains_credential(&request.state).await
+        {
+            return Err(invalid("portable state contains a configured credential"));
+        }
+        let context = PortableContext {
+            messages: state.messages,
+            plan: state.plan,
+        };
+        context
+            .validate()
+            .map_err(|_| invalid("invalid portable context"))?;
+        let history =
+            History::import(state.history).map_err(|_| invalid("invalid portable history"))?;
+        self.create_session(
+            request.cwd,
+            profile,
+            context,
+            history,
+            Some(&request.state),
+            connection,
+        )
+        .await
+    }
+
+    async fn create_session(
+        &self,
+        cwd: PathBuf,
+        profile: &str,
+        context: PortableContext,
+        history: History,
+        imported: Option<&Value>,
+        connection: ConnectionTo<Client>,
+    ) -> Result<acp::NewSessionResponse, Error> {
         let configured = self
             .config
             .models
@@ -201,36 +271,114 @@ impl Server {
             (
                 ControlledSession::open_delegated(
                     id,
-                    request.cwd,
+                    cwd.clone(),
                     configured,
                     capabilities,
                     delegation.clone(),
+                    context,
                 )
                 .await,
                 Some(delegation),
             )
         } else {
             (
-                ControlledSession::open(id, request.cwd, configured).await,
+                ControlledSession::open(id, cwd.clone(), configured, context).await,
                 None,
             )
         };
         let runtime = runtime
             .map_err(|_| Error::new(-32000, "session model or runtime could not be initialized"))?;
+        if imported.is_some_and(|state| runtime.contains_credential(state)) {
+            let _ = runtime.close().await;
+            return Err(invalid("portable state contains a configured credential"));
+        }
         let id = session_id;
         self.sessions.lock().await.insert(
             id.clone(),
             Arc::new(Session {
+                cwd,
                 runtime,
                 delegation,
                 state: Mutex::new(SessionState {
-                    profile: profile.clone(),
+                    profile: profile.to_owned(),
+                    history,
+                    export_blocked: false,
                     active: None,
                     closing: false,
                 }),
             }),
         );
         Ok(acp::NewSessionResponse::new(id).config_options(self.options(profile)))
+    }
+
+    async fn export_session(&self, request: ExportRequest) -> Result<Value, Error> {
+        let session = self.session(&request.session_id).await?;
+        let state = session.state.lock().await;
+        require_idle(&state)?;
+        if session
+            .delegation
+            .as_ref()
+            .is_some_and(|delegation| delegation.is_uncertain())
+        {
+            return Err(Error::new(-32000, "operation_result_unknown"));
+        }
+        if state.export_blocked {
+            return Err(Error::new(
+                -32000,
+                "workspace changed during an incomplete prompt",
+            ));
+        }
+        let context = session
+            .runtime
+            .portable_context()
+            .await
+            .map_err(|_| Error::new(-32000, "conversation cannot be exported"))?;
+        let raw = Conversation::encode(&state.profile, context, &state.history)
+            .map_err(|_| Error::new(-32000, "conversation exceeds portable state limits"))?;
+        if session.runtime.contains_credential(&raw) {
+            return Err(Error::new(
+                -32000,
+                "conversation contains a configured credential",
+            ));
+        }
+        Ok(json!({"state": raw}))
+    }
+
+    async fn load_session(
+        &self,
+        request: acp::LoadSessionRequest,
+        connection: ConnectionTo<Client>,
+    ) -> Result<acp::LoadSessionResponse, Error> {
+        validate_workspace(
+            &request.cwd,
+            &request.mcp_servers,
+            &request.additional_directories,
+        )?;
+        let session = self.session(&request.session_id).await?;
+        let state = session.state.lock().await;
+        require_idle(&state)?;
+        if request.cwd != session.cwd {
+            return Err(invalid("cwd must match the session logical root"));
+        }
+        let history = state
+            .history
+            .as_json()
+            .map_err(|_| Error::new(-32000, "history replay could not be encoded"))?;
+        if session.runtime.contains_credential(&history) {
+            return Err(Error::new(
+                -32000,
+                "history contains a configured credential",
+            ));
+        }
+        for update in state.history.updates() {
+            connection
+                .send_notification(acp::SessionNotification::new(
+                    request.session_id.clone(),
+                    update,
+                ))
+                .map_err(|_| Error::new(-32000, "history replay could not be delivered"))?;
+        }
+        Ok(acp::LoadSessionResponse::new().config_options(self.options(&state.profile)))
     }
 
     async fn select_model(
@@ -289,19 +437,48 @@ impl Server {
         {
             return responder.respond_with_error(Error::new(-32000, "operation_result_unknown"));
         }
+        let mut history = state.history.clone();
+        if history
+            .push(HistoryEvent::User { text: text.clone() })
+            .is_err()
+        {
+            return responder
+                .respond_with_error(Error::new(-32000, "session history limit reached"));
+        }
+        let boundary = match session.runtime.boundary().await {
+            Ok(boundary) => boundary,
+            Err(_) => return responder.respond_with_error(Error::internal_error()),
+        };
         let cancel = self.disconnect.child_token();
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
         let task = tokio::spawn(async move {
-            let result = run_prompt(
+            let mut capture = PromptCapture {
+                history,
+                changed_workspace: false,
+            };
+            let mut result = run_prompt(
                 &task_session,
                 text,
                 task_cancel,
                 &request.session_id,
                 &connection,
+                &mut capture,
             )
             .await;
             let mut state = task_session.state.lock().await;
+            if result
+                .as_ref()
+                .is_ok_and(|response| response.stop_reason != acp::StopReason::Cancelled)
+            {
+                state.history = capture.history;
+            } else {
+                state.export_blocked |= capture.changed_workspace;
+                if task_session.runtime.rollback(boundary).await.is_err() {
+                    state.export_blocked = true;
+                    result = Err(Error::new(-32000, "prompt state could not be rolled back"));
+                }
+            }
             // Serialize terminal response and idle admission for this session.
             let _ = responder.respond_with_result(result);
             state.active = None;
@@ -374,6 +551,23 @@ impl Server {
             )),
         }
     }
+}
+
+fn validate_workspace(
+    cwd: &Path,
+    servers: &[acp::McpServer],
+    extra: &[PathBuf],
+) -> Result<(), Error> {
+    if !servers.is_empty() {
+        return Err(invalid("the controlled profile requires empty mcpServers"));
+    }
+    if !extra.is_empty() {
+        return Err(invalid("additional roots are unsupported"));
+    }
+    if !cwd.is_absolute() || !cwd.to_str().is_some_and(|path| !path.contains('\0')) {
+        return Err(invalid("cwd must be an absolute UTF-8 path"));
+    }
+    Ok(())
 }
 
 fn require_idle(state: &SessionState) -> Result<(), Error> {
@@ -496,12 +690,18 @@ impl LoopEventSink for TurnOutput {
     fn on_loop_end(&self, _: &AgentId, _: &LoopEndSummary) {}
 }
 
+struct PromptCapture {
+    history: History,
+    changed_workspace: bool,
+}
+
 async fn run_prompt(
     session: &Session,
     text: String,
     cancel: CancellationToken,
     id: &acp::SessionId,
     connection: &ConnectionTo<Client>,
+    capture: &mut PromptCapture,
 ) -> Result<acp::PromptResponse, Error> {
     let (sender, mut receiver) = mpsc::channel(UPDATE_BUFFER);
     let updates = TurnUpdates {
@@ -520,8 +720,16 @@ async fn run_prompt(
     let turn = session.runtime.prompt(text, output, cancel.clone());
     tokio::pin!(turn);
 
-    let emit = |queued| match queued {
+    let mut history_full = false;
+    let mut emit = |queued| match queued {
         QueuedUpdate::Notification(update) => {
+            if let Some(event) = HistoryEvent::capture(&update) {
+                if capture.history.push(event).is_err() {
+                    history_full = true;
+                    updates.fail();
+                    return;
+                }
+            }
             if connection
                 .send_notification(acp::SessionNotification::new(id.clone(), update))
                 .is_err()
@@ -544,7 +752,8 @@ async fn run_prompt(
     }
     let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
     if let Some(delegation) = &session.delegation {
-        let outcome = delegation.settle().await;
+        let (outcome, changed_workspace) = delegation.settle().await;
+        capture.changed_workspace = changed_workspace;
         while let Ok(update) = receiver.try_recv() {
             emit(update);
         }
@@ -556,6 +765,11 @@ async fn run_prompt(
         if let Some(message) = message {
             return Err(Error::new(-32000, message).data(json!({"usage": usage})));
         }
+    }
+    if history_full {
+        return Err(
+            Error::new(-32000, "session history limit reached").data(json!({"usage": usage}))
+        );
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
         return Err(
@@ -584,6 +798,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let cancel = Arc::clone(&server);
     let close = Arc::clone(&server);
     let tools_list = Arc::clone(&server);
+    let export = Arc::clone(&server);
+    let import = Arc::clone(&server);
+    let load = Arc::clone(&server);
     let agent = Agent
         .builder()
         .name("xiaoo")
@@ -620,6 +837,28 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         .on_receive_request(
             async move |request: ToolsListRequest, responder: Responder<Value>, _| {
                 responder.respond_with_result(tools_list.tools_list(request).await)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ExportRequest, responder: Responder<Value>, _| {
+                responder.respond_with_result(export.export_session(request).await)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ImportRequest,
+                        responder: Responder<acp::NewSessionResponse>,
+                        connection| {
+                responder.respond_with_result(import.import_session(request, connection).await)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::LoadSessionRequest,
+                        responder: Responder<acp::LoadSessionResponse>,
+                        connection| {
+                responder.respond_with_result(load.load_session(request, connection).await)
             },
             agent_client_protocol::on_receive_request!(),
         )

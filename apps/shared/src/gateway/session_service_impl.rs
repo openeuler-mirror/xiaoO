@@ -1478,12 +1478,44 @@ impl CoreBackedSessionService {
         turn_result
     }
 
+    pub(crate) async fn open_controlled_session(
+        &self,
+        request: SessionOpenRequest,
+        initial: Option<xiaoo_api::runtime::LoopStateSnapshot>,
+    ) -> Result<SessionRecord, SessionServiceError> {
+        debug_assert!(self.backend_manager.is_controlled());
+        self.open_session_inner(request, initial).await
+    }
+
+    pub(crate) async fn restore_controlled_turn(
+        &self,
+        id: &str,
+        loop_state: Option<xiaoo_api::runtime::LoopStateSnapshot>,
+    ) -> Result<(), SessionServiceError> {
+        debug_assert!(self.backend_manager.is_controlled());
+        let handle = self
+            .sessions_handler
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SessionServiceError::SessionNotFound {
+                session_id: id.to_owned(),
+            })?;
+        handle
+            .supervisor()
+            .restore_controlled_turn(loop_state)
+            .await;
+        Ok(())
+    }
+
     /// Body of [`SessionControlPlane::open_session`] after the lease has been
     /// acquired. Contains the original open / resume + state-preservation
     /// logic. The trait impl wraps this with lease acquire + rollback.
     async fn open_session_inner(
         &self,
         request: SessionOpenRequest,
+        initial: Option<xiaoo_api::runtime::LoopStateSnapshot>,
     ) -> Result<SessionRecord, SessionServiceError> {
         let initialization_lock = self.runtime_initialization_lock(&request.session_id).await;
         let _initialization_guard = initialization_lock.lock().await;
@@ -1520,6 +1552,7 @@ impl CoreBackedSessionService {
         }
 
         let mut session = Self::build_session_for_open(&request, &resolved);
+        session.loop_state = initial;
         // Preserve state from any pre-existing store record (e.g. imported
         // via `/load`). Without this, `build_session_for_open` would
         // initialise `loop_state`/`memory_snapshot` to `None` and the
@@ -1878,7 +1911,7 @@ impl SessionControlPlane for CoreBackedSessionService {
                     session_id: request.session_id.clone(),
                 });
             }
-            return self.open_session_inner(request).await;
+            return self.open_session_inner(request, None).await;
         };
 
         if is_daemon_principal(client_id) {
@@ -1930,7 +1963,7 @@ impl SessionControlPlane for CoreBackedSessionService {
         // a lease that was taken over by another client (via the stale
         // path) while we were building the session is left untouched (the
         // new holder wins).
-        match self.open_session_inner(request.clone()).await {
+        match self.open_session_inner(request.clone(), None).await {
             Ok(record) => Ok(record),
             Err(error) => {
                 self.sessions_lease

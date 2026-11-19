@@ -244,7 +244,11 @@ async fn controlled_text_session_over_stdio() {
         handshake["agentCapabilities"]["_meta"][PROFILE]["mode"],
         "controlled-text"
     );
-    assert_ne!(handshake["agentCapabilities"]["loadSession"], true);
+    assert_eq!(handshake["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        handshake["agentCapabilities"]["_meta"][PROFILE]["state"]["readVersions"],
+        json!([1])
+    );
     assert_ne!(
         handshake["agentCapabilities"]["mcpCapabilities"]["http"],
         true

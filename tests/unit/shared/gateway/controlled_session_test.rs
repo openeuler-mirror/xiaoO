@@ -22,6 +22,7 @@ async fn controlled_open_requires_a_bound_backend() {
         &profile,
         Arc::new(BackendManager::new_controlled()),
         Arc::new(EmptyToolRegistry::new()),
+        PortableContext::default(),
     )
     .await
     .err()
@@ -124,6 +125,51 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
         (report.input_tokens, report.output_tokens),
         (Some(4), Some(2))
     );
+}
+
+#[tokio::test]
+async fn portable_context_uses_fresh_runtime_and_todo_identities() {
+    use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
+
+    let temp = tempfile::tempdir().unwrap();
+    let credential = temp.path().join("key");
+    std::fs::write(&credential, "test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "openai".into(),
+        model: "test-model".into(),
+        api_base: Some("http://127.0.0.1:1/v1/chat/completions".into()),
+        api_key_env: None,
+        api_key_file: Some(credential),
+        context_window: None,
+    };
+    let mut sessions = Vec::new();
+    for id in ["restored-a", "restored-b"] {
+        let session = ControlledSession::open(
+            id.into(),
+            temp.path().to_owned(),
+            &profile,
+            PortableContext {
+                messages: Vec::new(),
+                plan: vec![PortableTodo {
+                    id: Some("task".into()),
+                    content: "saved todo".into(),
+                    status: PortableTodoStatus::Pending,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let record = session.store.load(id).await.unwrap();
+        assert_eq!(record.session_id, id);
+        assert_eq!(record.conversation_id, id);
+        assert_eq!(record.loop_state.unwrap().session_id, id);
+        assert_eq!(checkpoint_todos(id)[0].content, "saved todo");
+        sessions.push(session);
+    }
+    sessions[0].close().await.unwrap();
+    assert!(checkpoint_todos("restored-a").is_empty());
+    assert_eq!(checkpoint_todos("restored-b")[0].content, "saved todo");
+    sessions[1].close().await.unwrap();
 }
 
 #[tokio::test]

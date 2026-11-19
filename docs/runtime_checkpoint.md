@@ -231,6 +231,19 @@ Resume only returns the current snapshot of an existing session handle. It does
 not create a checkpoint, does not create a branch, and does not change backend
 placement.
 
+## ACP conversation attachment
+
+The [ACP portable state](acp.md#portable-conversation-state) is a versioned
+conversation attachment saved by the client. It contains model context,
+visible replay history, and todos. Each import creates a fresh runtime and
+resolves the model from the launcher configuration.
+
+The client owns the matching workspace snapshot and its checkout. Freeze
+writes and prompts from ACP export through workspace snapshot completion.
+Present the original logical root in each restored workspace; the client
+maps that root to the separate physical checkout. The attachment contains no
+backend checkpoint reference or runtime credentials.
+
 ## Module Layout
 
 - Runtime checkpoint API types live at `apps/shared/src/runtime_checkpoint.rs`

@@ -64,6 +64,7 @@ struct ActiveTurn {
     tasks: TaskTracker,
     calls: Mutex<HashSet<acp::ToolCallId>>,
     question: AtomicBool,
+    changed_workspace: AtomicBool,
 }
 
 pub(crate) enum DelegationOutcome {
@@ -103,17 +104,18 @@ impl Delegation {
             tasks: TaskTracker::new(),
             calls: Mutex::default(),
             question: AtomicBool::default(),
+            changed_workspace: AtomicBool::default(),
         }));
     }
 
-    pub async fn settle(&self) -> DelegationOutcome {
+    pub async fn settle(&self) -> (DelegationOutcome, bool) {
         let turn = self
             .active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
         let Some(turn) = turn else {
-            return DelegationOutcome::Settled;
+            return (DelegationOutcome::Settled, false);
         };
         turn.cancel.cancel();
         turn.tasks.close();
@@ -127,13 +129,14 @@ impl Delegation {
                 .updates
                 .emit(tool_status(id, acp::ToolCallStatus::Failed));
         }
-        if self.is_uncertain() {
+        let outcome = if self.is_uncertain() {
             DelegationOutcome::Uncertain
         } else if turn.question.load(Ordering::Acquire) {
             DelegationOutcome::InteractionRequired
         } else {
             DelegationOutcome::Settled
-        }
+        };
+        (outcome, turn.changed_workspace.load(Ordering::Acquire))
     }
 
     fn turn(&self) -> Result<Arc<ActiveTurn>, OperationError> {
@@ -370,7 +373,10 @@ impl ClientOperations for Delegation {
                     result = timeout(REQUEST_TIMEOUT, &mut response) => result,
                 };
                 match result {
-                    Ok(Ok(_)) => Ok(()),
+                    Ok(Ok(_)) => {
+                        worker.changed_workspace.store(true, Ordering::Release);
+                        Ok(())
+                    }
                     Ok(Err(error)) if definitive_rejection(&error) => Err(denied()),
                     _ => {
                         uncertain.store(true, Ordering::Release);
@@ -414,6 +420,10 @@ impl TerminalController {
         if self.turn.cancel.is_cancelled() {
             return Err(cancelled());
         }
+        // Explicit shell calls carry only "-c" and the command. The
+        // fixed stat and ripgrep wrappers carry their parameters as argv.
+        let may_change_workspace =
+            command.command == "mkdir" || (command.command == "bash" && command.args.len() == 2);
         let deadline = Instant::now() + command.timeout;
         let request = acp::CreateTerminalRequest::new(self.session.clone(), command.command)
             .args(command.args)
@@ -432,6 +442,9 @@ impl TerminalController {
             Ok(Err(error)) if definitive_rejection(&error) => return Err(denied()),
             _ => return Err(self.mark_uncertain()),
         };
+        if may_change_workspace {
+            self.turn.changed_workspace.store(true, Ordering::Release);
+        }
 
         let waited = tokio::select! {
             biased;

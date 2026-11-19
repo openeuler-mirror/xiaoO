@@ -55,6 +55,7 @@ async fn scripted_model(
                 "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "scripted",
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {
                     "content": "Preparing client call. ",
+                    "reasoning_content": "fixture reasoning",
                     "tool_calls": [{"index": 0, "id": format!("call-{index}"), "type": "function",
                     "function": {"name": name, "arguments": args.to_string()}}]
                 }}],
@@ -232,6 +233,16 @@ stdin = "none"
             .unwrap()
             .unwrap()
             .success());
+        let mut stderr = String::new();
+        self.agent
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(!stderr.contains("isolated-test-token"));
     }
 }
 
@@ -608,4 +619,210 @@ async fn cancel_terminal(stage: &str, confirm_release: bool) {
     assert!(started.unwrap().elapsed() < Duration::from_secs(5));
     model.await.unwrap();
     fixture.close().await;
+}
+
+async fn state_updates(agent: &mut Agent, id: u32, method: &str, params: Value) -> Vec<Value> {
+    let session = params["sessionId"].clone();
+    agent.send(Some(id), method, params).await;
+    let mut updates = Vec::new();
+    loop {
+        let message = agent.next().await;
+        if message.get("method").is_none() {
+            assert_eq!(message["id"], id);
+            assert!(message.get("result").is_some(), "{message}");
+            return updates;
+        }
+        assert_eq!(message["method"], "session/update");
+        assert!(message.get("id").is_none(), "unexpected reverse request");
+        assert_eq!(message["params"]["sessionId"], session);
+        updates.push(message["params"]["update"].clone());
+    }
+}
+
+async fn portable_export(branch: &mut Fixture, id: u32) -> Value {
+    branch
+        .agent
+        .request(
+            id,
+            "_org.openeuler.xiaoo/session/export",
+            json!({"sessionId": branch.session}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn portable_state_restores_tool_history_in_independent_processes() {
+    let (endpoint, original_model) = scripted_model(
+        IN_MEMORY_TOOLS,
+        vec![("todo_write", json!({"todos":[{"content":"original task","status":"completed","activeForm":"Finishing"}]}), None)],
+        true,
+    ).await;
+    let logical = tempfile::tempdir().unwrap();
+    let cwd = logical.path();
+    let mut original = Fixture::start(&endpoint, "ask", json!({})).await;
+    let original_id = original
+        .agent
+        .request(4, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await["result"]["sessionId"]
+        .clone();
+    original.session = original_id.clone();
+    let observed = state_updates(
+        &mut original.agent,
+        5,
+        "session/prompt",
+        json!({
+            "sessionId": original_id, "prompt": [{"type":"text", "text":"original prompt"}]
+        }),
+    )
+    .await;
+    assert!(observed
+        .iter()
+        .any(|event| event["sessionUpdate"] == "plan"));
+    let exported = portable_export(&mut original, 6).await;
+    let saved = &exported["result"]["state"];
+    assert_eq!(saved["format"], "xiaoo-acp-conversation");
+    assert_eq!(saved["version"], 1);
+    assert!(!saved.to_string().contains(original_id.as_str().unwrap()));
+    assert!(!saved.to_string().contains("ACP_TEST_KEY"));
+    assert!(saved["messages"].as_array().unwrap().iter().any(|message| {
+        message["reasoning_content"] == "fixture reasoning"
+            && message["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["type"] == "tool_use")
+    }));
+    original_model.await.unwrap();
+    original.close().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        let mut histories = Vec::new();
+        for user in ["branch-a-only", "branch-b-only", "isolated-test-token"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let mut messages = request["messages"].as_array().unwrap().clone();
+            let prompt = messages.pop().unwrap();
+            assert_eq!(prompt["role"], "user");
+            assert!(prompt["content"].to_string().contains(user));
+            histories.push(messages);
+            reply(&mut socket, "scripted", "continued", None).await;
+        }
+        histories
+    });
+
+    let mut branches = Vec::new();
+    for marker in ["branch-a-only", "branch-b-only"] {
+        let mut branch = Fixture::start(&endpoint, "ask", json!({})).await;
+        let old = branch
+            .agent
+            .request(
+                4,
+                "session/load",
+                json!({"sessionId": original_id, "cwd": cwd, "mcpServers": []}),
+            )
+            .await;
+        assert!(old.get("error").is_some());
+        if branches.is_empty() {
+            let mut unknown = saved.clone();
+            unknown["version"] = json!(999);
+            let rejected = branch
+                .agent
+                .request(
+                    5,
+                    "_org.openeuler.xiaoo/session/import",
+                    json!({
+                        "state": unknown, "cwd": cwd, "mcpServers": []
+                    }),
+                )
+                .await;
+            assert!(rejected.get("error").is_some());
+        }
+        let imported = branch
+            .agent
+            .request(
+                6,
+                "_org.openeuler.xiaoo/session/import",
+                json!({
+                    "state": saved, "cwd": cwd, "mcpServers": []
+                }),
+            )
+            .await;
+        branch.session = imported["result"]["sessionId"].clone();
+        assert!(branch.session.is_string(), "{imported}");
+        assert_ne!(branch.session, original_id);
+        let replay = state_updates(
+            &mut branch.agent,
+            7,
+            "session/load",
+            json!({
+                "sessionId": branch.session, "cwd": cwd, "mcpServers": []
+            }),
+        )
+        .await;
+        assert_eq!(replay[0]["sessionUpdate"], "user_message_chunk");
+        assert_eq!(replay[0]["content"]["text"], "original prompt");
+        assert_eq!(replay.len(), observed.len() + 1);
+        assert!(replay
+            .iter()
+            .any(|event| event["sessionUpdate"] == "tool_call_update"
+                && event["status"] == "completed"));
+        assert!(replay.iter().any(|event| event["sessionUpdate"] == "plan"));
+
+        state_updates(
+            &mut branch.agent,
+            8,
+            "session/prompt",
+            json!({
+                "sessionId": branch.session, "prompt": [{"type":"text", "text":marker}]
+            }),
+        )
+        .await;
+        let continued = portable_export(&mut branch, 9).await["result"]["state"].to_string();
+        assert!(continued.contains(marker));
+        if marker == "branch-b-only" {
+            assert!(!continued.contains("branch-a-only"));
+        }
+        branches.push((branch, replay));
+    }
+    let (second, second_replay) = branches.pop().unwrap();
+    let (mut first, first_replay) = branches.pop().unwrap();
+    assert_ne!(first.session, second.session);
+    assert_eq!(first_replay, second_replay);
+
+    state_updates(
+        &mut first.agent,
+        10,
+        "session/prompt",
+        json!({
+            "sessionId": first.session, "prompt": [{"type":"text", "text":"isolated-test-token"}]
+        }),
+    )
+    .await;
+    let rejected = portable_export(&mut first, 11).await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "conversation contains a configured credential"
+    );
+    first.close().await;
+    second.close().await;
+
+    let histories = model.await.unwrap();
+    assert_eq!(histories[0], histories[1]);
+    let call = histories[0]
+        .iter()
+        .find_map(|message| {
+            message["tool_calls"]
+                .as_array()
+                .and_then(|calls| calls.first())
+        })
+        .unwrap();
+    assert_eq!(call["function"]["name"], "todo_write");
+    assert!(histories[0]
+        .iter()
+        .any(|message| { message["role"] == "tool" && message["tool_call_id"] == call["id"] }));
 }
