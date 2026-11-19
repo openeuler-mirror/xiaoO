@@ -165,7 +165,7 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
-        validate_workspace(
+        let cwd = validate_workspace(
             &request.cwd,
             &request.mcp_servers,
             &request.additional_directories,
@@ -185,7 +185,7 @@ impl Server {
             _ => return Err(invalid("invalid xiaoO session options")),
         };
         self.create_session(
-            request.cwd,
+            cwd,
             profile,
             PortableContext::default(),
             History::default(),
@@ -201,7 +201,7 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
-        validate_workspace(&request.cwd, &request.mcp_servers, &[])?;
+        let cwd = validate_workspace(&request.cwd, &request.mcp_servers, &[])?;
         let state = Conversation::decode(&request.state)
             .map_err(|_| invalid("invalid or unsupported portable state"))?;
         let saved_profile = self
@@ -213,9 +213,8 @@ impl Server {
             .model_profile
             .as_deref()
             .unwrap_or(&state.model_profile);
-        if profile != state.model_profile && saved_profile.contains_credential(&request.state).await
-        {
-            return Err(invalid("portable state contains a configured credential"));
+        if profile != state.model_profile {
+            saved_profile.remember_credential().await;
         }
         let context = PortableContext {
             messages: state.messages,
@@ -227,7 +226,7 @@ impl Server {
         let history =
             History::import(state.history).map_err(|_| invalid("invalid portable history"))?;
         self.create_session(
-            request.cwd,
+            cwd,
             profile,
             context,
             history,
@@ -288,7 +287,9 @@ impl Server {
         };
         let runtime = runtime
             .map_err(|_| Error::new(-32000, "session model or runtime could not be initialized"))?;
-        if imported.is_some_and(|state| runtime.contains_credential(state)) {
+        if imported.is_some_and(|state| {
+            ControlledSession::contains_configured_credential(state, &history.logical_messages())
+        }) {
             let _ = runtime.close().await;
             return Err(invalid("portable state contains a configured credential"));
         }
@@ -335,7 +336,10 @@ impl Server {
             .map_err(|_| Error::new(-32000, "conversation cannot be exported"))?;
         let raw = Conversation::encode(&state.profile, context, &state.history)
             .map_err(|_| Error::new(-32000, "conversation exceeds portable state limits"))?;
-        if session.runtime.contains_credential(&raw) {
+        if ControlledSession::contains_configured_credential(
+            &raw,
+            &state.history.logical_messages(),
+        ) {
             return Err(Error::new(
                 -32000,
                 "conversation contains a configured credential",
@@ -349,7 +353,7 @@ impl Server {
         request: acp::LoadSessionRequest,
         connection: ConnectionTo<Client>,
     ) -> Result<acp::LoadSessionResponse, Error> {
-        validate_workspace(
+        let cwd = validate_workspace(
             &request.cwd,
             &request.mcp_servers,
             &request.additional_directories,
@@ -357,14 +361,17 @@ impl Server {
         let session = self.session(&request.session_id).await?;
         let state = session.state.lock().await;
         require_idle(&state)?;
-        if request.cwd != session.cwd {
+        if cwd != session.cwd {
             return Err(invalid("cwd must match the session logical root"));
         }
         let history = state
             .history
             .as_json()
             .map_err(|_| Error::new(-32000, "history replay could not be encoded"))?;
-        if session.runtime.contains_credential(&history) {
+        if ControlledSession::contains_configured_credential(
+            &history,
+            &state.history.logical_messages(),
+        ) {
             return Err(Error::new(
                 -32000,
                 "history contains a configured credential",
@@ -557,17 +564,15 @@ fn validate_workspace(
     cwd: &Path,
     servers: &[acp::McpServer],
     extra: &[PathBuf],
-) -> Result<(), Error> {
+) -> Result<PathBuf, Error> {
     if !servers.is_empty() {
         return Err(invalid("the controlled profile requires empty mcpServers"));
     }
     if !extra.is_empty() {
         return Err(invalid("additional roots are unsupported"));
     }
-    if !cwd.is_absolute() || !cwd.to_str().is_some_and(|path| !path.contains('\0')) {
-        return Err(invalid("cwd must be an absolute UTF-8 path"));
-    }
-    Ok(())
+    ControlledSession::normalize_workspace_root(cwd)
+        .map_err(|_| invalid("cwd must be a valid absolute UTF-8 path"))
 }
 
 fn require_idle(state: &SessionState) -> Result<(), Error> {
@@ -720,12 +725,12 @@ async fn run_prompt(
     let turn = session.runtime.prompt(text, output, cancel.clone());
     tokio::pin!(turn);
 
-    let mut history_full = false;
+    let mut history_error = None;
     let mut emit = |queued| match queued {
         QueuedUpdate::Notification(update) => {
             if let Some(event) = HistoryEvent::capture(&update) {
-                if capture.history.push(event).is_err() {
-                    history_full = true;
+                if let Err(error) = capture.history.push(event) {
+                    history_error.get_or_insert(error);
                     updates.fail();
                     return;
                 }
@@ -766,10 +771,8 @@ async fn run_prompt(
             return Err(Error::new(-32000, message).data(json!({"usage": usage})));
         }
     }
-    if history_full {
-        return Err(
-            Error::new(-32000, "session history limit reached").data(json!({"usage": usage}))
-        );
+    if let Some(error) = history_error {
+        return Err(Error::new(-32000, error.to_string()).data(json!({"usage": usage})));
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
         return Err(
@@ -786,6 +789,12 @@ async fn run_prompt(
             return Err(Error::new(-32000, "prompt failed").data(json!({"usage": usage})));
         }
     };
+    if reason != acp::StopReason::Cancelled {
+        capture
+            .history
+            .ensure_complete()
+            .map_err(|error| Error::new(-32000, error.to_string()).data(json!({"usage": usage})))?;
+    }
     Ok(acp::PromptResponse::new(reason).meta(meta(USAGE_META, usage)))
 }
 

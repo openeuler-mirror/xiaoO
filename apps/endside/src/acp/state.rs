@@ -243,54 +243,22 @@ fn text_chunk(chunk: &acp::ContentChunk) -> Option<String> {
 pub struct History {
     events: Vec<HistoryEvent>,
     bytes: usize,
+    calls: HashMap<String, bool>,
 }
 
 impl History {
     pub fn import(events: Vec<HistoryEvent>) -> anyhow::Result<Self> {
         let mut history = Self::default();
-        let mut calls = HashMap::new();
         for event in events {
-            match &event {
-                HistoryEvent::ToolCall { id, title, .. } => {
-                    anyhow::ensure!(
-                        !id.is_empty()
-                            && id.len() <= 256
-                            && !title.is_empty()
-                            && title.len() <= 128,
-                        "invalid replay tool call"
-                    );
-                    anyhow::ensure!(
-                        calls.insert(id.clone(), false).is_none(),
-                        "duplicate replay tool call"
-                    );
-                }
-                HistoryEvent::ToolStatus {
-                    id,
-                    status: ToolStatus::InProgress,
-                } => {
-                    let running = calls
-                        .get_mut(id)
-                        .ok_or_else(|| anyhow::anyhow!("unpaired replay tool update"))?;
-                    anyhow::ensure!(!*running, "duplicate replay tool progress");
-                    *running = true;
-                }
-                HistoryEvent::ToolStatus { id, .. } => {
-                    anyhow::ensure!(calls.remove(id).is_some(), "unpaired replay tool update");
-                }
-                HistoryEvent::User { .. } => {
-                    anyhow::ensure!(calls.is_empty(), "unfinished replay tool call")
-                }
-                HistoryEvent::Plan { entries } => anyhow::ensure!(
-                    entries.len() <= 256
-                        && entries.iter().all(|entry| !entry.content.trim().is_empty()),
-                    "invalid replay plan"
-                ),
-                _ => (),
-            }
             history.push(event)?;
         }
-        anyhow::ensure!(calls.is_empty(), "unfinished replay tool call");
+        history.ensure_complete()?;
         Ok(history)
+    }
+
+    pub fn ensure_complete(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.calls.is_empty(), "unfinished replay tool call");
+        Ok(())
     }
 
     pub fn push(&mut self, event: HistoryEvent) -> anyhow::Result<()> {
@@ -299,6 +267,40 @@ impl History {
             self.events.len() < HISTORY_EVENTS && self.bytes + size <= HISTORY_BYTES,
             "session history limit reached",
         );
+        match &event {
+            HistoryEvent::ToolCall { id, title, .. } => {
+                anyhow::ensure!(
+                    !id.is_empty() && id.len() <= 256 && !title.is_empty() && title.len() <= 128,
+                    "invalid replay tool call"
+                );
+                anyhow::ensure!(!self.calls.contains_key(id), "duplicate replay tool call");
+                self.calls.insert(id.clone(), false);
+            }
+            HistoryEvent::ToolStatus {
+                id,
+                status: ToolStatus::InProgress,
+            } => {
+                let running = self
+                    .calls
+                    .get_mut(id)
+                    .ok_or_else(|| anyhow::anyhow!("unpaired replay tool update"))?;
+                anyhow::ensure!(!*running, "duplicate replay tool progress");
+                *running = true;
+            }
+            HistoryEvent::ToolStatus { id, .. } => {
+                anyhow::ensure!(
+                    self.calls.remove(id).is_some(),
+                    "unpaired replay tool update"
+                );
+            }
+            HistoryEvent::User { .. } => self.ensure_complete()?,
+            HistoryEvent::Plan { entries } => anyhow::ensure!(
+                entries.len() <= 256
+                    && entries.iter().all(|entry| !entry.content.trim().is_empty()),
+                "invalid replay plan"
+            ),
+            _ => (),
+        }
         self.bytes += size;
         self.events.push(event);
         Ok(())
@@ -306,6 +308,31 @@ impl History {
 
     pub fn as_json(&self) -> anyhow::Result<Value> {
         Ok(serde_json::to_value(&self.events)?)
+    }
+
+    pub fn logical_messages(&self) -> Vec<String> {
+        // Text and reasoning append independently until the next user or tool call.
+        self.events
+            .split(|event| {
+                matches!(
+                    event,
+                    HistoryEvent::User { .. } | HistoryEvent::ToolCall { .. }
+                )
+            })
+            .flat_map(|events| {
+                let mut text = String::new();
+                let mut thought = String::new();
+                for event in events {
+                    match event {
+                        HistoryEvent::Assistant { text: delta } => text.push_str(delta),
+                        HistoryEvent::Thought { text: delta } => thought.push_str(delta),
+                        _ => (),
+                    }
+                }
+                [text, thought]
+            })
+            .filter(|text| !text.is_empty())
+            .collect()
     }
 
     pub fn updates(&self) -> impl Iterator<Item = acp::SessionUpdate> + '_ {

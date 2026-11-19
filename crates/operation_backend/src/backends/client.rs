@@ -94,11 +94,7 @@ impl ClientBackend {
         capabilities: ClientOperationCapabilities,
         operations: Arc<dyn ClientOperations>,
     ) -> Result<Self, OperationError> {
-        let root = cwd
-            .to_str()
-            .filter(|path| !path.contains('\0') && cwd.is_absolute())
-            .ok_or_else(invalid_path)?;
-        let root = normalize(Path::new(root))?;
+        let root = Self::normalize_workspace_root(cwd)?;
         let root = BackendPath::new(&id, PathNamespace::Workspace, utf8(&root)?, "");
         Ok(Self {
             id,
@@ -106,6 +102,14 @@ impl ClientBackend {
             capabilities,
             operations,
         })
+    }
+
+    pub fn normalize_workspace_root(cwd: &Path) -> Result<PathBuf, OperationError> {
+        utf8(cwd)?;
+        if !cwd.is_absolute() {
+            return Err(invalid_path());
+        }
+        normalize(cwd)
     }
 
     fn resolve(&self, path: &Path) -> Result<BackendPath, OperationError> {

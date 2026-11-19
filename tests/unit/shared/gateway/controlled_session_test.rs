@@ -2,6 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn controlled_open_requires_a_bound_backend() {
+    use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
+
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -12,15 +14,18 @@ async fn controlled_open_requires_a_bound_backend() {
         model: "test-model".to_string(),
         api_base: Some("http://127.0.0.1:1/v1/chat/completions".to_string()),
         api_key_env: None,
-        api_key_file: Some(credential),
+        api_key_file: Some(credential.clone()),
         context_window: None,
     };
 
+    let manager = Arc::new(BackendManager::new_controlled());
+    let store = Arc::new(InMemorySessionStore::default());
     let error = ControlledSession::open_with_backend_manager(
         "unbound".to_string(),
         workspace.clone(),
         &profile,
-        Arc::new(BackendManager::new_controlled()),
+        manager.clone(),
+        store.clone(),
         Arc::new(EmptyToolRegistry::new()),
         PortableContext::default(),
     )
@@ -33,7 +38,44 @@ async fn controlled_open_requires_a_bound_backend() {
         Some(crate::gateway::SessionServiceError::RuntimeBuild { message })
             if message == "controlled session has no operation backend binding"
     ));
+    assert!(store.list_all().await.is_empty());
     assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 0);
+
+    let id = "failed-import";
+    ControlledSession::bind_backend(
+        &manager,
+        id,
+        Arc::new(TextOnlyBackend {
+            session_id: id.to_owned(),
+            root: BackendPath::from_raw(temp.path().to_str().unwrap()),
+        }),
+    )
+    .await;
+    assert!(manager.lease_bound_session(id).await.is_ok());
+    std::fs::remove_file(credential).unwrap();
+    let error = ControlledSession::open_with_backend_manager(
+        id.to_owned(),
+        temp.path().to_path_buf(),
+        &profile,
+        manager.clone(),
+        store.clone(),
+        Arc::new(EmptyToolRegistry::new()),
+        PortableContext {
+            plan: vec![PortableTodo {
+                id: None,
+                content: "pending work".to_owned(),
+                status: PortableTodoStatus::Pending,
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("import assembly requires an available model credential");
+    assert_eq!(error.to_string(), "model credential unavailable");
+    assert!(store.list_all().await.is_empty());
+    assert!(manager.lease_bound_session(id).await.is_err());
+    assert!(checkpoint_todos(id).is_empty());
 }
 
 struct TimesOutThenReplies {

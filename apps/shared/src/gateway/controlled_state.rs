@@ -84,10 +84,18 @@ impl PortableContext {
                 message.role == PortableRole::Assistant || message.reasoning_content.is_none(),
                 "invalid reasoning role"
             );
+            // The controlled provider can send one text and one result per
+            // wire message. Its tool-call array can carry multiple calls.
+            anyhow::ensure!(
+                message.role != PortableRole::Tool || message.blocks.len() == 1,
+                "multiple tool results in one message"
+            );
+            let mut has_text = false;
             for block in &message.blocks {
                 match (message.role, block) {
                     (PortableRole::User | PortableRole::Assistant, PortableBlock::Text { .. }) => {
-                        ()
+                        anyhow::ensure!(!has_text, "multiple text blocks in one message");
+                        has_text = true;
                     }
                     (
                         PortableRole::Assistant,

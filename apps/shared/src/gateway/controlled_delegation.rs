@@ -55,10 +55,11 @@ fn allows(capabilities: ClientOperationCapabilities, name: &str) -> bool {
 }
 
 pub(crate) fn registry(
+    source: &BuiltinToolSource,
     capabilities: ClientOperationCapabilities,
     client: Arc<dyn ControlledToolClient>,
 ) -> anyhow::Result<Arc<dyn ToolRegistry>> {
-    let tools: Vec<_> = BuiltinToolSource::new(Default::default())
+    let tools: Vec<_> = source
         .discover()
         .into_iter()
         .filter(|tool| allows(capabilities, &tool.spec.name().0))
