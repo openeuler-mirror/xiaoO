@@ -426,9 +426,10 @@ impl ResponsesProvider {
             StatusCode::NOT_FOUND => Err(LlmError::ModelNotFound {
                 model: self.caps.model_name.clone(),
             }),
-            StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited {
+            status @ StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited {
                 retry_after_ms: 0,
                 message: "Responses rate limit".into(),
+                response_status: Some(status.as_u16()),
             }),
             status => Err(LlmError::ApiError(format!(
                 "HTTP {} Responses request failed",

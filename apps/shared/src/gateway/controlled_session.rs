@@ -224,6 +224,17 @@ struct UsageAttempt<'a> {
 impl UsageAttempt<'_> {
     fn finish(mut self, result: &Result<LlmResponse, LlmError>) {
         self.finished = true;
+        // A 429 HTTP response rejects the request before the provider generates
+        // output. A rate limit reported inside a stream may follow generation.
+        if matches!(
+            result,
+            Err(LlmError::RateLimited {
+                response_status: Some(429),
+                ..
+            })
+        ) {
+            return;
+        }
         let mut meter = self.usage.lock().unwrap_or_else(|error| error.into_inner());
         if let Ok(response) = result {
             let usage = &response.message.usage;

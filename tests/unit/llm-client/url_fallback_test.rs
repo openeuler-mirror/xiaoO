@@ -280,6 +280,7 @@ fn rate_limited_is_not_retryable() {
     let error = LlmError::RateLimited {
         retry_after_ms: 5000,
         message: "Too many requests".to_string(),
+        response_status: None,
     };
 
     assert!(!is_retryable_network_error(&error));

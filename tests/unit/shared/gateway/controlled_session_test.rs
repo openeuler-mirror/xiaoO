@@ -174,6 +174,95 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
 }
 
 #[tokio::test]
+async fn http_rate_limit_leaves_successful_stream_retry_usage_complete() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move {
+        let stream = concat!(
+            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+            "\n\ndata: [DONE]\n\n",
+        );
+        for (head, body) in [
+            ("429 Too Many Requests\r\nRetry-After: 0", "rate limited"),
+            ("200 OK\r\nContent-Type: text/event-stream", stream),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut content_length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut request = vec![0; content_length.unwrap()];
+            socket.read_exact(&mut request).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["stream_options"]["include_usage"], true);
+            let response = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let credential = temp.path().join("key");
+    std::fs::write(&credential, "test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "openai".into(),
+        model: "test-model".into(),
+        api_base: Some(endpoint),
+        api_key_env: None,
+        api_key_file: Some(credential),
+        context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
+    };
+    let usage = Arc::new(Mutex::new(TurnUsage::default()));
+    let model = profile.resolve(usage.clone()).await.unwrap();
+    let request = LlmRequest {
+        messages: vec![],
+        tools: vec![],
+        tool_choice: Default::default(),
+        max_tokens: None,
+        temperature: None,
+        response_format: Default::default(),
+        reasoning_effort: Default::default(),
+    };
+    let response = model
+        .provider
+        .complete_stream(&request, &|_| {})
+        .await
+        .expect("the stream retry succeeds");
+    server.await.unwrap();
+    assert_eq!(response.message.text.as_deref(), Some("done"));
+
+    let report = usage.lock().unwrap().report(false);
+    assert_eq!(report.status, "complete");
+    assert_eq!(
+        (report.input_tokens, report.output_tokens),
+        (Some(4), Some(2))
+    );
+}
+
+#[tokio::test]
 async fn dropping_prompt_restores_session_tools() {
     use agent_contracts::tool::ToolRegistryBuilder;
     use agent_types::common::ids::ToolName;

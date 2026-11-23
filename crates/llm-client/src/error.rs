@@ -79,7 +79,7 @@ pub(crate) fn map_api_status_error(
     headers: Option<&reqwest::header::HeaderMap>,
 ) -> LlmError {
     // 429 (quota exhausted) and 529 (overloaded site) map to the same
-    // `RateLimited` shape and differ only in the wait substituted when the
+    // `RateLimited` shape with different default waits when the
     // response carries no usable hint (magnitude rationale lives on the two
     // default consts below). The default is substituted here, at
     // construction, so every consumer of `RateLimited` (retry policy, hook
@@ -102,6 +102,7 @@ pub(crate) fn map_api_status_error(
         return LlmError::RateLimited {
             retry_after_ms,
             message,
+            response_status: Some(status.as_u16()),
         };
     }
 
@@ -190,12 +191,11 @@ pub(crate) fn parse_openai_stream_error(data: &str) -> Option<LlmError> {
     if rate_limited {
         // SSE carries no HTTP failure status or Retry-After header. Use the
         // same default wait as a non-streaming 429 without a usable hint.
-        return Some(map_api_status_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            &body.to_string(),
-            "",
-            None,
-        ));
+        return Some(LlmError::RateLimited {
+            retry_after_ms: RATE_LIMITED_DEFAULT_RETRY_AFTER_MS,
+            message: body.to_string(),
+            response_status: None,
+        });
     }
     Some(classify_stream_error(&body))
 }

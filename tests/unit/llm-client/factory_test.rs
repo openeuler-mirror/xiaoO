@@ -1073,6 +1073,7 @@ mod wrapper_tests {
             Err(LlmError::RateLimited {
                 retry_after_ms: 1,
                 message: "busy".to_string(),
+                response_status: None,
             }),
             Ok(make_response("recovered")),
         ]);
@@ -1250,6 +1251,7 @@ mod wrapper_tests {
             Err(LlmError::RateLimited {
                 retry_after_ms: 1,
                 message: "busy".to_string(),
+                response_status: None,
             }),
             Ok(make_response("stream-recovered")),
         ]);

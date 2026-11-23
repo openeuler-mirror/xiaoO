@@ -390,9 +390,11 @@ fn stream_error_frame_classifies_openai_rate_limits() {
                 Err(LlmError::RateLimited {
                     retry_after_ms,
                     message,
+                    response_status: None,
                 }),
                 LlmError::RateLimited {
                     retry_after_ms: expected,
+                    response_status: Some(429),
                     ..
                 },
             ) => {
