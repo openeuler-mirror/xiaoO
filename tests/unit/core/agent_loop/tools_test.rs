@@ -57,6 +57,7 @@ impl LlmProvider for EmptyCallIdToolCallProvider {
                         reasoning_tokens: 0,
                         total_tokens: 12,
                         cached_tokens: 0,
+                        ..Usage::default()
                     },
                     stop_reason: StopReason::EndTurn,
                 },
@@ -80,6 +81,7 @@ impl LlmProvider for EmptyCallIdToolCallProvider {
                     reasoning_tokens: 0,
                     total_tokens: 15,
                     cached_tokens: 0,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::ToolUse,
             },
@@ -561,6 +563,7 @@ impl LlmProvider for TwoToolCallProvider {
                         completion_tokens: 3,
                         reasoning_tokens: 0,
                         total_tokens: 8,
+                        ..Usage::default()
                     },
                     stop_reason: StopReason::ToolUse,
                 },
@@ -580,6 +583,7 @@ impl LlmProvider for TwoToolCallProvider {
                     completion_tokens: 1,
                     reasoning_tokens: 0,
                     total_tokens: 6,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::EndTurn,
             },

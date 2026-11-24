@@ -21,6 +21,9 @@ pub struct Usage {
     /// (zero when the provider does not report a breakdown).
     #[serde(default)]
     pub reasoning_tokens: usize,
+    /// The provider explicitly reported the token counts, even if all are zero.
+    #[serde(skip)]
+    pub explicitly_reported: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

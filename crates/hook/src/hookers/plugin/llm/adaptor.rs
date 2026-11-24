@@ -481,6 +481,7 @@ impl PluginLlmHookerAdaptor {
                 .get("cached_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
+            ..Usage::default()
         })
     }
 

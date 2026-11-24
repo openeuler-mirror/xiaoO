@@ -175,6 +175,62 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
 
 #[tokio::test]
 async fn http_rate_limit_leaves_successful_stream_retry_usage_complete() {
+    let stream = concat!(
+        r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let report = controlled_stream_usage(vec![
+        (
+            "429 Too Many Requests\r\nRetry-After: 0",
+            "rate limited".into(),
+        ),
+        ("200 OK\r\nContent-Type: text/event-stream", stream.into()),
+    ])
+    .await;
+
+    assert_eq!(report.status, "complete");
+    assert_eq!(
+        (report.input_tokens, report.output_tokens),
+        (Some(4), Some(2))
+    );
+}
+
+#[tokio::test]
+async fn controlled_stream_distinguishes_conflicting_totals_from_explicit_zero_usage() {
+    for (total, status, count) in [
+        (Some(17), "unavailable", None),
+        (Some(0), "complete", Some(0)),
+        (None, "unavailable", None),
+    ] {
+        let mut stream = concat!(
+            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+        )
+        .to_owned();
+        if let Some(total) = total {
+            let usage = serde_json::json!({
+                "id": "test",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": total},
+            });
+            stream.push_str(&format!("data: {usage}\n\n"));
+        }
+        stream.push_str("data: [DONE]\n\n");
+        let report =
+            controlled_stream_usage(vec![("200 OK\r\nContent-Type: text/event-stream", stream)])
+                .await;
+
+        assert_eq!(report.status, status, "total: {total:?}");
+        assert_eq!((report.input_tokens, report.output_tokens), (count, count));
+    }
+}
+
+async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> ControlledTurnUsage {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -184,16 +240,7 @@ async fn http_rate_limit_leaves_successful_stream_retry_usage_complete() {
         listener.local_addr().unwrap()
     );
     let server = tokio::spawn(async move {
-        let stream = concat!(
-            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
-            "\n\n",
-            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
-            "\n\ndata: [DONE]\n\n",
-        );
-        for (head, body) in [
-            ("429 Too Many Requests\r\nRetry-After: 0", "rate limited"),
-            ("200 OK\r\nContent-Type: text/event-stream", stream),
-        ] {
+        for (head, body) in responses {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut content_length = None;
@@ -250,16 +297,12 @@ async fn http_rate_limit_leaves_successful_stream_retry_usage_complete() {
         .provider
         .complete_stream(&request, &|_| {})
         .await
-        .expect("the stream retry succeeds");
+        .expect("the controlled stream succeeds");
     server.await.unwrap();
     assert_eq!(response.message.text.as_deref(), Some("done"));
 
     let report = usage.lock().unwrap().report(false);
-    assert_eq!(report.status, "complete");
-    assert_eq!(
-        (report.input_tokens, report.output_tokens),
-        (Some(4), Some(2))
-    );
+    report
 }
 
 #[tokio::test]

@@ -275,6 +275,7 @@ fn usage_from_ollama_json(json: &serde_json::Value) -> Usage {
         reasoning_tokens: 0,
         total_tokens: prompt_tokens + completion_tokens,
         cached_tokens: 0,
+        ..Usage::default()
     }
 }
 

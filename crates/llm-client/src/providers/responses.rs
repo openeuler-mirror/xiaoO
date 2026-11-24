@@ -521,6 +521,9 @@ impl ResponsesProvider {
                 total_tokens: tokens(&usage["total_tokens"]),
                 cached_tokens: tokens(&usage["input_tokens_details"]["cached_tokens"]),
                 reasoning_tokens: tokens(&usage["output_tokens_details"]["reasoning_tokens"]),
+                explicitly_reported: ["input_tokens", "output_tokens", "total_tokens"]
+                    .into_iter()
+                    .all(|key| usage[key].as_u64().is_some()),
                 ..Usage::default()
             },
             stop_reason,

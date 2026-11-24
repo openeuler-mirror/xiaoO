@@ -16,12 +16,19 @@ use crate::url_fallback::{
     is_chat_completions_endpoint, is_configuration_error, is_gateway_error,
     is_http_unauthorized_error, should_try_next_candidate, UrlAttemptRecord,
 };
-use crate::wire_types::{ChatCompletionChunk, ParsedChunk};
+use crate::wire_types::{ChatCompletionChunk, ParsedChunk, WireUsage};
 use agent_contracts::{LlmProvider, ProviderCapabilities};
 use agent_types::{
     AssistantMessage, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk,
-    ToolUseBlock,
+    ToolUseBlock, Usage,
 };
+
+fn reported_usage(wire: &WireUsage) -> Usage {
+    Usage {
+        explicitly_reported: true,
+        ..wire_usage_to_usage(wire)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenAiFamilyAuthStyle {
@@ -214,7 +221,7 @@ impl OpenAiFamilyProvider {
         let wire_response: crate::wire_types::WireResponse =
             serde_json::from_str(&resp_body).map_err(map_serde_error)?;
         let mut llm_response = wire_response_to_llm_response(&wire_response);
-        llm_response.message.usage = wire_usage_to_usage(&wire_response.usage);
+        llm_response.message.usage = reported_usage(&wire_response.usage);
         Ok(llm_response)
     }
 
@@ -350,9 +357,7 @@ impl OpenAiFamilyProvider {
 
         decoder.finish(&mut buffer);
 
-        let usage = final_usage
-            .map(|u| wire_usage_to_usage(&u))
-            .unwrap_or_default();
+        let usage = final_usage.as_ref().map(reported_usage).unwrap_or_default();
 
         let stop_reason = match final_finish_reason.as_deref() {
             Some("stop") | Some("end_turn") => StopReason::EndTurn,

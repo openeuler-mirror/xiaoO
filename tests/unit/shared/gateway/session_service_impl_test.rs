@@ -376,6 +376,7 @@ fn reply_response() -> LlmResponse {
                 reasoning_tokens: 0,
                 total_tokens: 2,
                 cached_tokens: 0,
+                ..Usage::default()
             },
             stop_reason: StopReason::EndTurn,
         },

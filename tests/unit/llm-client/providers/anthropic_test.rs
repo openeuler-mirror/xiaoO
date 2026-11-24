@@ -72,6 +72,7 @@ fn merge_usage_keeps_prompt_and_completion_totals() {
             reasoning_tokens: 0,
             total_tokens: 21,
             cached_tokens: 0,
+            ..Usage::default()
         }),
         Usage {
             cache_write_tokens: 0,
@@ -80,6 +81,7 @@ fn merge_usage_keeps_prompt_and_completion_totals() {
             reasoning_tokens: 0,
             total_tokens: 15,
             cached_tokens: 0,
+            ..Usage::default()
         },
     );
 

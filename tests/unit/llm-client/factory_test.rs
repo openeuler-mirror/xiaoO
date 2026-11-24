@@ -235,6 +235,7 @@ mod wrapper_tests {
                     reasoning_tokens: 0,
                     total_tokens: 15,
                     cached_tokens: 0,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::EndTurn,
             },

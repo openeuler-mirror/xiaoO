@@ -674,6 +674,7 @@ fn anthropic_usage(value: &serde_json::Value) -> Usage {
         total_tokens: prompt_tokens + completion_tokens,
         cached_tokens,
         cache_write_tokens,
+        ..Usage::default()
     }
 }
 

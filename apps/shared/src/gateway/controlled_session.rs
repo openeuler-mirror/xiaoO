@@ -238,8 +238,11 @@ impl UsageAttempt<'_> {
         let mut meter = self.usage.lock().unwrap_or_else(|error| error.into_inner());
         if let Ok(response) = result {
             let usage = &response.message.usage;
-            // Providers without usage normalize it to an all-zero Usage.
-            if usage.total_tokens != 0 || usage.prompt_tokens != 0 || usage.completion_tokens != 0 {
+            // A positive total alone cannot be attributed to either direction.
+            // Explicit zeroes can be counted; default zeroes mean usage is missing.
+            let has_breakdown = usage.prompt_tokens != 0 || usage.completion_tokens != 0;
+            let reported_zero = usage.explicitly_reported && usage.total_tokens == 0;
+            if has_breakdown || reported_zero {
                 meter.reported = true;
                 meter.input = meter.input.saturating_add(usage.prompt_tokens);
                 meter.output = meter.output.saturating_add(usage.completion_tokens);
