@@ -304,8 +304,13 @@ impl LlmProvider for GeminiProvider {
                         .usage_metadata
                         .as_ref()
                         .map(gemini_usage_to_wire);
-                    if let Some(ref u) = usage {
-                        final_usage = Some(wire_usage_to_usage(u));
+                    if let (Some(wire), Some(metadata)) = (&usage, &gemini_resp.usage_metadata) {
+                        final_usage = Some(agent_types::Usage {
+                            explicitly_reported: metadata.prompt_token_count.is_some()
+                                && metadata.candidates_token_count.is_some()
+                                && metadata.total_token_count.is_some(),
+                            ..wire_usage_to_usage(wire)
+                        });
                     }
 
                     let parsed = ParsedChunk {

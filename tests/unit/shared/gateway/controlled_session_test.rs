@@ -230,6 +230,39 @@ async fn controlled_stream_distinguishes_conflicting_totals_from_explicit_zero_u
     }
 }
 
+#[test]
+fn conflicting_usage_total_preserves_recorded_breakdown() {
+    use agent_types::llm::{AssistantMessage, StopReason, Usage};
+    let usage = Mutex::new(TurnUsage::default());
+    for (prompt_tokens, completion_tokens, total_tokens) in [(4, 2, 6), (0, 0, 17)] {
+        let result = Ok(LlmResponse {
+            message: AssistantMessage {
+                text: None,
+                reasoning_content: None,
+                tool_calls: vec![],
+                usage: Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    explicitly_reported: true,
+                    ..Default::default()
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+            kv_cache_chunk_hashes: vec![],
+        });
+        UsageAttempt {
+            usage: &usage,
+            finished: false,
+        }
+        .finish(&result);
+    }
+    let report = usage.into_inner().unwrap().report(false);
+    assert_eq!(report.status, "partial");
+    assert_eq!(report.input_tokens, Some(4));
+    assert_eq!(report.output_tokens, Some(2));
+}
+
 async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> ControlledTurnUsage {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
