@@ -109,6 +109,7 @@ impl App {
         let _t5 = std::time::Instant::now();
 
         if self.state.provider_dialog.is_none()
+            && self.state.models_dialog.is_none()
             && self.state.sandbox_dialog.is_none()
             && self.state.remote_session_dialog.is_none()
             && self.state.api_key_dialog.is_none()
@@ -132,6 +133,9 @@ impl App {
         }
         if let Some(dialog) = self.state.sandbox_dialog.as_ref() {
             self.render_sandbox_dialog(frame, frame.area(), dialog);
+        }
+        if let Some(dialog) = self.state.models_dialog.as_ref() {
+            self.render_models_dialog(frame, frame.area(), dialog);
         }
         if let Some(dialog) = self.state.remote_session_dialog.clone() {
             self.render_remote_session_dialog(frame, frame.area(), &dialog);

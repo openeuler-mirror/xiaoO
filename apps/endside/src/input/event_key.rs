@@ -6,17 +6,18 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::app_state::{
     current_sandbox_id, sandbox_backend_config, sandbox_display_name, ApiKeyDialogState, AppState,
-    InputMode, SandboxDialog,
+    InputMode, ModelsDialog, ModelsDialogEntry, SandboxDialog,
 };
 use crate::cron_dialog::CronDialogMode;
 use crate::gateway::SessionStore;
 use crate::input::{handle_input_key, is_chord, EventHandler};
 use crate::interaction_prompt::{PromptFocus, PromptResolution};
 use crate::mcp_service::render_mcp_overview;
+use crate::provider_defaults::{api_key_env_available, ResolvedConnection};
 use crate::provider_dialog::{DialogFocus, ProviderDialog};
 use crate::provider_service::{
     copy_to_clipboard, persist_active_provider_selection, persisted_selection_settings,
-    validate_and_connect_api_key,
+    validate_and_connect_api_key, PersistOutcome,
 };
 use crate::remote_sessions_service::{
     list_remote_sessions, record_remote_session, RemoteSessionDialog, RemoteSessionDialogEntry,
@@ -111,6 +112,7 @@ impl App {
             && self.state.is_subagent_view_active()
             && self.state.api_key_dialog.is_none()
             && self.state.provider_dialog.is_none()
+            && self.state.models_dialog.is_none()
             && self.state.sandbox_dialog.is_none()
             && self.state.remote_session_dialog.is_none()
             && self.state.session_snapshot_dialog.is_none()
@@ -136,6 +138,7 @@ impl App {
                 self.handle_session_snapshot_selection_key(key).await
             }
             InputMode::SandboxSelection => self.handle_sandbox_selection_key(key),
+            InputMode::ModelSelection => self.handle_models_selection_key(key),
             InputMode::RemoteSessionSelection => {
                 self.handle_remote_session_selection_key(key).await
             }
@@ -188,10 +191,20 @@ impl App {
                     dialog.error = Some("API key cannot be empty.".to_string());
                     self.state.api_key_dialog = Some(dialog);
                 } else {
-                    let provider = dialog.provider.clone();
-                    let model = dialog.model.clone();
-                    match validate_and_connect_api_key(&mut self.state, provider, model, &api_key) {
-                        Ok(()) => {}
+                    let is_models_flow = dialog.resolved_connection.is_some();
+                    match validate_and_connect_api_key(
+                        &mut self.state,
+                        &dialog.provider,
+                        &dialog.model,
+                        &api_key,
+                        dialog.resolved_connection.clone(),
+                    ) {
+                        Ok(outcome) => self.report_persist_outcome(
+                            outcome,
+                            &dialog.provider,
+                            &dialog.model,
+                            is_models_flow,
+                        ),
                         Err(error) => {
                             dialog.error = Some(error);
                             self.state.api_key_dialog = Some(dialog);
@@ -803,6 +816,12 @@ impl App {
             return Ok(());
         }
 
+        if trimmed.eq_ignore_ascii_case("/models") {
+            self.state.chat_state.input.reset();
+            self.open_models_selection_dialog();
+            return Ok(());
+        }
+
         if is_named_slash_command(trimmed, "/remote") {
             self.handle_remote_command(trimmed).await;
             return Ok(());
@@ -1327,25 +1346,13 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if let Some((provider_name, model_id)) = dialog.selected() {
-                        let (api_key_env, api_base) =
+                        let resolved =
                             persisted_selection_settings(&self.state.agent_config, &provider_name);
-                        if api_key_env.is_some()
-                            && api_key_env
-                                .as_deref()
-                                .and_then(|name| std::env::var(name).ok())
-                                .filter(|value| !value.trim().is_empty())
-                                .is_none()
-                        {
-                            need_api_key_dialog = Some(ApiKeyDialogState {
-                                provider: provider_name,
-                                model: model_id,
-                                input: crate::input::Input::default(),
-                                error: None,
-                                show_plaintext: false,
-                            });
+                        if !api_key_env_available(resolved.api_key_env.as_deref()) {
+                            need_api_key_dialog =
+                                Some(ApiKeyDialogState::new(provider_name, model_id, None));
                         } else {
-                            selection_to_apply =
-                                Some((provider_name, model_id, api_key_env, api_base));
+                            selection_to_apply = Some((provider_name, model_id, resolved));
                         }
                     }
                     close_dialog = true;
@@ -1414,14 +1421,15 @@ impl App {
         if let Some(dialog) = need_api_key_dialog {
             self.state.api_key_dialog = Some(dialog);
         }
-        if let Some((provider_name, model_id, api_key_env, api_base)) = selection_to_apply {
-            persist_active_provider_selection(
+        if let Some((provider_name, model_id, resolved)) = selection_to_apply {
+            let outcome = persist_active_provider_selection(
                 &mut self.state,
-                provider_name,
-                model_id,
-                api_key_env,
-                api_base,
+                &provider_name,
+                &model_id,
+                resolved.api_key_env,
+                &resolved.api_base,
             );
+            self.report_persist_outcome(outcome, &provider_name, &model_id, false);
         }
         if close_dialog {
             self.state.input_mode = InputMode::Editing;
@@ -1515,6 +1523,100 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `/models`: open the switch dialog over `[[llm.models]]`; an empty
+    /// config gets a guidance note instead.
+    fn open_models_selection_dialog(&mut self) {
+        let models = self.state.agent_config.llm.models.clone();
+        if models.is_empty() {
+            self.push_system_note(
+                "config.toml 中没有 [[llm.models]] 条目可切换。请先 /connect 连接一次（选择会写入条目），或手动在 [[llm.models]] 中添加多个模型。",
+            );
+            return;
+        }
+        self.state.input_mode = InputMode::ModelSelection;
+        self.state.models_dialog = Some(ModelsDialog::new(&models));
+    }
+
+    fn handle_models_selection_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.state.input_mode = InputMode::Editing;
+                self.state.models_dialog = None;
+            }
+            KeyCode::Up => {
+                if let Some(dialog) = self.state.models_dialog.as_mut() {
+                    dialog.move_up();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(dialog) = self.state.models_dialog.as_mut() {
+                    dialog.move_down();
+                }
+            }
+            KeyCode::Enter => {
+                let selected = self
+                    .state
+                    .models_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.selected())
+                    .cloned();
+                self.state.input_mode = InputMode::Editing;
+                self.state.models_dialog = None;
+                if let Some(entry) = selected {
+                    self.apply_models_selection(entry);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push_system_note(&mut self, message: impl Into<String>) {
+        self.state
+            .chat_state
+            .messages
+            .push(crate::chat::Message::system(message));
+        self.state.chat_state.stick_to_bottom = true;
+    }
+
+    /// Report a persist outcome: `/models` always reports; `/connect` only
+    /// an unpersisted real switch (a restart would undo it).
+    fn report_persist_outcome(
+        &mut self,
+        outcome: PersistOutcome,
+        provider: &str,
+        model: &str,
+        from_models: bool,
+    ) {
+        if from_models || (!outcome.persisted && !outcome.already_active) {
+            self.push_system_note(outcome.describe(provider, model));
+        }
+    }
+
+    /// Apply a `/models` selection: an unset key env routes through the
+    /// ApiKeyDialog; otherwise persist the switch and report it.
+    fn apply_models_selection(&mut self, entry: ModelsDialogEntry) {
+        if !entry.api_key_available() {
+            self.state.api_key_dialog = Some(ApiKeyDialogState::new(
+                entry.provider,
+                entry.model,
+                Some(ResolvedConnection {
+                    api_key_env: entry.api_key_env,
+                    api_base: entry.api_base,
+                }),
+            ));
+            return;
+        }
+        let outcome = persist_active_provider_selection(
+            &mut self.state,
+            &entry.provider,
+            &entry.model,
+            entry.api_key_env,
+            &entry.api_base,
+        );
+        self.report_persist_outcome(outcome, &entry.provider, &entry.model, true);
     }
 
     async fn handle_session_snapshot_selection_key(&mut self, key: KeyEvent) -> Result<()> {

@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::app::App;
-use crate::app_state::{ApiKeyDialogState, InputMode, SandboxDialog};
+use crate::app_state::{ApiKeyDialogState, InputMode, ModelsDialog, SandboxDialog};
 use crate::chat::{ChatState, ModelListState};
 use crate::interaction_prompt::{interaction_prompt_outer_height, render_interaction_prompt};
 use crate::provider_dialog::ProviderDialog;
@@ -391,7 +391,9 @@ impl App {
         } else if self.state.delete_dialog.is_some() {
             " ↑↓ 选择 | Enter 确认 | Esc 取消 "
         } else if self.state.provider_dialog.is_some() {
-            " ↑↓ select | ←→ panes | Enter apply | Esc cancel "
+            " ↑↓ 选择 | ←→ 切换列 | Enter 连接 | Esc 取消 "
+        } else if self.state.models_dialog.is_some() {
+            " ↑↓ 选择模型 | Enter 切换 | Esc 取消 "
         } else if readonly_subagent_view {
             " Subagent view is read-only | ← Back "
         } else if self.state.chat_state.is_loading {
@@ -462,6 +464,7 @@ impl App {
             && self.state.interaction_prompt.is_none()
             && self.state.api_key_dialog.is_none()
             && self.state.provider_dialog.is_none()
+            && self.state.models_dialog.is_none()
             && self.state.sandbox_dialog.is_none()
             && self.state.remote_session_dialog.is_none()
             && self.state.session_snapshot_dialog.is_none()
@@ -470,6 +473,7 @@ impl App {
                 self.state.input_mode,
                 InputMode::Editing
                     | InputMode::ProviderSelection
+                    | InputMode::ModelSelection
                     | InputMode::SandboxSelection
                     | InputMode::RemoteSessionSelection
                     | InputMode::SessionSnapshotSelection
@@ -764,6 +768,80 @@ impl App {
         // row, and hands that row to the list.
         if let Some(hint_area) = hint_area {
             let hint = Paragraph::new("↑↓ 选择  Enter 应用  Esc 取消")
+                .style(Style::default().fg(self.state.theme.muted));
+            frame.render_widget(hint, hint_area);
+        }
+    }
+
+    /// `/models` switch dialog: one row per `[[llm.models]]` entry,
+    /// entry 0 (active) marked with ●.
+    pub(crate) fn render_models_dialog(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        dialog: &ModelsDialog,
+    ) {
+        let entry_count = dialog.entries.len().min(u16::MAX as usize) as u16;
+        let dialog_area = fit_popup_rect(
+            area,
+            area.width.clamp(48, 72),
+            entry_count.saturating_add(4).max(7),
+        );
+
+        render_popup_backdrop(frame, dialog_area, area, self.state.theme.background);
+        let block = Block::default()
+            .title(" Models ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.state.theme.border_active))
+            .style(Style::default().bg(self.state.theme.background))
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(dialog_area);
+        frame.render_widget(block, dialog_area);
+
+        let (list_area, hint_area) = split_hint_row(inner);
+
+        let items: Vec<ListItem> = dialog
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let selected = index == dialog.selected;
+                let style = if selected {
+                    Style::default()
+                        .fg(self.state.theme.foreground)
+                        .bg(self.state.theme.selection)
+                        .add_modifier(Modifier::BOLD)
+                } else if index == 0 {
+                    Style::default().fg(self.state.theme.foreground)
+                } else {
+                    Style::default().fg(self.state.theme.muted)
+                };
+                let marker = if index == 0 { "● " } else { "  " };
+                let mut spans = vec![
+                    Span::styled(marker, style),
+                    Span::styled(
+                        sanitize_terminal_text(&format!("{}/{}", entry.provider, entry.model)),
+                        style,
+                    ),
+                ];
+                if !entry.api_base.trim().is_empty() {
+                    spans.push(Span::styled("  ", style));
+                    spans.push(Span::styled(
+                        sanitize_terminal_text(&entry.api_base),
+                        Style::default().fg(self.state.theme.muted),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        let mut list_state = ListState::default();
+        list_state.select(Some(dialog.selected));
+        frame.render_stateful_widget(List::new(items), list_area, &mut list_state);
+
+        if let Some(hint_area) = hint_area {
+            let hint = Paragraph::new("↑↓ 选择  Enter 切换  Esc 取消（● 为当前模型）")
                 .style(Style::default().fg(self.state.theme.muted));
             frame.render_widget(hint, hint_area);
         }

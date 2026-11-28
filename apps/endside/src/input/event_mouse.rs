@@ -20,7 +20,7 @@ impl App {
             return self.handle_api_key_dialog_mouse(mouse_event);
         }
 
-        if self.state.provider_dialog.is_some() {
+        if self.state.provider_dialog.is_some() || self.state.models_dialog.is_some() {
             return Ok(());
         }
 

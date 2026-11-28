@@ -37,6 +37,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "列出当前已配置的 MCP 服务端信息。",
     },
     SlashCommandSpec {
+        name: "/models",
+        summary: "在 config.toml 的 [[llm.models]] 条目间快速切换当前模型。",
+    },
+    SlashCommandSpec {
         name: "/new",
         summary: "清空当前对话上下文并创建一个新的 session。",
     },

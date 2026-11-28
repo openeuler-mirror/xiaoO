@@ -378,7 +378,7 @@ fn seed_models_entry_from_flat(llm: &mut LlmConfig) {
 }
 
 /// Provider matches case-insensitively (model ids case-sensitively), plus effective api_base and key env.
-fn entry_matches_selection(
+pub(crate) fn entry_matches_selection(
     entry: &LlmModelEntry,
     provider: &str,
     model: &str,

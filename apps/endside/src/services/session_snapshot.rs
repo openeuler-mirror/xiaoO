@@ -793,6 +793,7 @@ pub fn apply_snapshot(
     state.clear_tool_file_baselines();
     state.input_mode = crate::app_state::InputMode::Editing;
     state.provider_dialog = None;
+    state.models_dialog = None;
     state.api_key_dialog = None;
     state.interaction_prompt = None;
     state.transcript_selection = None;

@@ -6,13 +6,16 @@ use super::{
 use crate::app_state::MOUSE_WHEEL_SCROLL_LINES;
 use crate::backend::GatewayBackendConfig;
 use crate::config::{AgentRoleConfig, Config};
-use crate::input::Input;
 use crate::interaction_prompt::{PromptChoice, PromptRequest};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
+use test_util::{models_entry, EnvRestore};
 use xiaoo_api::chat::ReasoningEffort;
 use xiaoo_shared::config_identity::ConfigFileIdentity;
+
+#[path = "../test_util.rs"]
+mod test_util;
 
 #[test]
 fn runtime_status_light_is_idle_by_default() {
@@ -228,13 +231,11 @@ fn cycle_reasoning_effort_is_state_independent() {
 fn toggle_api_key_visibility_switches_between_hidden_and_plaintext() {
     let mut state = AppState::new(PathBuf::from("config.toml"), PathBuf::from("."))
         .expect("app state should initialize");
-    state.api_key_dialog = Some(ApiKeyDialogState {
-        provider: "demo".to_string(),
-        model: "model".to_string(),
-        input: Input::default(),
-        error: None,
-        show_plaintext: false,
-    });
+    state.api_key_dialog = Some(ApiKeyDialogState::new(
+        "demo".to_string(),
+        "model".to_string(),
+        None,
+    ));
 
     state.toggle_api_key_visibility();
     assert!(state
@@ -696,6 +697,7 @@ impl super::AppState {
             should_quit: false,
             quit_via_interrupt: false,
             provider_dialog: None,
+            models_dialog: None,
             sandbox_dialog: None,
             remote_session_dialog: None,
             session_snapshot_dialog: None,
@@ -1059,5 +1061,54 @@ fn model_fetch_accounting_is_global_and_survives_session_rebuild() {
     assert!(
         !state.begin_model_fetch("qwen"),
         "旧会话的在飞任务仍占名额（它们的回传会被世代检查丢弃）"
+    );
+}
+
+// ── /models switch dialog (ModelsDialog) ──────────────────────────────────
+
+/// Entry resolution: explicit values win, blanks fall through like
+/// missing ones, then provider defaults. Key gate: an unset env blocks,
+/// a keyless entry never does.
+#[test]
+fn models_dialog_entry_resolution_and_key_gate() {
+    let explicit = ModelsDialogEntry::from_entry(&models_entry(
+        "zai",
+        "glm-5",
+        Some("  MY_KEY  "),
+        Some("  https://my.example.com/v1  "),
+    ));
+    assert_eq!(explicit.api_key_env.as_deref(), Some("MY_KEY"));
+    assert_eq!(explicit.api_base, "https://my.example.com/v1");
+
+    let fallback =
+        ModelsDialogEntry::from_entry(&models_entry("deepseek", "deepseek-chat", None, None));
+    assert_eq!(fallback.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    assert_eq!(fallback.api_base, "https://api.deepseek.com/v1");
+
+    // Blank key env and base fall through (deepseek has defaults, zai none).
+    let blank = ModelsDialogEntry::from_entry(&models_entry(
+        "deepseek",
+        "deepseek-chat",
+        Some("   "),
+        Some(""),
+    ));
+    assert_eq!(blank.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    assert_eq!(blank.api_base, "https://api.deepseek.com/v1");
+
+    let _unset = EnvRestore::unset("XIAOO_TEST_MODELS_KEY_UNSET");
+    let guarded = ModelsDialogEntry::from_entry(&models_entry(
+        "zai",
+        "glm-5",
+        Some("XIAOO_TEST_MODELS_KEY_UNSET"),
+        None,
+    ));
+    assert!(!guarded.api_key_available(), "env 未设置时不得直接应用");
+    let _set = EnvRestore::set("XIAOO_TEST_MODELS_KEY_UNSET", "sk-test");
+    assert!(guarded.api_key_available());
+
+    let keyless = ModelsDialogEntry::from_entry(&models_entry("local", "my-model", None, None));
+    assert!(
+        keyless.api_key_available(),
+        "无 key env 的条目（local）不应被拦截"
     );
 }

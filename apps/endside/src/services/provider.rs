@@ -7,28 +7,24 @@ use xiaoo_shared::config_identity::ConfigFileIdentity;
 
 use crate::app_state::AppState;
 use crate::chat::ModelInfo;
-use crate::config::{non_empty_trimmed, save_llm_secret, Config};
+use crate::config::{
+    entry_matches_selection, non_empty_trimmed, save_llm_secret, Config, LlmConfig,
+};
 use crate::gateway::llm_assembly::{
     list_llm_models, LlmAssemblyError, LlmAssemblyInput, LlmModelSummary,
 };
-use crate::provider_defaults::{
-    api_key_env_for_provider, default_api_base_for_provider, default_api_key_env_for_provider,
-};
+use crate::provider_defaults::{api_key_env_for_provider, resolve_connection, ResolvedConnection};
+use xiaoo_shared::text_utils::non_blank_trimmed;
 
 /// `/connect` prefills: the flat fields when `provider` is active, its
 /// first `[[llm.models]]` entry, or the provider defaults.
-pub fn persisted_selection_settings(config: &Config, provider: &str) -> (Option<String>, String) {
-    let default_api_key_env = default_api_key_env_for_provider(provider);
-    let default_api_base = default_api_base_for_provider(provider);
-
+pub fn persisted_selection_settings(config: &Config, provider: &str) -> ResolvedConnection {
     if config.llm.provider.eq_ignore_ascii_case(provider) {
-        let api_key_env = config.llm.api_key_env.clone().or(default_api_key_env);
-        let api_base = if config.llm.api_base.trim().is_empty() {
-            default_api_base
-        } else {
-            config.llm.api_base.clone()
-        };
-        return (api_key_env, api_base);
+        return resolve_connection(
+            provider,
+            config.llm.api_key_env.as_deref(),
+            Some(config.llm.api_base.as_str()),
+        );
     }
     if let Some(entry) = config
         .llm
@@ -36,33 +32,68 @@ pub fn persisted_selection_settings(config: &Config, provider: &str) -> (Option<
         .iter()
         .find(|entry| entry.provider.trim().eq_ignore_ascii_case(provider.trim()))
     {
-        let api_key_env = entry.api_key_env.clone().or(default_api_key_env);
-        let api_base = match entry.api_base.as_deref().map(str::trim) {
-            Some(base) if !base.is_empty() => base.to_string(),
-            _ => default_api_base,
-        };
-        return (api_key_env, api_base);
+        return resolve_connection(
+            &entry.provider,
+            entry.api_key_env.as_deref(),
+            entry.api_base.as_deref(),
+        );
     }
-    (default_api_key_env, default_api_base)
+    resolve_connection(provider, None, None)
+}
+
+/// What one selection persist did. `persisted == false` still switches
+/// the session, but is lost on restart unless `already_active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistOutcome {
+    pub persisted: bool,
+    pub already_active: bool,
+}
+
+impl PersistOutcome {
+    /// A runtime-only switch: nothing written to disk.
+    fn runtime_only(already_active: bool) -> Self {
+        Self {
+            persisted: false,
+            already_active,
+        }
+    }
+
+    pub fn describe(&self, provider: &str, model: &str) -> String {
+        if self.already_active {
+            format!("当前模型：{}/{}。", provider, model)
+        } else if self.persisted {
+            format!("模型已切换为 {}/{}，自下一轮对话生效。", provider, model)
+        } else {
+            format!(
+                "模型已切换为 {}/{}，自下一轮对话生效；config.toml 未能更新，重启后将恢复原模型。",
+                provider, model
+            )
+        }
+    }
+}
+
+/// Whether entry 0 already matches this selection (key env normalized
+/// like `apply_active_selection`).
+fn selection_already_active(
+    llm: &LlmConfig,
+    provider: &str,
+    model: &str,
+    api_key_env: &Option<String>,
+    api_base: &str,
+) -> bool {
+    let normalized_env = non_blank_trimmed(api_key_env.as_deref()).map(str::to_string);
+    llm.models.first().is_some_and(|active| {
+        entry_matches_selection(active, provider, model, &normalized_env, api_base)
+    })
 }
 
 pub fn persist_active_provider_selection(
     state: &mut AppState,
-    provider: String,
-    model: String,
+    provider: &str,
+    model: &str,
     api_key_env: Option<String>,
-    api_base: String,
-) {
-    persist_active_provider_selection_internal(state, provider, model, api_key_env, api_base);
-}
-
-fn persist_active_provider_selection_internal(
-    state: &mut AppState,
-    provider: String,
-    model: String,
-    api_key_env: Option<String>,
-    api_base: String,
-) {
+    api_base: &str,
+) -> PersistOutcome {
     // Hold the config lock across load→mutate→save; the save then goes
     // through `save_to_locked` (a nested `flock` would self-deadlock),
     // falling back to `save_to` when the lock is unavailable.
@@ -87,24 +118,38 @@ fn persist_active_provider_selection_internal(
                     "skipping config rewrite — failed to load {}: {error:#}",
                     state.config_path.display()
                 );
-                apply_runtime_only_selection(state, &provider, &model, api_key_env, &api_base);
-                return;
+                let already_active = selection_already_active(
+                    &state.agent_config.llm,
+                    provider,
+                    model,
+                    &api_key_env,
+                    api_base,
+                );
+                apply_runtime_only_selection(state, provider, model, api_key_env, api_base);
+                return PersistOutcome::runtime_only(already_active);
             }
         }
     };
+    let already_active =
+        selection_already_active(&cfg.llm, provider, model, &api_key_env, api_base);
+    if already_active {
+        // No-op switch: skip the rewrite, re-sync the runtime from disk.
+        mirror_llm_to_runtime(state, &cfg.llm);
+        return PersistOutcome::runtime_only(true);
+    }
     cfg.llm
-        .apply_active_selection(&provider, &model, api_key_env.clone(), &api_base);
+        .apply_active_selection(provider, model, api_key_env.clone(), api_base);
     if let Err(error) = LlmModelEntry::validate_entries(&cfg.llm.models) {
         tracing::warn!("skipping config rewrite — invalid [[llm.models]] selection: {error}");
-        apply_runtime_only_selection(state, &provider, &model, api_key_env, &api_base);
-        return;
+        apply_runtime_only_selection(state, provider, model, api_key_env, api_base);
+        return PersistOutcome::runtime_only(already_active);
     }
     let save_result = if config_lock.is_some() {
         cfg.save_to_locked(&state.config_path)
     } else {
         cfg.save_to(&state.config_path)
     };
-    match save_result {
+    let persisted = match save_result {
         Ok(content) => {
             // Keep the snapshot in step with the rewrite, else /remote
             // compares the pre-switch digest.
@@ -112,14 +157,25 @@ fn persist_active_provider_selection_internal(
                 &state.config_path,
                 content.as_bytes(),
             ));
+            true
         }
-        Err(error) => tracing::warn!("Failed to save config: {}", error),
+        Err(error) => {
+            tracing::warn!("Failed to save config: {}", error);
+            false
+        }
+    };
+    mirror_llm_to_runtime(state, &cfg.llm);
+    PersistOutcome {
+        persisted,
+        already_active,
     }
+}
+
+/// Re-sync the runtime `agent_config` and status panel from `llm`.
+fn mirror_llm_to_runtime(state: &mut AppState, llm: &LlmConfig) {
     let agent_config = Arc::make_mut(&mut state.agent_config);
-    agent_config.llm = cfg.llm.clone();
-    state
-        .status_panel
-        .set_provider(&cfg.llm.provider, &cfg.llm.model);
+    agent_config.llm = llm.clone();
+    state.status_panel.set_provider(&llm.provider, &llm.model);
 }
 
 fn apply_runtime_only_selection(
@@ -136,22 +192,34 @@ fn apply_runtime_only_selection(
     state.status_panel.set_provider(provider, model);
 }
 
+/// Validate an ApiKeyDialog key and apply the selection
+/// (`resolved_connection`: the `/models` target; `None` → `/connect`).
 pub fn validate_and_connect_api_key(
     state: &mut AppState,
-    provider: String,
-    model: String,
+    provider: &str,
+    model: &str,
     api_key: &str,
-) -> Result<(), String> {
-    let (api_key_env, api_base) = persisted_selection_settings(&state.agent_config, &provider);
-    let env_var = api_key_env.unwrap_or_else(|| api_key_env_for_provider(&provider).to_string());
+    resolved_connection: Option<ResolvedConnection>,
+) -> Result<PersistOutcome, String> {
+    let ResolvedConnection {
+        api_key_env,
+        api_base,
+    } = resolved_connection
+        .unwrap_or_else(|| persisted_selection_settings(&state.agent_config, provider));
+    let env_var = api_key_env.unwrap_or_else(|| api_key_env_for_provider(provider).to_string());
     std::env::set_var(&env_var, api_key);
 
     if let Err(error) = save_llm_secret(&state.config_path, &env_var, api_key) {
         tracing::warn!("Failed to save API key: {}", error);
     }
 
-    persist_active_provider_selection_internal(state, provider, model, Some(env_var), api_base);
-    Ok(())
+    Ok(persist_active_provider_selection(
+        state,
+        provider,
+        model,
+        Some(env_var),
+        &api_base,
+    ))
 }
 
 /// How a copy request was delivered to the clipboard.
@@ -398,7 +466,10 @@ pub struct ProviderModelFetchOutcome {
 /// `api_key` comes from the env var named by `api_key_env` (already
 /// injected at startup or set by the API-key dialog).
 pub fn model_fetch_request(config: &Config, provider: &str) -> ProviderModelFetchRequest {
-    let (api_key_env, api_base) = persisted_selection_settings(config, provider);
+    let ResolvedConnection {
+        api_key_env,
+        api_base,
+    } = persisted_selection_settings(config, provider);
     let api_key = api_key_env
         .as_deref()
         .and_then(|name| std::env::var(name).ok())

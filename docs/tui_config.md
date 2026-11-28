@@ -112,8 +112,8 @@ auto_connect = false
 #### Command Description
 
 The complete slash-command set (canonical names, `Tab`-completable):
-`/connect`, `/cron`, `/delete`, `/dir`, `/load`, `/mcp`, `/new`, `/save`,
-`/remote`, `/sandbox`, `/sessions`, `/skills`
+`/connect`, `/cron`, `/delete`, `/dir`, `/load`, `/mcp`, `/models`,
+`/new`, `/save`, `/remote`, `/sandbox`, `/sessions`, `/skills`
 (`apps/endside/src/input/slash_complete.rs`).
 
 | Command | Description |
@@ -125,6 +125,7 @@ The complete slash-command set (canonical names, `Tab`-completable):
 | `/remote close` | Close the current remote session on the daemon |
 | `/sessions [session_id]` | List sessions on the connected daemon in a dialog, or switch directly to `session_id` |
 | `/connect` | Open the provider/model selection dialog; the model list is fetched live from the provider's official model-list endpoint; the selection persists through the `[[llm.models]]` match-or-insert rules (see below) |
+| `/models` | Open the model switch dialog over the configured `[[llm.models]]` entries (offline, no list fetch); the selected entry is promoted to index 0 through the same match-or-insert persistence as `/connect`; an entry whose `api_key_env` is unset in the environment asks for the key first; the new model applies from the next turn |
 | `/new` | Clear the current conversation context and create a new session |
 | `/mcp` | List configured MCP servers |
 | `/skills` | List available skills |
@@ -136,8 +137,8 @@ The complete slash-command set (canonical names, `Tab`-completable):
 | `/delete` | Delete the selected conversation from the current session |
 
 Sources: all slash-command dispatch (`/remote` including its `status`/`off`/
-`close`/URL argument handling, `/sessions`, `/new`, `/connect`, `/mcp`,
-`/skills`, `/sandbox`, `/cron`, `/save`, `/load`, `/delete`) lives in
+`close`/URL argument handling, `/sessions`, `/new`, `/connect`, `/models`,
+`/mcp`, `/skills`, `/sandbox`, `/cron`, `/save`, `/load`, `/delete`) lives in
 `apps/endside/src/input/event_key.rs`; `/dir` (and its `/cd` alias) is resolved in
 `apps/endside/src/services/workspace.rs`.
 
@@ -752,8 +753,10 @@ TUI-parsed file has no effect in local TUI mode.
 
 ### Q: How do multiple model connections (`[[llm.models]]`) work in the TUI?
 
-**A**: The **first entry is the active one**; the rest stay dormant for a
-future `/models` switch command. The array form is mutually exclusive with
+**A**: The **first entry is the active one**; the rest stay dormant until
+switched to via the `/models` command (a quick offline switch dialog over
+the configured entries; `/connect` remains the live browse-and-connect
+flow). The array form is mutually exclusive with
 the flat `llm.provider` / `llm.model` / `llm.api_key_env` / `llm.api_base` /
 header keys and with the daemon-owned `llm.profiles` / `llm.active_profile`
 — a mixed config fails at startup with a hard error naming the

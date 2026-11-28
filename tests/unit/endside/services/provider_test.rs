@@ -1,4 +1,5 @@
 use super::*;
+use crate::provider_defaults::{default_api_base_for_provider, default_api_key_env_for_provider};
 use tempfile::TempDir;
 
 fn temp_state() -> (TempDir, AppState) {
@@ -17,10 +18,10 @@ fn persist_active_provider_selection_writes_llm_to_app_config_path() {
 
     persist_active_provider_selection(
         &mut state,
-        "openai".to_string(),
-        "gpt-4o".to_string(),
+        "openai",
+        "gpt-4o",
         Some("OPENAI_API_KEY".to_string()),
-        "https://api.openai.com/v1".to_string(),
+        "https://api.openai.com/v1",
     );
 
     let saved = Config::load_from(&config_path).expect("load saved config");
@@ -103,10 +104,10 @@ fn persist_active_provider_selection_inserts_new_selection_as_entry_zero() {
 
     persist_active_provider_selection(
         &mut state,
-        "openai".to_string(),
-        "gpt-4o".to_string(),
+        "openai",
+        "gpt-4o",
         Some("OPENAI_API_KEY".to_string()),
-        "https://api.openai.com/v1".to_string(),
+        "https://api.openai.com/v1",
     );
 
     assert_eq!(state.agent_config.llm.provider, "openai");
@@ -149,10 +150,10 @@ fn matched_entry_moves_to_index_zero_without_duplicates() {
 
         persist_active_provider_selection(
             &mut state,
-            "deepseek".to_string(),
-            "deepseek-chat".to_string(),
+            "deepseek",
+            "deepseek-chat",
             Some("DEEPSEEK_API_KEY".to_string()),
-            "https://api.deepseek.com/v1".to_string(),
+            "https://api.deepseek.com/v1",
         );
 
         let saved = Config::load_from(&config_path).expect("load saved config");
@@ -180,10 +181,10 @@ model = "deepseek-chat"
 
         persist_active_provider_selection(
             &mut state,
-            "ZAI".to_string(),
-            "glm-5".to_string(),
+            "ZAI",
+            "glm-5",
             Some("ZHIPU_API_KEY".to_string()),
-            "https://open.bigmodel.cn/api/paas/v4/".to_string(),
+            "https://open.bigmodel.cn/api/paas/v4/",
         );
 
         let saved = Config::load_from(&config_path).expect("load saved config");
@@ -216,10 +217,10 @@ api_key_env = "CUSTOM_OPENAI_KEY"
 
     persist_active_provider_selection(
         &mut state,
-        "openai".to_string(),
-        "gpt-4o".to_string(),
+        "openai",
+        "gpt-4o",
         Some("OPENAI_API_KEY".to_string()),
-        String::new(),
+        "",
     );
 
     let saved = Config::load_from(&config_path).expect("load saved config");
@@ -245,10 +246,10 @@ fn models_entry_headers_follow_match_or_insert_policy() {
 
         persist_active_provider_selection(
             &mut state,
-            "openai-compatible".to_string(),
-            "qwen3.7-turbo".to_string(),
+            "openai-compatible",
+            "qwen3.7-turbo",
             Some("QWEN_API_KEY".to_string()),
-            "https://example.com/compatible-mode/v1".to_string(),
+            "https://example.com/compatible-mode/v1",
         );
 
         let persisted: toml::Value =
@@ -272,10 +273,10 @@ fn models_entry_headers_follow_match_or_insert_policy() {
 
         persist_active_provider_selection(
             &mut state,
-            "deepseek".to_string(),
-            "deepseek-chat".to_string(),
+            "deepseek",
+            "deepseek-chat",
             Some("DEEPSEEK_API_KEY".to_string()),
-            "https://api.deepseek.com/v1".to_string(),
+            "https://api.deepseek.com/v1",
         );
 
         let persisted: toml::Value =
@@ -316,10 +317,10 @@ X-Gateway-Auth = "beta"
 
         persist_active_provider_selection(
             &mut state,
-            "deepseek".to_string(),
-            "deepseek-chat".to_string(),
+            "deepseek",
+            "deepseek-chat",
             Some("DEEPSEEK_API_KEY".to_string()),
-            "https://api.deepseek.com/v1".to_string(),
+            "https://api.deepseek.com/v1",
         );
 
         let persisted: toml::Value =
@@ -353,10 +354,10 @@ fn flat_form_converts_to_array_on_connect() {
 
         persist_active_provider_selection(
             &mut state,
-            "openai-compatible".to_string(),
-            "qwen3.7-plus".to_string(),
+            "openai-compatible",
+            "qwen3.7-plus",
             Some("QWEN_API_KEY".to_string()),
-            "https://example.com/compatible-mode/v1".to_string(),
+            "https://example.com/compatible-mode/v1",
         );
 
         let saved = Config::load_from(&config_path).expect("load saved config");
@@ -393,10 +394,10 @@ fn flat_form_converts_to_array_on_connect() {
 
         persist_active_provider_selection(
             &mut state,
-            "deepseek".to_string(),
-            "deepseek-chat".to_string(),
+            "deepseek",
+            "deepseek-chat",
             Some("DEEPSEEK_API_KEY".to_string()),
-            "https://api.deepseek.com/v1".to_string(),
+            "https://api.deepseek.com/v1",
         );
 
         let saved = Config::load_from(&config_path).expect("load saved config");
@@ -434,10 +435,10 @@ api_key_env = "QWEN_API_KEY"
 
     persist_active_provider_selection(
         &mut state,
-        "deepseek".to_string(),
-        "deepseek-chat".to_string(),
+        "deepseek",
+        "deepseek-chat",
         Some("DEEPSEEK_API_KEY".to_string()),
-        "https://api.deepseek.com/v1".to_string(),
+        "https://api.deepseek.com/v1",
     );
 
     let saved = Config::load_from(&config_path).expect("load saved config");
@@ -480,10 +481,10 @@ fn broken_config_file_keeps_file_and_updates_runtime_only() {
 
     persist_active_provider_selection(
         &mut state,
-        "openai".to_string(),
-        "gpt-4o".to_string(),
+        "openai",
+        "gpt-4o",
         Some("OPENAI_API_KEY".to_string()),
-        "https://api.openai.com/v1".to_string(),
+        "https://api.openai.com/v1",
     );
 
     assert_eq!(
@@ -504,13 +505,13 @@ fn persisted_selection_settings_reads_normalized_first_entry() {
     let (_temp_dir, state) = models_form_state();
     let agent_config = Config::load_from(&state.config_path).expect("load models config");
 
-    let (key_env, base) = persisted_selection_settings(&agent_config, "zai");
-    assert_eq!(key_env.as_deref(), Some("ZHIPU_API_KEY"));
-    assert_eq!(base, "https://open.bigmodel.cn/api/paas/v4");
+    let resolved = persisted_selection_settings(&agent_config, "zai");
+    assert_eq!(resolved.api_key_env.as_deref(), Some("ZHIPU_API_KEY"));
+    assert_eq!(resolved.api_base, "https://open.bigmodel.cn/api/paas/v4");
 
-    let (key_env, base) = persisted_selection_settings(&agent_config, "deepseek");
-    assert_eq!(key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
-    assert_eq!(base, "https://api.deepseek.com/v1");
+    let resolved = persisted_selection_settings(&agent_config, "deepseek");
+    assert_eq!(resolved.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    assert_eq!(resolved.api_base, "https://api.deepseek.com/v1");
 }
 
 /// `persisted_selection_settings` decision table for a flat-form config
@@ -543,10 +544,10 @@ fn persisted_selection_settings_switch_defaults_or_keep_active_config() {
         agent_config.llm.api_key_env = Some(configured_key.to_string());
         agent_config.llm.api_base = configured_base.to_string();
 
-        let (api_key_env, api_base) = persisted_selection_settings(&state.agent_config, target);
+        let resolved = persisted_selection_settings(&state.agent_config, target);
 
-        assert_eq!(api_key_env.as_deref(), Some(expected_key));
-        assert_eq!(api_base, expected_base);
+        assert_eq!(resolved.api_key_env.as_deref(), Some(expected_key));
+        assert_eq!(resolved.api_base, expected_base);
     }
 }
 
