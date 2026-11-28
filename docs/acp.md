@@ -228,11 +228,12 @@ cannot be used on the configured route. Version 1 remains readable.
 | `plan` | Current todo entries with `content`, `status` (`pending`, `in_progress`, or `completed`), and optional `id`. |
 | `history` | Ordered display events of type `user`, `assistant`, `thought`, `tool_call`, `tool_status`, or `plan`. Display history survives model context compaction. |
 
-The state limit is 2 MiB of JSON. The replay history has a separate limit of
-512 KiB and 8,192 events. Current and historical plans support up to 256 entries
-each. A prompt with invalid or oversized replay history returns an error. Save
-the state at a complete boundary and start a new session if more history is
-needed. Unsupported versions and unpaired calls are rejected.
+Portable state import and export accept up to 2 MiB of JSON. The launcher can
+set separate limits on in-memory replay history using `limits.history_max_bytes`
+and `limits.history_max_events`. If an export would exceed the portable state
+limit, save at an earlier complete boundary or start a new session. Current and
+historical plans support up to 256 entries each. Unsupported versions and
+unpaired calls are rejected.
 
 Provider settings and credentials, workspace roots, runtime identities,
 handles, permissions, and caches are excluded. Export, import, and history
