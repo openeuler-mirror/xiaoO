@@ -14,18 +14,27 @@ use agent_types::tool::execution_types::{RawToolOutcome, ToolExecutionError, Too
 
 use super::super::validation::backend as validation;
 use super::super::validation::interactive;
-use super::constants::{default_timeout_ms, MAX_OUTPUT_BYTES_PER_STREAM};
+use super::constants::{default_timeout_ms, max_timeout_ms, MAX_OUTPUT_BYTES_PER_STREAM};
 use super::input::BashInput;
 use super::output::BashOutput;
 use super::spec::BashToolSpec;
+use crate::r#impl::builtin::ExecutionTimeout;
 
 pub struct BashExecutor {
     spec: Arc<BashToolSpec>,
+    timeout: ExecutionTimeout,
 }
 
 impl BashExecutor {
     pub fn new(spec: Arc<BashToolSpec>) -> Self {
-        Self { spec }
+        Self::with_timeout(spec, ExecutionTimeout::default())
+    }
+
+    pub(in crate::r#impl::builtin) fn with_timeout(
+        spec: Arc<BashToolSpec>,
+        timeout: ExecutionTimeout,
+    ) -> Self {
+        Self { spec, timeout }
     }
 
     async fn resolve_and_stat_cwd(
@@ -341,7 +350,8 @@ impl ToolExecutor for BashExecutor {
             });
         }
 
-        let validation_result = validation::validate_timeout(&input);
+        let validation_result =
+            validation::validate_timeout(&input, self.timeout.value(max_timeout_ms));
         if !validation_result.result {
             let error_message = validation_result
                 .message
@@ -382,7 +392,9 @@ impl ToolExecutor for BashExecutor {
             args: vec![],
             shell: Some("bash".to_string()),
             cwd: cwd_path,
-            timeout_ms: Some(input.timeout.unwrap_or_else(default_timeout_ms)),
+            timeout_ms: input
+                .timeout
+                .or_else(|| self.timeout.value(default_timeout_ms)),
             extra: call.extra.clone(),
             ..Default::default()
         };

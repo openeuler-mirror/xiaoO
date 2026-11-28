@@ -201,7 +201,7 @@ async fn controlled_text_session_over_stdio() {
     std::fs::write(
         &config,
         format!(
-            "default_model = \"first\"\n{}{}{}",
+            "default_model = \"first\"\n{}{}max_tokens = 3072\n{}",
             profile("first", "one", &endpoint, "ACP_TEST_KEY"),
             profile("second", "two", &endpoint, "ACP_TEST_KEY"),
             profile("unavailable", "no-secret", &endpoint, "ACP_MISSING_KEY"),
@@ -306,6 +306,7 @@ async fn controlled_text_session_over_stdio() {
         let (mut socket, _) = provider.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
         assert_eq!(request["model"], "one");
+        assert!(request.get("max_tokens").is_none());
         assert!(request["messages"]
             .to_string()
             .contains("file:///client-workspace/missing"));
@@ -323,6 +324,7 @@ async fn controlled_text_session_over_stdio() {
         let (mut socket, _) = provider.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
         assert_eq!(request["model"], "two");
+        assert_eq!(request["max_tokens"], 3072);
         assert!(!request["messages"].to_string().contains("first reply"));
         in_flight.send(()).unwrap();
         let pending = tokio::spawn(async move {
@@ -333,6 +335,7 @@ async fn controlled_text_session_over_stdio() {
         let (mut socket, _) = provider.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
         assert_eq!(request["model"], "two");
+        assert_eq!(request["max_tokens"], 3072);
         assert!(request["messages"].to_string().contains("first reply"));
         reply(&mut socket, "two", "after switch", None).await;
         pending.abort();

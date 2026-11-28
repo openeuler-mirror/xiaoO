@@ -28,6 +28,22 @@ provider endpoints, and credential references. Clients choose a configured
 profile ID and never submit model credentials. By default the agent uses a
 32768-token context window without querying a model catalog.
 
+### Optional workload limits
+
+| TOML field | Default | Applies to |
+| --- | --- | --- |
+| `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. Input budgeting reserves this configured value or 2048 tokens. |
+| `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
+| `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
+| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each non-streaming attempt and the full call including retries, for foreground and summary requests. |
+| `limits.history_max_events`, `limits.history_max_bytes` | Unlimited | In-memory session history and history accepted on import. Portable import and export have a separate 2 MiB payload limit. |
+| `limits.retry_count` | 3 | Additional attempts for transient model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
+| `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |
+| `delegation.bash_timeout_ms`, `delegation.grep_timeout_ms` | Unlimited | Default and maximum execution time for Bash and Grep. An individual tool call can specify a shorter timeout. |
+| `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
+
+Explicit token, turn, timeout, and history limits must be positive.
+
 ## Responsibility boundary
 
 `xiaoo acp` provides the agent side of ACP. Each stdio connection has its own
@@ -123,7 +139,7 @@ Tool progress and todo plans use `session/update`. An actual
 and advertise `clientCapabilities.elicitation.form`. Then select
 `interaction = interactive` through `session/set_config_option` while idle.
 Questions use standard `elicitation/create` form requests tied to the tool
-call. Configure the wait using `question_timeout_ms` (default 20000).
+call. Use `question_timeout_ms` to set a deadline for an answer.
 Secret questions stop before any tool announcement or form request. Declined
 responses, timeouts, invalid answers and encoded results larger than 32 KiB
 also end the prompt with `interaction_required`. Explicit session

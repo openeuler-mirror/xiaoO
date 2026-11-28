@@ -1,4 +1,3 @@
-use super::constants::max_timeout_ms;
 use super::input::GrepInput;
 
 pub mod error_code {
@@ -57,7 +56,7 @@ pub fn validate_path(input: &GrepInput) -> ValidationResult {
     ValidationResult::ok()
 }
 
-pub fn validate_timeout(input: &GrepInput) -> ValidationResult {
+pub fn validate_timeout(input: &GrepInput, max_timeout: Option<u64>) -> ValidationResult {
     let Some(timeout) = input.timeout else {
         return ValidationResult::ok();
     };
@@ -69,8 +68,7 @@ pub fn validate_timeout(input: &GrepInput) -> ValidationResult {
         );
     }
 
-    let max_timeout = max_timeout_ms();
-    if timeout > max_timeout {
+    if let Some(max_timeout) = max_timeout.filter(|max| timeout > *max) {
         return ValidationResult::error(
             format!(
                 "Timeout {}ms exceeds maximum allowed {}ms",
@@ -83,7 +81,7 @@ pub fn validate_timeout(input: &GrepInput) -> ValidationResult {
     ValidationResult::ok()
 }
 
-pub fn validate_input(input: &GrepInput) -> ValidationResult {
+pub fn validate_input(input: &GrepInput, max_timeout: Option<u64>) -> ValidationResult {
     let pattern_result = validate_pattern(input);
     if !pattern_result.result {
         return pattern_result;
@@ -94,7 +92,7 @@ pub fn validate_input(input: &GrepInput) -> ValidationResult {
         return path_result;
     }
 
-    let timeout_result = validate_timeout(input);
+    let timeout_result = validate_timeout(input, max_timeout);
     if !timeout_result.result {
         return timeout_result;
     }

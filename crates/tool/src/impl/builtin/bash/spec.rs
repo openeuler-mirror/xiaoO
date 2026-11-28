@@ -1,6 +1,7 @@
 use agent_types::common::ids::{ToolId, ToolName};
 use agent_types::tool::spec_types::{EffectProfile, InputSchemaRef, OutputContract};
 
+use super::super::ExecutionTimeout;
 use super::constants::{default_timeout_ms, max_timeout_ms};
 use agent_contracts::tool::ToolSpecView;
 
@@ -16,6 +17,10 @@ pub struct BashToolSpec {
 
 impl BashToolSpec {
     pub fn new() -> Self {
+        Self::with_timeout(ExecutionTimeout::default())
+    }
+
+    pub(in crate::r#impl::builtin) fn with_timeout(timeout: ExecutionTimeout) -> Self {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
@@ -29,11 +34,7 @@ impl BashToolSpec {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": format!(
-                        "Optional timeout in milliseconds. Defaults to {}ms and may not exceed {}ms",
-                        default_timeout_ms(),
-                        max_timeout_ms()
-                    )
+                    "description": timeout.description(default_timeout_ms, max_timeout_ms)
                 }
             },
             "required": ["command"]

@@ -4,6 +4,7 @@ use std::{io, path::PathBuf};
 use agent_client_protocol::schema::v1 as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use xiaoo_shared::gateway::controlled_limits::ControlledLimits;
 use xiaoo_shared::gateway::controlled_state::{
     PortableContext, PortableMessage, PortableTodo, PortableTodoStatus, ResponsesContinuation,
 };
@@ -12,8 +13,6 @@ pub const STATE_FORMAT: &str = "xiaoo-acp-conversation";
 pub const STATE_VERSION: u32 = 1;
 pub const RESPONSES_STATE_VERSION: u32 = 2;
 const STATE_BYTES: usize = 2 * 1024 * 1024;
-const HISTORY_BYTES: usize = 512 * 1024;
-const HISTORY_EVENTS: usize = 8192;
 
 #[derive(Clone, Debug, Deserialize, Serialize, agent_client_protocol::JsonRpcRequest)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -268,12 +267,22 @@ fn text_chunk(chunk: &acp::ContentChunk) -> Option<String> {
 pub struct History {
     events: Vec<HistoryEvent>,
     bytes: usize,
+    max_bytes: Option<usize>,
+    max_events: Option<usize>,
     calls: HashMap<String, bool>,
 }
 
 impl History {
-    pub fn import(events: Vec<HistoryEvent>) -> anyhow::Result<Self> {
-        let mut history = Self::default();
+    pub fn new(limits: ControlledLimits) -> Self {
+        Self {
+            max_bytes: limits.history_max_bytes,
+            max_events: limits.history_max_events,
+            ..Self::default()
+        }
+    }
+
+    pub fn import(events: Vec<HistoryEvent>, limits: ControlledLimits) -> anyhow::Result<Self> {
+        let mut history = Self::new(limits);
         for event in events {
             history.push(event)?;
         }
@@ -287,9 +296,14 @@ impl History {
     }
 
     pub fn push(&mut self, event: HistoryEvent) -> anyhow::Result<()> {
-        let size = serde_json::to_vec(&event)?.len() + 1;
+        let size = if self.max_bytes.is_some() {
+            serde_json::to_vec(&event)?.len() + 1
+        } else {
+            0
+        };
         anyhow::ensure!(
-            self.events.len() < HISTORY_EVENTS && self.bytes + size <= HISTORY_BYTES,
+            self.max_events.is_none_or(|max| self.events.len() < max)
+                && self.max_bytes.is_none_or(|max| self.bytes + size <= max),
             "session history limit reached",
         );
         match &event {

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::provider_registry::ProtocolFamily;
 use agent_contracts::runtime::RuntimeView;
@@ -34,6 +35,16 @@ pub struct LlmProviderWrapper {
     output_limit: Option<usize>,
     completion_cancel: Option<CancellationToken>,
     responses: Option<crate::providers::responses::ResponsesState>,
+    request_policy: Option<RequestPolicy>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RequestPolicy {
+    pub max_tokens: Option<usize>,
+    pub background_max_tokens: Option<usize>,
+    pub attempt_timeout: Option<Duration>,
+    pub overall_timeout: Option<Duration>,
+    pub retry_count: u32,
 }
 
 /// Retry-budget profile for a non-streaming completion.
@@ -71,6 +82,7 @@ impl LlmProviderWrapper {
             output_limit: None,
             completion_cancel: None,
             responses: None,
+            request_policy: None,
         }
     }
 
@@ -110,6 +122,7 @@ impl LlmProviderWrapper {
             output_limit: self.output_limit,
             completion_cancel: self.completion_cancel.clone(),
             responses: self.responses.clone(),
+            request_policy: self.request_policy,
         }
     }
 
@@ -120,6 +133,15 @@ impl LlmProviderWrapper {
             completion_cancel: Some(cancel),
             ..self.clone()
         }
+    }
+
+    pub fn with_request_policy(mut self, policy: RequestPolicy) -> Self {
+        self.request_policy = Some(policy);
+        self
+    }
+
+    pub fn request_policy(&self) -> Option<RequestPolicy> {
+        self.request_policy
     }
 
     /// Apply a per-completion ceiling after request hooks and before transport retries.
@@ -134,7 +156,11 @@ impl LlmProviderWrapper {
         Ok(self)
     }
 
-    fn validate_output_limit(&self, limit: usize, effort: ReasoningEffort) -> Result<(), LlmError> {
+    pub fn validate_output_limit(
+        &self,
+        limit: usize,
+        effort: ReasoningEffort,
+    ) -> Result<(), LlmError> {
         if limit == 0 {
             return Err(LlmError::ConfigError(
                 "max output tokens must be positive".into(),
@@ -650,6 +676,16 @@ impl LlmProviderWrapper {
         request: &LlmRequest,
         budget: RetryBudget,
     ) -> Result<LlmResponse, LlmError> {
+        if let Some(policy) = self.request_policy {
+            return crate::request_policy::run_with_budget(
+                |_| self.inner.complete(request),
+                policy.attempt_timeout,
+                policy.overall_timeout,
+                policy.retry_count,
+                policy.retry_count,
+            )
+            .await;
+        }
         match budget {
             RetryBudget::Foreground => {
                 crate::request_policy::run(|_| self.inner.complete(request)).await
@@ -665,7 +701,7 @@ impl LlmProviderWrapper {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        crate::request_policy::run_stream(|attempt| {
+        let call = |attempt| {
             if attempt > 0 {
                 on_chunk(StreamChunk {
                     reset: true,
@@ -675,8 +711,20 @@ impl LlmProviderWrapper {
                 });
             }
             self.inner.complete_stream(request, on_chunk)
-        })
-        .await
+        };
+        match self.request_policy {
+            Some(policy) => {
+                crate::request_policy::run_with_budget(
+                    call,
+                    None,
+                    None,
+                    policy.retry_count,
+                    policy.retry_count,
+                )
+                .await
+            }
+            None => crate::request_policy::run_stream(call).await,
+        }
     }
 
     pub async fn complete_scoped(
@@ -784,6 +832,20 @@ impl LlmProviderWrapper {
         } else {
             None
         };
+        if let (
+            Some(policy),
+            ScopedCall::Complete {
+                budget: RetryBudget::Background,
+            },
+        ) = (self.request_policy, &call)
+        {
+            let max_tokens = policy.background_max_tokens;
+            if request.max_tokens != max_tokens {
+                effective_request
+                    .get_or_insert_with(|| request.clone())
+                    .max_tokens = max_tokens;
+            }
+        }
         let effective_request_ref: &LlmRequest = effective_request.as_ref().unwrap_or(request);
         let mut trace_span = begin_trace_span(
             runtime_view,

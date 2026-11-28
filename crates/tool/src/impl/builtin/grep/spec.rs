@@ -2,6 +2,7 @@ use agent_contracts::tool::ToolSpecView;
 use agent_types::common::ids::{ToolId, ToolName};
 use agent_types::tool::spec_types::{EffectProfile, InputSchemaRef, OutputContract};
 
+use super::super::ExecutionTimeout;
 use super::constants::{default_timeout_ms, max_timeout_ms};
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,10 @@ pub struct GrepToolSpec {
 
 impl GrepToolSpec {
     pub fn new() -> Self {
+        Self::with_timeout(ExecutionTimeout::default())
+    }
+
+    pub(in crate::r#impl::builtin) fn with_timeout(timeout: ExecutionTimeout) -> Self {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
@@ -78,11 +83,7 @@ impl GrepToolSpec {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": format!(
-                        "Optional per-call execution timeout in milliseconds. Defaults to {}ms and may not exceed {}ms. When the deadline elapses the underlying rg/grep process is killed and the call returns an error.",
-                        default_timeout_ms(),
-                        max_timeout_ms()
-                    )
+                    "description": format!("{} When the deadline elapses the underlying rg/grep process is killed and the call returns an error.", timeout.description(default_timeout_ms, max_timeout_ms))
                 }
             },
             "required": ["pattern"]

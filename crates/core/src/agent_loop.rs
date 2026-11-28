@@ -1812,20 +1812,27 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
 
 // Network retries and timeouts belong exclusively to LlmProviderWrapper.
 async fn llm_call_with_recovery(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
-    match llm_call(ctx).await {
-        Err(LlmError::ContextLengthExceeded { message }) => {
-            tracing::warn!(
-                turn = ctx.turn.turn_number,
-                "LLM request exceeded provider context limit; forcing compression retry: {message}"
-            );
-            compress(ctx, CompressionTrigger::ContextLimitRetry).await?;
-            build_messages(ctx).await?;
-            llm_call(ctx)
-                .await
-                .map_err(|error| AgentError::LlmProvider(error.to_string()))
+    let retries = ctx
+        .snapshot
+        .llm_provider
+        .request_policy()
+        .map_or(1, |p| p.retry_count);
+    for _ in 0..retries {
+        match llm_call(ctx).await {
+            Err(LlmError::ContextLengthExceeded { message }) => {
+                tracing::warn!(
+                    turn = ctx.turn.turn_number,
+                    "LLM request exceeded provider context limit; forcing compression retry: {message}"
+                );
+                compress(ctx, CompressionTrigger::ContextLimitRetry).await?;
+                build_messages(ctx).await?;
+            }
+            result => return result.map_err(|error| AgentError::LlmProvider(error.to_string())),
         }
-        result => result.map_err(|error| AgentError::LlmProvider(error.to_string())),
     }
+    llm_call(ctx)
+        .await
+        .map_err(|error| AgentError::LlmProvider(error.to_string()))
 }
 
 // Throttle parameters for in-stream sink emits. Without throttling, every
@@ -2111,7 +2118,9 @@ fn decide(ctx: &mut LoopContext<'_>) {
     // such stop triggers one reminder (bounded by `plan_nudged`, so never an
     // infinite loop — if the model stops again it completes). Only fires when the
     // model actually used `todo_write` and left items open.
-    if !ctx.state.plan_nudged && ctx.turn.turn_number < ctx.snapshot.max_turns {
+    if !ctx.state.plan_nudged
+        && (ctx.snapshot.max_turns == 0 || ctx.turn.turn_number < ctx.snapshot.max_turns)
+    {
         let open = ctx
             .input
             .runtime_view

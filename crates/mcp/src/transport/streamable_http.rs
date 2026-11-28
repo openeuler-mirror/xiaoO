@@ -19,7 +19,7 @@ const MCP_SESSION_ID: &str = "mcp-session-id";
 const MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 const X_AGENT_ID: &str = "x-agent-id";
 const MAX_CANCELLATION_TIMEOUT_MS: u64 = 100;
-const MAX_INITIALIZE_RATE_LIMIT_RETRIES: u8 = 1;
+const MAX_INITIALIZE_RATE_LIMIT_RETRIES: u32 = 1;
 const DEFAULT_INITIALIZE_RATE_LIMIT_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(100);
 
@@ -28,6 +28,7 @@ const DEFAULT_INITIALIZE_RATE_LIMIT_RETRY_DELAY: std::time::Duration =
 /// request and are never retained.
 pub struct StreamableHttpTransport {
     direct: bool,
+    initialize_retries: u32,
     url: String,
     http: HttpClient,
     timeout_ms: u64,
@@ -159,14 +160,21 @@ impl From<McpError> for RequestAttemptError {
 
 impl StreamableHttpTransport {
     pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
-        Self::connect_with_route(config, false).await
+        Self::connect_with_route(config, false, None).await
     }
 
-    pub(crate) async fn connect_direct(config: &McpServerConfig) -> Result<Self, McpError> {
-        Self::connect_with_route(config, true).await
+    pub(crate) async fn connect_direct(
+        config: &McpServerConfig,
+        retries: Option<u32>,
+    ) -> Result<Self, McpError> {
+        Self::connect_with_route(config, true, retries).await
     }
 
-    async fn connect_with_route(config: &McpServerConfig, direct: bool) -> Result<Self, McpError> {
+    async fn connect_with_route(
+        config: &McpServerConfig,
+        direct: bool,
+        initialize_retries: Option<u32>,
+    ) -> Result<Self, McpError> {
         let url = config.url.clone().ok_or_else(|| {
             McpError::Protocol("streamable_http transport requires `url`".to_string())
         })?;
@@ -191,6 +199,7 @@ impl StreamableHttpTransport {
 
         Ok(Self {
             direct,
+            initialize_retries: initialize_retries.unwrap_or(MAX_INITIALIZE_RATE_LIMIT_RETRIES),
             url,
             http,
             timeout_ms: config.timeout_ms,
@@ -730,7 +739,7 @@ impl StreamableHttpTransport {
         self.response_for_id(response, id, deadline).await
     }
 
-    /// An initialize request is safe to retry once after a server-provided
+    /// An initialize request is safe to retry after a server-provided
     /// rate limit. We deliberately do not apply this to arbitrary MCP tool
     /// calls because a server may have performed a side effect before it
     /// returned 429.
@@ -754,9 +763,7 @@ impl StreamableHttpTransport {
                 Err(RequestAttemptError::RateLimited {
                     retry_after,
                     error: _,
-                }) if retries < MAX_INITIALIZE_RATE_LIMIT_RETRIES
-                    && retry_after < remaining(deadline) =>
-                {
+                }) if retries < self.initialize_retries && retry_after < remaining(deadline) => {
                     retries += 1;
                     if !retry_after.is_zero() {
                         sleep(retry_after).await;

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn export_rejects_an_unfinished_tool_call() {
-    let mut history = History::default();
+    let mut history = History::new(ControlledLimits::default());
     history
         .push(HistoryEvent::ToolCall {
             id: "call-1".into(),

@@ -18,7 +18,7 @@ use super::input::FileWriteInput;
 use super::output::{CreateOutput, FileWriteOutput, Hunk, StructuredPatch, UpdateOutput};
 use super::spec::FileWriteToolSpec;
 use crate::r#impl::builtin::preferred_overwrite_mode;
-use crate::r#impl::fs_timeout::{timed, DEFAULT_FS_TIMEOUT_MS};
+use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
 use crate::r#impl::ToolRuntimeServices;
 
@@ -135,9 +135,9 @@ impl ToolExecutor for FileWriteExecutor {
             });
         }
 
-        let resolved = timed(
+        let resolved = timed_on_backend(
+            backend.as_ref(),
             "file_write resolve_path",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.paths().resolve_path(
                 agent_contracts::backend::capability::path::ResolvePathRequest {
                     raw_path: file_path.clone(),
@@ -150,9 +150,9 @@ impl ToolExecutor for FileWriteExecutor {
             message: format!("Failed to resolve path: {}", e),
         })?;
 
-        let stat = timed(
+        let stat = timed_on_backend(
+            backend.as_ref(),
             "file_write stat",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.files().stat(&resolved),
         )
         .await
@@ -161,9 +161,9 @@ impl ToolExecutor for FileWriteExecutor {
         })?;
 
         let original_content = if stat.exists {
-            let bytes = timed(
+            let bytes = timed_on_backend(
+                backend.as_ref(),
                 "file_write read_bytes",
-                DEFAULT_FS_TIMEOUT_MS,
                 backend.files().read_bytes(ReadBytesRequest {
                     path: resolved.clone(),
                 }),
@@ -187,9 +187,9 @@ impl ToolExecutor for FileWriteExecutor {
 
         if original_content.is_none() {
             if let Some(parent) = Self::parent_backend_path(&resolved) {
-                timed(
+                timed_on_backend(
+                    backend.as_ref(),
                     "file_write create_dir_all",
-                    DEFAULT_FS_TIMEOUT_MS,
                     backend
                         .files()
                         .create_dir_all_with_extra(&parent, call.extra.as_ref()),
@@ -201,9 +201,9 @@ impl ToolExecutor for FileWriteExecutor {
             }
         }
 
-        timed(
+        timed_on_backend(
+            backend.as_ref(),
             "file_write write_bytes",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.files().write_bytes(WriteBytesRequest {
                 path: resolved.clone(),
                 content: input.content.as_bytes().to_vec(),

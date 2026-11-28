@@ -20,7 +20,7 @@ use super::utils::{
 };
 use crate::r#impl::builtin::file_read::dedup::{system_time_to_timestamp, DedupStateStore};
 use crate::r#impl::builtin::preferred_overwrite_mode;
-use crate::r#impl::fs_timeout::{timed, DEFAULT_FS_TIMEOUT_MS};
+use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
 use crate::r#impl::ToolRuntimeServices;
 
@@ -96,9 +96,9 @@ impl ToolExecutor for FileEditExecutor {
             .as_ref()
             .and_then(|reg| reg.get_or_create(Arc::clone(&backend)));
 
-        let resolved = timed(
+        let resolved = timed_on_backend(
+            backend.as_ref(),
             "file_edit resolve_path",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.paths().resolve_path(
                 agent_contracts::backend::capability::path::ResolvePathRequest {
                     raw_path: input.file_path.trim().to_string(),
@@ -113,9 +113,9 @@ impl ToolExecutor for FileEditExecutor {
 
         let resolved_str = resolved.to_string();
 
-        let stat = timed(
+        let stat = timed_on_backend(
+            backend.as_ref(),
             "file_edit stat",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.files().stat(&resolved),
         )
         .await
@@ -124,9 +124,9 @@ impl ToolExecutor for FileEditExecutor {
         })?;
 
         let file_content = if stat.exists {
-            let bytes = timed(
+            let bytes = timed_on_backend(
+                backend.as_ref(),
                 "file_edit read_bytes",
-                DEFAULT_FS_TIMEOUT_MS,
                 backend.files().read_bytes(ReadBytesRequest {
                     path: resolved.clone(),
                 }),
@@ -170,9 +170,9 @@ impl ToolExecutor for FileEditExecutor {
             let capabilities = backend.capabilities();
             let write_mode = preferred_overwrite_mode(capabilities.supports_atomic_write);
 
-            timed(
+            timed_on_backend(
+                backend.as_ref(),
                 "file_edit write_bytes",
-                DEFAULT_FS_TIMEOUT_MS,
                 backend.files().write_bytes(WriteBytesRequest {
                     path: resolved,
                     content: input.new_string.as_bytes().to_vec(),
@@ -251,9 +251,9 @@ impl ToolExecutor for FileEditExecutor {
         let capabilities = backend.capabilities();
         let write_mode = preferred_overwrite_mode(capabilities.supports_atomic_write);
 
-        timed(
+        timed_on_backend(
+            backend.as_ref(),
             "file_edit write_bytes",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.files().write_bytes(WriteBytesRequest {
                 path: resolved,
                 content: updated_content.as_bytes().to_vec(),

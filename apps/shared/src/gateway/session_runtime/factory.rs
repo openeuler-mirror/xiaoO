@@ -89,7 +89,10 @@ impl AppRuntimeFactory {
             }
             _ => Arc::clone(&resolved.llm_provider),
         };
-        let prompt_builder: Arc<dyn PromptBuilder> = Arc::new(PromptBuilderImpl);
+        let prompt_builder: Arc<dyn PromptBuilder> = match llm_provider.request_policy() {
+            Some(policy) => Arc::new(PromptBuilderImpl::with_max_tokens(policy.max_tokens)),
+            None => Arc::new(PromptBuilderImpl),
+        };
         // Defense-in-depth: every code path that resolves a session runtime
         // should have already injected a real `ContextManager` (daemon:
         // `build_compression_pipeline`, local CLI: ditto). If a caller forgets

@@ -38,6 +38,35 @@ pub use skill::{SKILL_NAME_INPUT_KEY, SKILL_TOOL_NAME};
 /// collection all reference this spelling.
 pub const FILE_PATH_INPUT_KEY: &str = "file_path";
 
+#[derive(Clone, Copy, Default)]
+enum ExecutionTimeout {
+    #[default]
+    ToolDefault,
+    Client(Option<u64>),
+}
+
+impl ExecutionTimeout {
+    fn value(self, tool_default: impl FnOnce() -> u64) -> Option<u64> {
+        match self {
+            Self::ToolDefault => Some(tool_default()),
+            Self::Client(timeout) => timeout,
+        }
+    }
+
+    fn description(self, default_ms: impl FnOnce() -> u64, max_ms: impl FnOnce() -> u64) -> String {
+        match self {
+            Self::ToolDefault => format!(
+                "Optional execution timeout in milliseconds. Defaults to {}ms and may not exceed {}ms.",
+                default_ms(), max_ms(),
+            ),
+            Self::Client(Some(ms)) => format!(
+                "Optional execution timeout in milliseconds. Defaults to {ms}ms and may not exceed {ms}ms.",
+            ),
+            Self::Client(None) => "Optional execution timeout in milliseconds. Unlimited when omitted.".into(),
+        }
+    }
+}
+
 fn preferred_overwrite_mode(supports_atomic_write: bool) -> WriteMode {
     if supports_atomic_write {
         WriteMode::AtomicOverwrite

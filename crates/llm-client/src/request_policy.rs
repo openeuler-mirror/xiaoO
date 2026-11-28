@@ -127,6 +127,7 @@ where
         Some(REQUEST_TOTAL_BUDGET),
         Some(REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
+        MAX_NON_STREAM_RETRIES,
     )
     .await
 }
@@ -144,6 +145,7 @@ where
         Some(BACKGROUND_REQUEST_TOTAL_BUDGET),
         Some(BACKGROUND_REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
+        MAX_NON_STREAM_RETRIES,
     )
     .await
 }
@@ -160,14 +162,22 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, LlmError>>,
 {
-    run_with_budget(call, None, None, MAX_STREAM_RETRIES).await
+    run_with_budget(
+        call,
+        None,
+        None,
+        MAX_STREAM_RETRIES,
+        MAX_STREAM_RATE_LIMIT_RETRIES,
+    )
+    .await
 }
 
-async fn run_with_budget<T, F, Fut>(
+pub(crate) async fn run_with_budget<T, F, Fut>(
     mut call: F,
     attempt_budget: Option<Duration>,
     overall_budget: Option<Duration>,
     max_retries: u32,
+    rate_limit_retries: u32,
 ) -> Result<T, LlmError>
 where
     F: FnMut(u32) -> Fut,
@@ -215,15 +225,14 @@ where
         // [`MAX_STREAM_RATE_LIMIT_RETRIES`]). Non-streaming keeps the plain
         // cap: its overall budget already bounds how long rate-limit waits
         // may accumulate.
-        let effective_max_retries =
-            if overall_budget.is_none() && matches!(error, LlmError::RateLimited { .. }) {
-                max_retries.max(MAX_STREAM_RATE_LIMIT_RETRIES)
-            } else {
-                max_retries
-            };
+        let effective_max_retries = if matches!(error, LlmError::RateLimited { .. }) {
+            rate_limit_retries
+        } else {
+            max_retries
+        };
         if attempt >= effective_max_retries {
             return Err(LlmError::RetryExhausted {
-                attempts: attempt + 1,
+                attempts: attempt.saturating_add(1),
                 message: error.to_string(),
             });
         }

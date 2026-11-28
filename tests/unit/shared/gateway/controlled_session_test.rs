@@ -16,6 +16,7 @@ async fn controlled_open_requires_a_bound_backend() {
         api_key_env: None,
         api_key_file: Some(credential.clone()),
         context_window: None,
+        max_tokens: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -26,6 +27,7 @@ async fn controlled_open_requires_a_bound_backend() {
         "unbound".to_string(),
         workspace.clone(),
         &profile,
+        ControlledLimits::default(),
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
@@ -60,6 +62,7 @@ async fn controlled_open_requires_a_bound_backend() {
         id.to_owned(),
         temp.path().to_path_buf(),
         &profile,
+        ControlledLimits::default(),
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
@@ -84,6 +87,7 @@ async fn controlled_open_requires_a_bound_backend() {
 
 struct TimesOutThenReplies {
     attempts: std::sync::atomic::AtomicUsize,
+    pending_attempts: usize,
     capabilities: ProviderCapabilities,
 }
 
@@ -95,7 +99,7 @@ impl LlmProvider for TimesOutThenReplies {
         if self
             .attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            == 0
+            < self.pending_attempts
         {
             std::future::pending::<()>().await;
         }
@@ -135,6 +139,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
 
     let provider = Arc::new(TimesOutThenReplies {
         attempts: Default::default(),
+        pending_attempts: 1,
         capabilities: ProviderCapabilities {
             supports_streaming: false,
             supports_tool_calls: false,
@@ -171,6 +176,65 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
         (report.input_tokens, report.output_tokens),
         (Some(4), Some(2))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn controlled_non_streaming_deadlines_are_optional() {
+    let mut limits = ControlledLimits::default();
+    assert_eq!(limits.retry_count, 3);
+    for configured in [false, true] {
+        let provider = Arc::new(TimesOutThenReplies {
+            attempts: Default::default(),
+            pending_attempts: usize::MAX,
+            capabilities: ProviderCapabilities {
+                supports_streaming: false,
+                supports_tool_calls: false,
+                supports_json_mode: false,
+                max_context_window: 4096,
+                model_name: "test-model".into(),
+            },
+        });
+        limits.llm_attempt_timeout_ms = configured.then_some(10);
+        let profile = ControlledModelProfile {
+            provider: "openai".into(),
+            model: "test-model".into(),
+            api_base: None,
+            api_key_env: Some("TEST_KEY".into()),
+            api_key_file: None,
+            context_window: None,
+            max_tokens: None,
+            default_reasoning: ReasoningEffort::Default,
+            reasoning_efforts: None,
+        };
+        let wrapper = LlmProviderWrapper::new(provider.clone(), None, None)
+            .with_request_policy(limits.request_policy(&profile));
+        let request = agent_types::LlmRequest {
+            messages: vec![],
+            tools: vec![],
+            tool_choice: Default::default(),
+            max_tokens: None,
+            temperature: None,
+            response_format: Default::default(),
+            reasoning_effort: Default::default(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(400),
+            wrapper.complete_with_budget(&request, llm_client::RetryBudget::Background),
+        )
+        .await;
+        if configured {
+            assert!(matches!(
+                result,
+                Ok(Err(LlmError::RetryExhausted { attempts: 4, .. }))
+            ));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            provider.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            if configured { 4 } else { 1 }
+        );
+    }
 }
 
 #[tokio::test]
@@ -312,11 +376,15 @@ async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> Cont
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        max_tokens: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
     let usage = Arc::new(Mutex::new(TurnUsage::default()));
-    let model = profile.resolve(usage.clone()).await.unwrap();
+    let model = profile
+        .resolve(usage.clone(), ControlledLimits::default())
+        .await
+        .unwrap();
     let request = LlmRequest {
         messages: vec![],
         tools: vec![],
@@ -370,6 +438,7 @@ async fn dropping_prompt_restores_session_tools() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        max_tokens: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -391,6 +460,7 @@ async fn dropping_prompt_restores_session_tools() {
         id.into(),
         cwd.clone(),
         &profile,
+        ControlledLimits::default(),
         Arc::new(TextOnlyBackend {
             session_id: id.into(),
             root: BackendPath::from_raw(cwd.to_str().unwrap()),
@@ -404,6 +474,7 @@ async fn dropping_prompt_restores_session_tools() {
     session.resolver.model.write().await.provider = Arc::new(LlmProviderWrapper::new(
         Arc::new(TimesOutThenReplies {
             attempts: Default::default(),
+            pending_attempts: 1,
             capabilities: ProviderCapabilities {
                 supports_streaming: true,
                 supports_tool_calls: false,
@@ -466,6 +537,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        max_tokens: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -475,6 +547,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
             id.into(),
             temp.path().to_owned(),
             &profile,
+            ControlledLimits::default(),
             ControlledRole::default(),
             PortableContext {
                 messages: Vec::new(),
@@ -493,6 +566,20 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         assert_eq!(record.conversation_id, id);
         assert_eq!(record.loop_state.unwrap().session_id, id);
         assert_eq!(checkpoint_todos(id)[0].content, "saved todo");
+        let resolved = session
+            .resolver
+            .resolve(
+                &SessionRuntimeBuildInput::from_open_request(&session.entry),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.descriptor.max_turns, Some(0));
+        assert_eq!(resolved.descriptor.token_budget.reserved_for_output, 2048);
+        assert_eq!(
+            resolved.llm_provider.request_policy().unwrap().max_tokens,
+            None
+        );
         sessions.push(session);
     }
     sessions[0].close().await.unwrap();

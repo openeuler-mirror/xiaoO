@@ -14,6 +14,7 @@ pub(crate) struct OllamaProvider {
     client: reqwest::Client,
     base_url: String,
     capabilities: ProviderCapabilities,
+    explicit_output_limit: bool,
 }
 
 impl OllamaProvider {
@@ -26,6 +27,7 @@ impl OllamaProvider {
                 .build()
                 .unwrap_or_else(crate::http::client_build_failed),
             base_url,
+            explicit_output_limit: false,
             capabilities: ProviderCapabilities {
                 supports_streaming: true,
                 supports_tool_calls: true,
@@ -37,6 +39,11 @@ impl OllamaProvider {
         }
     }
 
+    pub(crate) fn with_explicit_output_limit(mut self, enabled: bool) -> Self {
+        self.explicit_output_limit = enabled;
+        self
+    }
+
     fn build_ollama_body(&self, request: &LlmRequest, stream: bool) -> serde_json::Value {
         let wire_messages = chat_messages_to_wire(&request.messages);
 
@@ -45,6 +52,12 @@ impl OllamaProvider {
             "messages": wire_messages,
             "stream": stream,
         });
+
+        if self.explicit_output_limit {
+            if let Some(max_tokens) = request.max_tokens {
+                body["options"] = serde_json::json!({ "num_predict": max_tokens });
+            }
+        }
 
         let wire_format = crate::convert::response_format_to_wire(&request.response_format);
         if let Some(ref wf) = wire_format {

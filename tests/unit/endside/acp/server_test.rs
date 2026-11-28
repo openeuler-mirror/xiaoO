@@ -148,7 +148,7 @@ async fn failed_prompt_blocks_export_after_a_passthrough_terminal_command() {
                         command: "touch".into(),
                         args: vec!["created-by-argv".into()],
                         cwd: cwd.to_str().unwrap().into(),
-                        timeout: CLOSE_TIMEOUT,
+                        timeout: Some(CLOSE_TIMEOUT),
                         output_byte_limit: 1024,
                         read_only: false,
                     })

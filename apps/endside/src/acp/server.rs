@@ -297,7 +297,7 @@ impl Server {
             role,
             mcp,
             PortableContext::default(),
-            History::default(),
+            History::new(self.config.limits),
             None,
             connection,
         )
@@ -333,8 +333,8 @@ impl Server {
         context
             .validate()
             .map_err(|_| invalid("invalid portable context"))?;
-        let history =
-            History::import(state.history).map_err(|_| invalid("invalid portable history"))?;
+        let history = History::import(state.history, self.config.limits)
+            .map_err(|_| invalid("invalid portable history"))?;
         let mcp = self.mcp_bindings(&request.mcp_servers)?;
         self.create_session(
             cwd,
@@ -382,9 +382,13 @@ impl Server {
                 profile.remember_credential().await;
             }
         }
-        let mcp = ControlledMcpSet::connect(&self.config.mcp_servers, &mcp_bindings)
-            .await
-            .map_err(|_| Error::new(-32000, "approved MCP servers could not be initialized"))?;
+        let mcp = ControlledMcpSet::connect(
+            &self.config.mcp_servers,
+            &mcp_bindings,
+            self.config.limits.retry_count,
+        )
+        .await
+        .map_err(|_| Error::new(-32000, "approved MCP servers could not be initialized"))?;
         let (runtime, delegation) = if self.config.delegation.enabled() {
             let client = self
                 .client_capabilities
@@ -398,14 +402,15 @@ impl Server {
             let delegation = Arc::new(Delegation::new(
                 connection,
                 session_id.clone(),
-                self.config.delegation.permission,
-                self.config.delegation.question_timeout_ms,
+                &self.config.delegation,
             ));
             (
                 ControlledSession::open_delegated(
                     id,
                     cwd.clone(),
                     configured,
+                    self.config.limits,
+                    self.config.delegation,
                     capabilities,
                     delegation.clone(),
                     &mcp,
@@ -417,7 +422,15 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(id, cwd.clone(), configured, role, context).await,
+                ControlledSession::open(
+                    id,
+                    cwd.clone(),
+                    configured,
+                    self.config.limits,
+                    role,
+                    context,
+                )
+                .await,
                 None,
             )
         };
