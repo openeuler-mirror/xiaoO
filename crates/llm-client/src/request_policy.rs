@@ -220,11 +220,8 @@ where
         if !is_retryable(&error) {
             return Err(error);
         }
-        // Streaming carries no overall budget, so RateLimited gets its own
-        // finite allowance larger than the transport-retry cap (see
-        // [`MAX_STREAM_RATE_LIMIT_RETRIES`]). Non-streaming keeps the plain
-        // cap: its overall budget already bounds how long rate-limit waits
-        // may accumulate.
+        // Compare the shared attempt counter with the cap for the current error.
+        // ACP supplies the same retry count for rate limits and transport errors.
         let effective_max_retries = if matches!(error, LlmError::RateLimited { .. }) {
             rate_limit_retries
         } else {

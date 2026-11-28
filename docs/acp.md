@@ -43,6 +43,9 @@ profile ID and never submit model credentials. By default the agent uses a
 | `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
 
 Explicit token, turn, timeout, and history limits must be positive.
+For each MCP server, `initialize` and `list_tools` share an 8-second connection
+deadline for liveness detection. This includes rate-limit retries and backoff,
+so the deadline can expire before all configured retries run.
 
 ## Responsibility boundary
 

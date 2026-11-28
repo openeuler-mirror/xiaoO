@@ -95,3 +95,7 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp_test.rs"]
+mod tests;
