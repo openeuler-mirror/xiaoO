@@ -498,7 +498,10 @@ impl ResponsesProvider {
                 _ => return Err(malformed()),
             }
         }
-        let stop_reason = if refused || reply["incomplete_details"]["reason"] == "content_filter" {
+        let incomplete_reason = reply["incomplete_details"]["reason"].as_str();
+        let stop_reason = if incomplete_reason == Some("max_output_tokens") {
+            StopReason::MaxTokens
+        } else if refused || incomplete_reason == Some("content_filter") {
             StopReason::ContentFilter
         } else if status == "incomplete" {
             StopReason::MaxTokens

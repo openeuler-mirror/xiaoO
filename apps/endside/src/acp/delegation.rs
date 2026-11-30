@@ -112,7 +112,8 @@ impl Delegation {
         for id in calls {
             let _ = turn
                 .updates
-                .emit(tool_status(id, acp::ToolCallStatus::Failed));
+                .emit_settlement(tool_status(id, acp::ToolCallStatus::Failed))
+                .await;
         }
         let outcome = if self.is_uncertain() {
             DelegationOutcome::Uncertain

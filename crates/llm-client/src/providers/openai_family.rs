@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -284,6 +285,7 @@ impl OpenAiFamilyProvider {
         let mut full_tool_calls = Vec::new();
         let mut final_usage = None;
         let mut final_finish_reason = None;
+        let mut saw_done = false;
         let mut final_kv_transfer_params = None;
 
         let mut decoder = StreamUtf8Decoder::default();
@@ -337,7 +339,11 @@ impl OpenAiFamilyProvider {
                     if let Some(ref usage) = parsed.usage {
                         final_usage = Some(usage.clone());
                     }
-                    if let Some(ref reason) = parsed.finish_reason {
+                    if let Some(reason) = parsed
+                        .finish_reason
+                        .as_ref()
+                        .filter(|reason| !reason.is_empty())
+                    {
                         final_finish_reason = Some(reason.clone());
                     }
                     if parsed.kv_transfer_params.is_some() {
@@ -347,6 +353,8 @@ impl OpenAiFamilyProvider {
 
                     let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
                     on_chunk(stream_chunk);
+                } else {
+                    saw_done = true;
                 }
             }
             // Drop the consumed prefix in place; no per-line allocation.
@@ -356,6 +364,11 @@ impl OpenAiFamilyProvider {
         }
 
         decoder.finish(&mut buffer);
+        if !saw_done && final_finish_reason.is_none() {
+            return Err(LlmError::StreamError {
+                message: "stream ended without a finish reason or [DONE]".into(),
+            });
+        }
 
         let usage = final_usage.as_ref().map(reported_usage).unwrap_or_default();
 
@@ -438,6 +451,22 @@ impl OpenAiFamilyProvider {
     ) -> Result<LlmResponse, LlmError> {
         let mut redactor = ErrorRedactor::new(&self.api_base, &self.api_key);
         redactor.headers(&self.default_headers);
+        let emitted_output = AtomicBool::new(false);
+        let forward_chunk = |chunk: StreamChunk| {
+            if let EndpointCall::Stream(on_chunk) = call {
+                if [&chunk.delta_text, &chunk.delta_reasoning]
+                    .into_iter()
+                    .any(|delta| delta.as_ref().is_some_and(|text| !text.is_empty()))
+                {
+                    emitted_output.store(true, Ordering::Relaxed);
+                }
+                on_chunk(chunk);
+            }
+        };
+        let call = match call {
+            EndpointCall::Complete => EndpointCall::Complete,
+            EndpointCall::Stream(_) => EndpointCall::Stream(&forward_chunk),
+        };
         let result = async {
             let label = match &call {
                 EndpointCall::Complete => "",
@@ -459,7 +488,8 @@ impl OpenAiFamilyProvider {
                 // remaining candidates instead of retrying the same route.
                 match self.try_endpoint(&url, request, &call, &mut redactor).await {
                     Ok(response) => return Ok(response),
-                    Err(error) if is_gateway_error(&error) => {
+                    Err(error) if is_gateway_error(&error)
+                        && !emitted_output.load(Ordering::Relaxed) => {
                         if let Ok(mut guard) = self.cached_endpoint_url.write() {
                             *guard = None;
                         }
@@ -520,6 +550,10 @@ impl OpenAiFamilyProvider {
                         return Ok(response);
                     }
                     Err(error) => {
+                        // The caller owns the retry decision once it has seen output.
+                        if emitted_output.load(Ordering::Relaxed) {
+                            return Err(error);
+                        }
                         // Transport failures return to the shared retry policy;
                         // they must not cause additional endpoint probes.
                         match error {

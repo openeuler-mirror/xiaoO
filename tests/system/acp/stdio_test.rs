@@ -14,6 +14,9 @@ mod delegation;
 #[path = "../../loopback_env.rs"]
 mod loopback_env;
 
+#[path = "provider_stops_test.rs"]
+mod provider_stops;
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const NUMERIC_TEST_BEARER: u64 = 743_861_520_947;
 const PROFILE: &str = "org.openeuler.xiaoo/acp";
@@ -49,7 +52,13 @@ impl Agent {
     }
 
     async fn response(&mut self, id: u32) -> (Value, String) {
+        let (response, text, _) = self.response_with_updates(id).await;
+        (response, text)
+    }
+
+    async fn response_with_updates(&mut self, id: u32) -> (Value, String, String) {
         let mut text = String::new();
+        let mut reasoning = String::new();
         loop {
             let message = self.next().await;
             if let Some(method) = message["method"].as_str() {
@@ -62,12 +71,15 @@ impl Agent {
                     update["sessionUpdate"].as_str(),
                     Some("agent_message_chunk" | "agent_thought_chunk")
                 ));
+                let delta = update["content"]["text"].as_str().unwrap();
                 if update["sessionUpdate"] == "agent_message_chunk" {
-                    text.push_str(update["content"]["text"].as_str().unwrap());
+                    text.push_str(delta);
+                } else {
+                    reasoning.push_str(delta);
                 }
             } else {
                 assert_eq!(message["id"], id);
-                return (message, text);
+                return (message, text, reasoning);
             }
         }
     }
@@ -83,6 +95,14 @@ async fn read_request(socket: &mut TcpStream) -> Value {
 }
 
 async fn read_request_with_path(socket: &mut TcpStream) -> (String, Value) {
+    read_authenticated_request(socket, "authorization", "Bearer isolated-test-token").await
+}
+
+async fn read_authenticated_request(
+    socket: &mut TcpStream,
+    header: &str,
+    credential: &str,
+) -> (String, Value) {
     let mut reader = BufReader::new(socket);
     let mut request_line = String::new();
     reader.read_line(&mut request_line).await.unwrap();
@@ -99,12 +119,12 @@ async fn read_request_with_path(socket: &mut TcpStream) -> (String, Value) {
             if name.eq_ignore_ascii_case("content-length") {
                 size = Some(value.trim().parse::<usize>().unwrap());
             }
-            if name.eq_ignore_ascii_case("authorization") {
+            if name.eq_ignore_ascii_case(header) {
                 authorization = Some(value.trim().to_string());
             }
         }
     }
-    assert_eq!(authorization.as_deref(), Some("Bearer isolated-test-token"));
+    assert_eq!(authorization.as_deref(), Some(credential));
     let mut body = vec![0; size.expect("HTTP request length")];
     reader.read_exact(&mut body).await.unwrap();
     (path, serde_json::from_slice(&body).unwrap())
@@ -466,20 +486,22 @@ async fn controlled_text_session_over_stdio() {
 }
 
 async fn start_text_fixture(provider: &TcpListener, root: &Path) -> (Agent, String) {
-    let config = root.join("acp.toml");
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         provider.local_addr().unwrap()
     );
-    std::fs::write(
-        &config,
-        format!(
-            "default_model = \"test\"\n{}context_window = 4096\n",
-            profile("test", "test-model", &endpoint, "ACP_TEST_KEY"),
-        ),
-    )
-    .unwrap();
-    let mut agent = spawn_agent(&config, root, root);
+    let model = profile("test", "test-model", &endpoint, "ACP_TEST_KEY");
+    start_configured_fixture(root, format!("{model}context_window = 4096\n"), true).await
+}
+
+async fn start_configured_fixture(
+    root: &Path,
+    settings: String,
+    streaming: bool,
+) -> (Agent, String) {
+    let config = root.join("acp.toml");
+    std::fs::write(&config, format!("default_model = \"test\"\n{settings}")).unwrap();
+    let mut agent = spawn_agent_with_streaming(&config, root, root, streaming);
     assert_eq!(
         agent
             .request(1, "initialize", json!({"protocolVersion": 1}))

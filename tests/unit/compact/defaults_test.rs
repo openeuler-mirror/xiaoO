@@ -271,3 +271,30 @@ fn rough_estimate_counts_only_reasoning_sent_with_assistant_tool_calls() {
         }
     }
 }
+
+#[tokio::test]
+async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
+    let pipeline = build_context_manager(None, wrapper()).unwrap();
+    let policy = CompactionPolicy {
+        total_budget: 4096,
+        reserved_for_output: 3583,
+        reserved_for_system: 512,
+        hard_limit_ratio: 0.9,
+    };
+    let messages = vec![ChatMessage::user("a native prompt")];
+    let analysis = pipeline.analyze(&messages, &policy);
+    assert_eq!(analysis.severity, ContextSeverity::Blocking);
+    assert!(analysis.should_compact);
+    assert_eq!(analysis.available_tokens, 0);
+
+    let error = pipeline
+        .compress(&messages, &policy, &Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("history_limit must be greater than zero"),
+        "{error}"
+    );
+}

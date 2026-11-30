@@ -223,7 +223,7 @@ fn anthropic_reasoning_budget(
 fn anthropic_stop_reason(reason: &str) -> StopReason {
     match reason {
         "tool_use" => StopReason::ToolUse,
-        "max_tokens" => StopReason::MaxTokens,
+        "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
         "refusal" => StopReason::ContentFilter,
         _ => StopReason::EndTurn,
     }
@@ -527,6 +527,7 @@ impl AnthropicProvider {
         current_event: &mut Option<String>,
         line: &str,
     ) -> Result<Option<ParsedChunk>, LlmError> {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(event_type) = line.strip_prefix("event: ") {
             *current_event = Some(event_type.to_string());
             return Ok(Some(ParsedChunk::default()));

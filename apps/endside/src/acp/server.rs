@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -884,11 +885,25 @@ impl TurnUpdates {
             Err(mpsc::error::TrySendError::Full(update)) => {
                 // The event sink is synchronous. Its producer runs separately
                 // from the drain, so waiting for capacity cannot stall the drain.
-                tokio::task::block_in_place(|| self.sender.blocking_send(update))
-                    .map_err(|_| self.fail())
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => Err(()),
+                            result = self.sender.send(update) => result.map_err(|_| self.fail()),
+                        }
+                    })
+                })
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(self.fail()),
         }
+    }
+
+    pub async fn emit_settlement(&self, update: acp::SessionUpdate) -> Result<(), ()> {
+        self.sender
+            .send(QueuedUpdate::Notification(update))
+            .await
+            .map_err(|_| self.fail())
     }
 
     pub async fn flush(&self) -> Result<(), ()> {
@@ -994,7 +1009,7 @@ async fn run_prompt(
     connection: &ConnectionTo<Client>,
     capture: &mut PromptCapture,
 ) -> Result<acp::PromptResponse, Error> {
-    let (sender, mut receiver) = mpsc::channel(UPDATE_BUFFER);
+    let (sender, receiver) = mpsc::channel(UPDATE_BUFFER);
     let updates = TurnUpdates {
         sender,
         cancel: cancel.clone(),
@@ -1006,30 +1021,23 @@ async fn run_prompt(
         reasoning: SyncMutex::default(),
     });
     let turn_meta = settings.metadata();
+    if let Some(delegation) = &session.delegation {
+        delegation.start(cancel.clone(), updates.clone(), settings.interaction);
+    }
     let task_session = Arc::clone(session);
-    let task_updates = updates.clone();
     let task_cancel = cancel.clone();
-    let mut turn = tokio::spawn(async move {
-        if let Some(delegation) = &task_session.delegation {
-            delegation.start(task_cancel.clone(), task_updates, settings.interaction);
-        }
-        let (result, usage) = task_session
+    let task_output = output.clone();
+    let turn = tokio::spawn(async move {
+        task_session
             .runtime
             .prompt(
                 text,
                 settings.tools,
                 settings.reasoning,
-                output.clone(),
+                task_output,
                 task_cancel,
             )
-            .await;
-        let has_current_output = output.has_current_output();
-        let settled = if let Some(delegation) = &task_session.delegation {
-            delegation.settle().await
-        } else {
-            (DelegationOutcome::Settled, false)
-        };
-        (result, usage, settled, has_current_output)
+            .await
     });
 
     let mut history_error = None;
@@ -1067,21 +1075,23 @@ async fn run_prompt(
             let _ = flushed.send(());
         }
     };
-    let turn = loop {
-        tokio::select! {
-            result = &mut turn => break result,
-            Some(update) = receiver.recv() => emit(update),
-        }
-    };
-    while let Ok(update) = receiver.try_recv() {
-        emit(update);
-    }
-    let (result, usage, (outcome, changed_workspace), has_current_output) =
-        turn.map_err(|_| Error::internal_error())?;
+    let (turn, (outcome, changed_workspace)) =
+        drain_prompt_updates(receiver, &mut emit, turn, session.delegation.as_deref()).await;
     capture.changed_workspace = changed_workspace;
 
-    let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
-    let error_data = || json!({"usage": usage, "turn": turn_meta});
+    let error_data = || match turn.as_ref() {
+        Ok((_, usage)) => json!({"usage": usage, "turn": turn_meta}),
+        Err(_) => json!({"turn": turn_meta}),
+    };
+    let delivery_interrupted = || {
+        Error::new(
+            -32000,
+            format!(
+                "prompt delivery interrupted after publishing {text_bytes} text bytes and {reasoning_bytes} reasoning bytes"
+            ),
+        )
+        .data(error_data())
+    };
     let delegation_error = match outcome {
         DelegationOutcome::Settled => None,
         DelegationOutcome::InteractionRequired => Some("interaction_required"),
@@ -1094,25 +1104,24 @@ async fn run_prompt(
         return Err(Error::new(-32000, error.to_string()).data(error_data()));
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
-        return Err(
-            Error::new(-32000, "prompt output could not be delivered in order").data(error_data()),
-        );
+        return Err(delivery_interrupted());
     }
+    let (result, usage) = turn.as_ref().map_err(|_| {
+        if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) {
+            delivery_interrupted()
+        } else {
+            Error::internal_error().data(error_data())
+        }
+    })?;
     let reason = match result {
         Ok(TurnOutcome::Complete) => acp::StopReason::EndTurn,
         Ok(TurnOutcome::MaxTurnsReached) => acp::StopReason::MaxTurnRequests,
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
-        Err(_) => {
-            let message = if has_current_output && (text_bytes != 0 || reasoning_bytes != 0) {
-                format!(
-                    "prompt delivery interrupted after publishing {text_bytes} text bytes and {reasoning_bytes} reasoning bytes"
-                )
-            } else {
-                "prompt failed".to_owned()
-            };
-            return Err(Error::new(-32000, message).data(error_data()));
+        Err(_) if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) => {
+            return Err(delivery_interrupted());
         }
+        Err(_) => return Err(Error::new(-32000, "prompt failed").data(error_data())),
     };
     if reason != acp::StopReason::Cancelled {
         capture
@@ -1120,9 +1129,40 @@ async fn run_prompt(
             .ensure_complete()
             .map_err(|error| Error::new(-32000, error.to_string()).data(error_data()))?;
     }
-    let mut metadata = meta(USAGE_META, usage);
+    let mut metadata = meta(
+        USAGE_META,
+        serde_json::to_value(usage).map_err(|_| Error::internal_error())?,
+    );
     metadata.insert(TURN_META.into(), turn_meta);
     Ok(acp::PromptResponse::new(reason).meta(metadata))
+}
+
+async fn drain_prompt_updates<T>(
+    mut receiver: mpsc::Receiver<QueuedUpdate>,
+    mut emit: impl FnMut(QueuedUpdate),
+    producer: impl Future<Output = T>,
+    delegation: Option<&Delegation>,
+) -> (T, (DelegationOutcome, bool)) {
+    let finish = async {
+        let result = producer.await;
+        // The prompt owner must settle callbacks even if the producer panicked.
+        let settled = match delegation {
+            Some(delegation) => delegation.settle().await,
+            None => (DelegationOutcome::Settled, false),
+        };
+        (result, settled)
+    };
+    tokio::pin!(finish);
+    let result = loop {
+        tokio::select! {
+            result = &mut finish => break result,
+            Some(update) = receiver.recv() => emit(update),
+        }
+    };
+    while let Ok(update) = receiver.try_recv() {
+        emit(update);
+    }
+    result
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
