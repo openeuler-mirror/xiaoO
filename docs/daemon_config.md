@@ -628,11 +628,11 @@ validation rules.
 
 Besides the named `[llm.profiles]` mechanism, the daemon supports the
 cross-frontend ordered array form: **the first entry is the active model**
-(first-wins), the remaining entries stay dormant for a future TUI `/models`
-switch. Both forms express multiple models — pick one:
+(first-wins), the remaining entries stay dormant until the TUI's `/models`
+switch promotes one of them. Both forms express multiple models — pick one:
 
 - `[[llm.models]]` — ordered, first-wins, shared by CLI / TUI / Daemon,
-  reserved for the future `/models` entry switch;
+  switchable in the TUI via the `/models` entry switch;
 - `[llm.profiles.*]` — named, selected via `llm.active_profile` or
   `[[agents.list]].profile_id`, per-request selectable over the HTTP API.
 

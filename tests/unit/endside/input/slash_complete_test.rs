@@ -38,6 +38,7 @@ fn candidates_prefix_builtin() {
             "/delete",
             "/load",
             "/mcp",
+            "/models",
             "/new",
             "/save",
             "/remote",
@@ -53,7 +54,8 @@ fn candidates_prefix_builtin() {
     assert_eq!(candidates_for_prefix("/con", NO_EXT), vec!["/connect"]);
     assert_eq!(candidates_for_prefix("/d", NO_EXT), vec!["/dir", "/delete"]);
     assert_eq!(candidates_for_prefix("/l", NO_EXT), vec!["/load"]);
-    assert_eq!(candidates_for_prefix("/m", NO_EXT), vec!["/mcp"]);
+    assert_eq!(candidates_for_prefix("/m", NO_EXT), vec!["/mcp", "/models"]);
+    assert_eq!(candidates_for_prefix("/mo", NO_EXT), vec!["/models"]);
     assert_eq!(candidates_for_prefix("/n", NO_EXT), vec!["/new"]);
     assert_eq!(candidates_for_prefix("/r", NO_EXT), vec!["/remote"]);
     assert_eq!(
@@ -97,6 +99,10 @@ fn summaries_builtin() {
     assert_eq!(
         summary_for_command("/connect", NO_EXT),
         Some("打开 provider / model 选择窗口并连接当前后端。".to_string())
+    );
+    assert_eq!(
+        summary_for_command("/models", NO_EXT),
+        Some("在 config.toml 的 [[llm.models]] 条目间快速切换当前模型。".to_string())
     );
     assert_eq!(summary_for_command("/missing", NO_EXT), None);
 }

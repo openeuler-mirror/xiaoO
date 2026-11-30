@@ -5,6 +5,10 @@ use crate::services::command_loader::ExternalCommand;
 use crossterm::event::KeyModifiers;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use test_util::{models_entry, EnvRestore};
+
+#[path = "../test_util.rs"]
+mod test_util;
 
 fn external_commands() -> Vec<ExternalCommand> {
     vec![ExternalCommand {
@@ -409,7 +413,7 @@ async fn shift_enter_submits_through_real_dispatch() {
     let temp_home = std::env::temp_dir().join("xiaoo-endside-shift-enter-test-home");
     let _ = std::fs::remove_dir_all(&temp_home);
     std::fs::create_dir_all(&temp_home).expect("create temp HOME for input-history isolation");
-    std::env::set_var("HOME", &temp_home);
+    let _temp_home_guard = EnvRestore::set("HOME", &temp_home);
 
     let mut app = test_app();
     let mut input = Input::from("hello");
@@ -894,8 +898,7 @@ fn outcomes_from_a_previous_session_are_dropped() {
 #[tokio::test]
 async fn pasted_multiline_text_is_queued_without_trimming() {
     let home = tempfile::tempdir().expect("temporary history HOME");
-    let previous = std::env::var_os("HOME");
-    std::env::set_var("HOME", home.path());
+    let _home = EnvRestore::set("HOME", home.path());
     let mut app = test_app();
     app.state.chat_state.is_loading = true;
     for (text, submitted) in [(" \t中\r\n文\t ", " \t中\n文\t "), ("\t\r\n", "\t\n")] {
@@ -913,8 +916,209 @@ async fn pasted_multiline_text_is_queued_without_trimming() {
             submitted.as_bytes()
         );
     }
-    match previous {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
+}
+
+// ── /models switch dialog through the real dispatch ───────────────────────
+// Env vars are process-global: each mutated var has exactly ONE owning
+// test, via `EnvRestore` (HOME included — submitting records history).
+
+fn models_test_config() -> Config {
+    let mut config = Config::default();
+    config.llm.models = vec![
+        models_entry(
+            "zai",
+            "glm-5",
+            Some("XIAOO_TEST_MODELS_KEY_SET"),
+            Some("https://open.bigmodel.cn/api/paas/v4"),
+        ),
+        models_entry(
+            "deepseek",
+            "deepseek-chat",
+            Some("XIAOO_TEST_MODELS_KEY_SET"),
+            Some("https://api.deepseek.com/v1"),
+        ),
+    ];
+    config.llm.provider = "zai".to_string();
+    config.llm.model = "glm-5".to_string();
+    config.llm.api_key_env = Some("XIAOO_TEST_MODELS_KEY_SET".to_string());
+    config.llm.api_base = "https://open.bigmodel.cn/api/paas/v4".to_string();
+    config
+}
+
+async fn submit_models_command(app: &mut App) {
+    app.state.chat_state.input = crate::input::Input::from("/models");
+    // Two Enters cover both cases: completion + submit, or direct submit
+    // while loading (menu suppressed).
+    for _ in 0..2 {
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("dispatch Enter for /models");
     }
+}
+
+#[tokio::test]
+async fn models_command_opens_dialog_and_esc_cancels_without_persisting() {
+    let home = tempfile::tempdir().expect("temporary history HOME");
+    let _home = EnvRestore::set("HOME", home.path());
+    let mut app = test_app_with_llm_config(
+        models_test_config(),
+        PathBuf::from("/nonexistent/endside-test-config.toml"),
+    );
+
+    submit_models_command(&mut app).await;
+
+    let dialog = app.state.models_dialog.as_ref().expect("对话框应打开");
+    assert!(matches!(
+        app.state.input_mode,
+        crate::app_state::InputMode::ModelSelection
+    ));
+    assert_eq!(dialog.entries.len(), 2, "config 的两条目都要列出");
+    assert_eq!(dialog.selected, 0, "预选当前激活模型（entry 0）");
+    assert_eq!(dialog.entries[0].model, "glm-5");
+    assert_eq!(dialog.entries[1].model, "deepseek-chat");
+    assert_eq!(app.state.chat_state.input.value(), "", "提交后输入框清空");
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await
+        .expect("cancel dialog");
+
+    assert!(app.state.models_dialog.is_none(), "Esc 必须关闭对话框");
+    assert!(matches!(
+        app.state.input_mode,
+        crate::app_state::InputMode::Editing
+    ));
+    assert_eq!(app.state.agent_config.llm.provider, "zai", "取消不得改配置");
+}
+
+#[tokio::test]
+async fn models_command_is_rejected_without_entries_or_while_loading() {
+    let home = tempfile::tempdir().expect("temporary history HOME");
+    let _home = EnvRestore::set("HOME", home.path());
+
+    // Flat-only default config: no dialog, a guidance note instead.
+    let mut app = test_app();
+    submit_models_command(&mut app).await;
+    assert!(app.state.models_dialog.is_none(), "无条目时不得弹窗");
+    let last = app.state.chat_state.messages.last().expect("应有提示消息");
+    assert_eq!(last.role, crate::chat::MessageRole::System);
+    assert!(
+        last.content.contains("[[llm.models]]"),
+        "提示应说明没有 [[llm.models]] 条目，实际: {}",
+        last.content
+    );
+
+    // While a task runs: the shared control-command rejection.
+    let mut app = test_app();
+    app.state.chat_state.is_loading = true;
+    submit_models_command(&mut app).await;
+    assert!(
+        app.state.models_dialog.is_none(),
+        "任务运行中不得打开切换对话框"
+    );
+    let last = app.state.chat_state.messages.last().expect("应有拒绝提示");
+    assert!(
+        last.content.contains("当前任务仍在运行"),
+        "与其它控制命令共用 is_loading 拒绝文案，实际: {}",
+        last.content
+    );
+}
+
+#[tokio::test]
+async fn models_dialog_enter_persists_switch_end_to_end() {
+    let home = tempfile::tempdir().expect("temporary history HOME");
+    let _home = EnvRestore::set("HOME", home.path());
+    let _key = EnvRestore::set("XIAOO_TEST_MODELS_KEY_SET", "sk-test");
+    // persist reloads from disk, so a real config file is needed.
+    let config_dir = tempfile::tempdir().expect("temporary config dir");
+    let config_path = config_dir.path().join("config.toml");
+    let config = models_test_config();
+    config
+        .save_to(&config_path)
+        .expect("预写 config 到临时文件");
+    let mut app = test_app_with_llm_config(config, config_path.clone());
+
+    submit_models_command(&mut app).await;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .await
+        .expect("move down");
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .expect("apply selection");
+
+    assert!(app.state.models_dialog.is_none(), "应用后关闭对话框");
+    assert!(matches!(
+        app.state.input_mode,
+        crate::app_state::InputMode::Editing
+    ));
+    assert_eq!(app.state.agent_config.llm.provider, "deepseek");
+    assert_eq!(app.state.agent_config.llm.model, "deepseek-chat");
+    assert_eq!(
+        app.state.agent_config.llm.models[0].model, "deepseek-chat",
+        "match-or-insert：所选条目提升到 entry 0"
+    );
+    assert_eq!(
+        app.state.agent_config.llm.models[1].model, "glm-5",
+        "原激活条目降为休眠，不得丢失"
+    );
+    assert_eq!(app.state.status_panel.provider_name, "deepseek");
+    assert_eq!(app.state.status_panel.model_name, "deepseek-chat");
+    let last = app.state.chat_state.messages.last().expect("应有切换提示");
+    assert_eq!(last.role, crate::chat::MessageRole::System);
+    assert!(
+        last.content.contains("模型已切换为 deepseek/deepseek-chat"),
+        "实际: {}",
+        last.content
+    );
+
+    let reloaded = Config::load_from(&config_path).expect("重载临时 config");
+    assert_eq!(reloaded.llm.models[0].model, "deepseek-chat");
+    assert_eq!(reloaded.llm.models[1].model, "glm-5");
+    assert_eq!(reloaded.llm.provider, "deepseek");
+    assert_eq!(reloaded.llm.model, "deepseek-chat");
+}
+
+#[tokio::test]
+async fn models_dialog_enter_on_missing_key_opens_api_key_dialog() {
+    let home = tempfile::tempdir().expect("temporary history HOME");
+    let _home = EnvRestore::set("HOME", home.path());
+    let _key_missing = EnvRestore::unset("XIAOO_TEST_MODELS_KEY_MISSING");
+    let mut config = models_test_config();
+    config.llm.models[1].api_key_env = Some("XIAOO_TEST_MODELS_KEY_MISSING".to_string());
+    let mut app = test_app_with_llm_config(
+        config,
+        PathBuf::from("/nonexistent/endside-test-config.toml"),
+    );
+
+    submit_models_command(&mut app).await;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .await
+        .expect("move down");
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .expect("apply selection");
+
+    let dialog = app
+        .state
+        .api_key_dialog
+        .as_ref()
+        .expect("应弹出 API key 对话框");
+    assert_eq!(dialog.provider, "deepseek");
+    assert_eq!(dialog.model, "deepseek-chat");
+    assert!(
+        app.state.models_dialog.is_none(),
+        "模型对话框已让位于 key 对话框"
+    );
+    // Nothing persisted until the key is validated.
+    assert_eq!(app.state.agent_config.llm.provider, "zai");
+    assert_eq!(app.state.status_panel.provider_name, "zai");
+}
+
+fn test_app_with_llm_config(config: Config, config_path: PathBuf) -> App {
+    App::new_with_config(
+        &config,
+        config_path,
+        PathBuf::from("/tmp/endside-test-workspace"),
+        None,
+    )
+    .expect("App::new_with_config must build a headless test app")
 }

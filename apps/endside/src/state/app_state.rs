@@ -19,6 +19,7 @@ use crate::input::file_mention::{
 use crate::input::mouse_to_line_col;
 use crate::input::Input;
 use crate::interaction_prompt::{InteractionPromptState, PromptRequest};
+use crate::provider_defaults::ResolvedConnection;
 use crate::provider_dialog::ProviderDialog;
 use crate::provider_service::ClipboardOutcome;
 use crate::render::markdown::{MarkdownIncrementalState, WideTableRegion};
@@ -37,6 +38,7 @@ pub const MOUSE_WHEEL_SCROLL_LINES: usize = 3;
 pub enum InputMode {
     Editing,
     ProviderSelection,
+    ModelSelection,
     SandboxSelection,
     RemoteSessionSelection,
     SessionSnapshotSelection,
@@ -59,6 +61,25 @@ pub struct ApiKeyDialogState {
     pub input: Input,
     pub error: Option<String>,
     pub show_plaintext: bool,
+    /// `/models` target; `None` (`/connect`) resolves by provider on submit.
+    pub resolved_connection: Option<ResolvedConnection>,
+}
+
+impl ApiKeyDialogState {
+    pub fn new(
+        provider: String,
+        model: String,
+        resolved_connection: Option<ResolvedConnection>,
+    ) -> Self {
+        Self {
+            provider,
+            model,
+            input: Input::default(),
+            error: None,
+            show_plaintext: false,
+            resolved_connection,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +138,66 @@ impl SandboxDialog {
 
     pub fn selected(&self) -> Option<&SandboxOption> {
         self.options.get(self.selected)
+    }
+}
+
+/// One `/models` dialog row: an `[[llm.models]]` entry with its
+/// connection settings resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsDialogEntry {
+    pub provider: String,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    pub api_base: String,
+}
+
+impl ModelsDialogEntry {
+    pub fn from_entry(entry: &xiaoo_api::llm::LlmModelEntry) -> Self {
+        let provider = entry.provider.trim().to_string();
+        let resolved = crate::provider_defaults::resolve_connection(
+            &provider,
+            entry.api_key_env.as_deref(),
+            entry.api_base.as_deref(),
+        );
+        Self {
+            provider,
+            model: entry.model.trim().to_string(),
+            api_key_env: resolved.api_key_env,
+            api_base: resolved.api_base,
+        }
+    }
+
+    /// Whether the entry's key env var is set (no key env → never blocks).
+    pub fn api_key_available(&self) -> bool {
+        crate::provider_defaults::api_key_env_available(self.api_key_env.as_deref())
+    }
+}
+
+/// `/models` selection state; entry 0 is the active model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsDialog {
+    pub entries: Vec<ModelsDialogEntry>,
+    pub selected: usize,
+}
+
+impl ModelsDialog {
+    pub fn new(models: &[xiaoo_api::llm::LlmModelEntry]) -> Self {
+        Self {
+            entries: models.iter().map(ModelsDialogEntry::from_entry).collect(),
+            selected: 0,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
+    }
+
+    pub fn selected(&self) -> Option<&ModelsDialogEntry> {
+        self.entries.get(self.selected)
     }
 }
 
@@ -445,6 +526,7 @@ pub struct AppState {
     /// so that `App::run` can auto-save the session before shutting down.
     pub quit_via_interrupt: bool,
     pub provider_dialog: Option<ProviderDialog>,
+    pub models_dialog: Option<ModelsDialog>,
     pub sandbox_dialog: Option<SandboxDialog>,
     pub remote_session_dialog: Option<crate::remote_sessions_service::RemoteSessionDialog>,
     pub session_snapshot_dialog: Option<crate::session_snapshot_service::SessionSnapshotDialog>,
@@ -525,6 +607,7 @@ impl AppState {
             should_quit: false,
             quit_via_interrupt: false,
             provider_dialog: None,
+            models_dialog: None,
             sandbox_dialog: None,
             remote_session_dialog: None,
             session_snapshot_dialog: None,
@@ -617,6 +700,7 @@ impl AppState {
         self.sync_workspace_display();
         self.input_mode = InputMode::Editing;
         self.provider_dialog = None;
+        self.models_dialog = None;
         self.sandbox_dialog = None;
         self.remote_session_dialog = None;
         self.session_snapshot_dialog = None;

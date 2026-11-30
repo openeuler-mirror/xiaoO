@@ -1,5 +1,41 @@
-//! Per-provider default `api_key_env` / `api_base` tables, shared by
-//! `/connect` prefills, model-list fetching and `[[llm.models]]` matching.
+//! Per-provider default `api_key_env` / `api_base` tables and entry
+//! resolution.
+
+/// Connection settings with the provider defaults folded in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedConnection {
+    pub api_key_env: Option<String>,
+    pub api_base: String,
+}
+
+/// Explicit non-blank values win, else the provider defaults.
+pub(crate) fn resolve_connection(
+    provider: &str,
+    api_key_env: Option<&str>,
+    api_base: Option<&str>,
+) -> ResolvedConnection {
+    let api_key_env = api_key_env
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| default_api_key_env_for_provider(provider));
+    let api_base = match api_base.map(str::trim) {
+        Some(base) if !base.is_empty() => base.to_string(),
+        _ => default_api_base_for_provider(provider),
+    };
+    ResolvedConnection {
+        api_key_env,
+        api_base,
+    }
+}
+
+/// Whether the key env var (if any) holds a non-blank value; a keyless
+/// connection never blocks.
+pub(crate) fn api_key_env_available(api_key_env: Option<&str>) -> bool {
+    api_key_env.map_or(true, |name| {
+        std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+    })
+}
 
 pub(crate) fn api_key_env_for_provider(provider: &str) -> &'static str {
     match provider.to_lowercase().as_str() {

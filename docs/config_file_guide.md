@@ -163,8 +163,9 @@ is absent from `allowed_agent_roles` deliberately skips recall and ingest.
 
 The array form configures **multiple** model connections in file order.
 The **first entry (index 0) is the active one** — "first-wins" — and the
-remaining entries stay dormant in the config, reserved for a future TUI
-`/models` switch command (not implemented yet).
+remaining entries stay dormant in the config until switched to with the
+TUI `/models` command (offline quick switch over the configured entries;
+`/connect` remains the live browse-and-connect flow).
 
 ```toml
 # ~/.config/xiaoo/config.toml
@@ -262,7 +263,7 @@ and apply to every entry; they do not switch with the entry.
 
 **Choosing between `models` and `profiles` (daemon).** Both express
 multiple models. Use `[[llm.models]]` for the ordered, first-wins form
-shared by all three frontends (and the future `/models` switch); keep
+shared by all three frontends (and the TUI `/models` switch); keep
 `[llm.profiles]` for named per-request selection via `llm.profile_id`.
 Do not mix them. In the TUI, a config carrying `llm.profiles` /
 `llm.active_profile` keeps its flat form across `/connect` rewrites (see
