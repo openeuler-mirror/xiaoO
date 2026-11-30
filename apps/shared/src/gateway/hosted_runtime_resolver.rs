@@ -1,7 +1,7 @@
 use crate::backend::GatewayBackendConfig;
 use crate::gateway::prompt_utils::{compose_subagent_delegation_rules, generate_skills_dirs_table};
 use crate::gateway::{
-    compose_repo_map, compose_workspace_system_prompt, MemoryAutomationConfig,
+    compose_repo_map, compose_workspace_system_prompt, MemoryAutomationConfig, ResolvedBtwRuntime,
     ResolvedSessionRuntime, SessionRecord, SessionRuntimeBindings, SessionRuntimeBuildInput,
     SessionRuntimeDescriptor, SessionRuntimeResolveError, SessionRuntimeResolver,
 };
@@ -195,6 +195,38 @@ impl HostedSessionRuntimeResolver {
     fn build_skill_registry(skills_config: &SkillsConfig) -> Arc<dyn SkillRegistry> {
         Arc::new(FileSkillRegistry::new(skills_config))
     }
+
+    /// Build only the provider wrapper for `agent_id`.
+    ///
+    /// Shared by the full `resolve` path and the lightweight `/btw`
+    /// resolution so both wrap the same admission-gated provider with the
+    /// same agent id (hooks stay disabled because no runtime view is bound,
+    /// exactly as on the main turn's wrapper construction).
+    fn build_llm_provider(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Arc<LlmProviderWrapper>, SessionRuntimeResolveError> {
+        match self.config.llm_provider.clone() {
+            Some(provider) => Ok(Arc::new(provider.for_agent(agent_id.0.clone()))),
+            None => {
+                let api_key = self.resolve_api_key()?;
+                let llm_config = LlmProviderConfig {
+                    provider: self.config.provider.clone(),
+                    api_key,
+                    api_base: self.config.api_base.clone(),
+                    model: self.config.model.clone(),
+                    request_headers: self.config.request_headers.clone(),
+                };
+                Ok(Arc::new(
+                    create_llm_provider(&llm_config, Some(agent_id.0.clone()), None).map_err(
+                        |error| SessionRuntimeResolveError::ResolveFailed {
+                            message: format!("failed to create llm provider: {error}"),
+                        },
+                    )?,
+                ))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -219,26 +251,7 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             .agent_id_override
             .clone()
             .unwrap_or_else(|| self.config.descriptor.agent_id.clone());
-        let llm_provider = match self.config.llm_provider.clone() {
-            Some(provider) => Arc::new(provider.for_agent(agent_id.0.clone())),
-            None => {
-                let api_key = self.resolve_api_key()?;
-                let llm_config = LlmProviderConfig {
-                    provider: self.config.provider.clone(),
-                    api_key,
-                    api_base: self.config.api_base.clone(),
-                    model: self.config.model.clone(),
-                    request_headers: self.config.request_headers.clone(),
-                };
-                Arc::new(
-                    create_llm_provider(&llm_config, Some(agent_id.0.clone()), None).map_err(
-                        |error| SessionRuntimeResolveError::ResolveFailed {
-                            message: format!("failed to create llm provider: {error}"),
-                        },
-                    )?,
-                )
-            }
-        };
+        let llm_provider = self.build_llm_provider(&agent_id)?;
         let mut services = self
             .tool_runtime_services
             .read()
@@ -351,6 +364,23 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             e2b_bootstrap: None,
             bootstrap_binding: None,
             e2b_finalized: false,
+        })
+    }
+
+    /// `/btw` only needs the provider and the skill catalog. Avoid the tool
+    /// registry, MCP initialisation and compression-pipeline assembly.
+    async fn resolve_btw_runtime(
+        &self,
+        request: &SessionRuntimeBuildInput,
+        _existing: Option<&SessionRecord>,
+    ) -> Result<ResolvedBtwRuntime, SessionRuntimeResolveError> {
+        let agent_id = request
+            .agent_id_override
+            .clone()
+            .unwrap_or_else(|| self.config.descriptor.agent_id.clone());
+        Ok(ResolvedBtwRuntime {
+            llm_provider: self.build_llm_provider(&agent_id)?,
+            skill_registry: Some(Self::build_skill_registry(&self.config.skills_config)),
         })
     }
 }

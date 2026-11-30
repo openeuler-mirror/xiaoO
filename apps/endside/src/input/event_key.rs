@@ -8,6 +8,7 @@ use crate::app_state::{
     current_sandbox_id, sandbox_backend_config, sandbox_display_name, ApiKeyDialogState, AppState,
     InputMode, ModelsDialog, ModelsDialogEntry, SandboxDialog,
 };
+use crate::btw_dialog::BtwDialog;
 use crate::cron_dialog::CronDialogMode;
 use crate::gateway::SessionStore;
 use crate::input::{handle_input_key, is_chord, EventHandler};
@@ -108,6 +109,12 @@ impl App {
             return Ok(());
         }
 
+        // `/btw` is a modal side question: it owns the keyboard while open so
+        // the main input/transcript cannot be edited behind the overlay.
+        if self.state.btw_dialog.is_some() {
+            return self.handle_btw_key(key).await;
+        }
+
         if is_leave_subagent_view_key(&key)
             && self.state.is_subagent_view_active()
             && self.state.api_key_dialog.is_none()
@@ -154,6 +161,14 @@ impl App {
     /// is cleared when a copy was attempted; the success/error toast is shown
     /// either way so the user always gets feedback.
     pub(crate) fn copy_active_selection(&mut self) -> bool {
+        // The btw overlay is modal: its answer is the only visible copy
+        // target. Keyboard copy chords land here before any dialog-specific
+        // handling, so route them to the overlay instead of the transcript
+        // selection behind it.
+        if let Some(text) = self.state.btw_dialog.as_ref().and_then(|d| d.copy_text()) {
+            self.state.report_clipboard_result(copy_to_clipboard(&text));
+            return true;
+        }
         if let Some(text) = self
             .state
             .chat_state
@@ -217,6 +232,87 @@ impl App {
                 self.state.api_key_dialog = Some(dialog);
             }
         }
+        Ok(())
+    }
+
+    /// Open the `/btw` overlay, or report that remote sessions do not
+    /// support it. `question` is `Some` when the user typed it inline after
+    /// `/btw`; `None` opens an empty question input.
+    async fn open_btw_dialog(&mut self, question: Option<String>) {
+        if self.gateway.is_remote_mode() {
+            self.state
+                .chat_state
+                .messages
+                .push(crate::chat::Message::system(
+                    "/btw 目前仅在本地模式可用；/remote 会话暂不支持侧问。".to_string(),
+                ));
+            self.state.chat_state.stick_to_bottom = true;
+            return;
+        }
+        match question {
+            Some(question) => {
+                self.state.btw_dialog = Some(BtwDialog::submitted(question.clone()));
+                if let Err(error) = self.gateway.start_btw(&mut self.state, question).await {
+                    if let Some(dialog) = self.state.btw_dialog.as_mut() {
+                        dialog.fail(error);
+                    }
+                }
+            }
+            None => {
+                self.state.btw_dialog = Some(BtwDialog::editing());
+            }
+        }
+    }
+
+    /// Keyboard handling for the `/btw` overlay. The overlay is one-shot:
+    /// `Esc` closes (cancelling a running request), `Enter` submits while
+    /// editing, and `c` / scroll keys act on the answer afterwards.
+    async fn handle_btw_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(mut dialog) = self.state.btw_dialog.take() else {
+            return Ok(());
+        };
+
+        if key.code == KeyCode::Esc {
+            self.gateway.cancel_btw(&mut self.state);
+            return Ok(());
+        }
+
+        if dialog.is_editable() {
+            match key.code {
+                KeyCode::Enter => {
+                    if let Some(question) = dialog.submit_question() {
+                        self.state.btw_dialog = Some(dialog);
+                        if let Err(error) = self.gateway.start_btw(&mut self.state, question).await
+                        {
+                            if let Some(dialog) = self.state.btw_dialog.as_mut() {
+                                dialog.fail(error);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    handle_input_key(&mut dialog.input, key);
+                }
+            }
+            self.state.btw_dialog = Some(dialog);
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.is_empty() => {
+                if let Some(text) = dialog.copy_text() {
+                    self.state.report_clipboard_result(copy_to_clipboard(&text));
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => dialog.scroll_by(1),
+            KeyCode::Char('k') | KeyCode::Up => dialog.scroll_by(-1),
+            KeyCode::PageDown => dialog.scroll_by(10),
+            KeyCode::PageUp => dialog.scroll_by(-10),
+            KeyCode::Char('g') | KeyCode::End => dialog.scroll_to_bottom(),
+            _ => {}
+        }
+        self.state.btw_dialog = Some(dialog);
         Ok(())
     }
 
@@ -579,6 +675,16 @@ impl App {
 
         let trimmed = user_input.trim();
         self.record_submitted_input_history(&user_input).await;
+
+        // `/btw` works while a main turn is running: it must be handled before
+        // the `is_loading` gate below. Nothing is written to the main session.
+        if is_named_slash_command(trimmed, "/btw") {
+            self.state.chat_state.input.reset();
+            let question = slash_command_argument(trimmed, "/btw").map(str::to_string);
+            self.open_btw_dialog(question).await;
+            self.state.chat_state.stick_to_bottom = true;
+            return Ok(());
+        }
 
         if trimmed.eq_ignore_ascii_case("/delete") {
             self.state.chat_state.input.reset();

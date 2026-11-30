@@ -341,6 +341,7 @@ impl App {
             }
 
             needs_redraw |= self.gateway.poll_stream_updates(&mut self.state);
+            needs_redraw |= self.gateway.poll_btw_updates(&mut self.state);
             if self.state.should_quit {
                 break;
             }

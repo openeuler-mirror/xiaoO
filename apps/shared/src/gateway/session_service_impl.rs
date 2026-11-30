@@ -1,9 +1,9 @@
 use crate::gateway::{
-    AppTurnRequest, AppTurnResult, LlmRuntimeConfig, ResolvedSessionRuntime, SessionControlPlane,
-    SessionDetachRequest, SessionHeartbeatRequest, SessionInput, SessionLifecycleStatus,
-    SessionOpenRequest, SessionRecord, SessionRuntimeBuildInput, SessionRuntimeResolveError,
-    SessionRuntimeResolver, SessionService, SessionServiceError, SessionStateOutcome, SessionStore,
-    SessionStoreError,
+    AppTurnRequest, AppTurnResult, BtwAnswer, BtwEventSink, BtwSideRequest, LlmRuntimeConfig,
+    ResolvedSessionRuntime, SessionControlPlane, SessionDetachRequest, SessionHeartbeatRequest,
+    SessionInput, SessionLifecycleStatus, SessionOpenRequest, SessionRecord,
+    SessionRuntimeBuildInput, SessionRuntimeResolveError, SessionRuntimeResolver, SessionService,
+    SessionServiceError, SessionStateOutcome, SessionStore, SessionStoreError,
 };
 use crate::{
     RuntimeCheckoutRequest, RuntimeCheckoutResult, RuntimeCheckpointRequest,
@@ -1851,6 +1851,82 @@ impl SessionService for CoreBackedSessionService {
                 session_id: session_id.to_string(),
             }),
         }
+    }
+
+    /// One-shot `/btw` side question: read the persisted session, answer
+    /// against the same system prompt + history, and write nothing back.
+    async fn btw(
+        &self,
+        request: BtwSideRequest,
+        sink: Option<Arc<dyn BtwEventSink>>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<BtwAnswer>, SessionServiceError> {
+        if cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Ok(None);
+        }
+        // Fast validation before touching the store; the prompt composer
+        // re-runs the same validator so direct callers cannot bypass it.
+        let question = super::btw::validate_btw_question(&request.question)?;
+
+        let record = self
+            .session_store
+            .load(&request.session_id)
+            .await
+            .ok_or_else(|| SessionServiceError::SessionNotFound {
+                session_id: request.session_id.clone(),
+            })?;
+        if cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Ok(None);
+        }
+
+        // Local-only path: the resolver is the process-local
+        // `HostedSessionRuntimeResolver`, already configured with the TUI's
+        // current provider/model/api key. Build the minimal build input so
+        // resolver implementations can keep honoring `agent_id_override`.
+        let runtime_input = SessionRuntimeBuildInput {
+            session_id: record.session_id.clone(),
+            conversation_id: record.conversation_id.clone(),
+            sender_id: record.sender_id.clone(),
+            channel: record.channel.clone(),
+            channel_instance_id: record.channel_instance_id.clone(),
+            channel_identity_prompt: None,
+            entry: record.entry.clone(),
+            agent_id_override: Some(record.runtime.agent_id.clone()),
+            max_turns_override: None,
+            subagent_role_id: None,
+            llm: None,
+            workspace: None,
+            skills: None,
+        };
+        let resolved = self
+            .runtime_resolver
+            .resolve_btw_runtime(&runtime_input, Some(&record))
+            .await?;
+        let skill_summaries = resolved
+            .skill_registry
+            .as_ref()
+            .map(|registry| registry.list_skills())
+            .unwrap_or_default();
+        let llm_request = super::btw::compose_btw_prompt(
+            &record,
+            skill_summaries,
+            &question,
+            request.reasoning_effort.unwrap_or_default(),
+        )
+        .await?;
+        if cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Ok(None);
+        }
+        super::btw::complete_btw(resolved.llm_provider.as_ref(), llm_request, sink, cancel).await
     }
 }
 

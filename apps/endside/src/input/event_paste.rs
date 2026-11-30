@@ -18,6 +18,13 @@ impl App {
             return Ok(());
         }
 
+        if let Some(dialog) = self.state.btw_dialog.as_mut() {
+            if dialog.is_editable() {
+                paste_into_input(&mut dialog.input, text);
+            }
+            return Ok(());
+        }
+
         if let Some(prompt) = self.state.interaction_prompt.as_mut() {
             if prompt.focus == PromptFocus::Supplement {
                 paste_into_input(&mut prompt.supplement, text);

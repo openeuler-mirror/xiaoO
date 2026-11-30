@@ -349,6 +349,17 @@ pub(crate) struct TurnConfigInputs {
 }
 
 impl TurnConfigInputs {
+    /// Snapshot the submit-time config inputs from the current app state.
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        Self {
+            agent_config: state.agent_config.clone(),
+            workspace: state.workspace.clone(),
+            active_agent_role: state.active_agent_role.clone(),
+            reasoning_effort: state.reasoning_effort,
+            config_path: state.config_path.clone(),
+        }
+    }
+
     fn active_agent_role_config(&self) -> Option<&crate::config::AgentRoleConfig> {
         self.agent_config
             .active_agent_role_config(self.active_agent_role.as_deref())
@@ -360,7 +371,7 @@ impl TurnConfigInputs {
 /// resolved window — see [`evaluate_max_tokens_against_window`] — or an
 /// outright unresolvable window — see [`unresolved_window_error`]) surface
 /// via `SessionTurnUpdate::Err`.
-async fn build_runtime_config_from_inputs(
+pub(crate) async fn build_runtime_config_from_inputs(
     inputs: TurnConfigInputs,
 ) -> Result<HostedSessionRuntimeConfig, String> {
     let agent_id = resolve_agent_id(None, None, &inputs.agent_config)?;
@@ -607,7 +618,10 @@ fn credential_fingerprint(api_key: &Option<String>, api_key_env: &Option<String>
 }
 
 impl GatewayRuntime {
-    fn session_open_request(&self, state: &AppState) -> Result<SessionOpenRequest, String> {
+    pub(crate) fn session_open_request(
+        &self,
+        state: &AppState,
+    ) -> Result<SessionOpenRequest, String> {
         let sender_id = resolve_agent_id(None, None, &state.agent_config)?;
         Ok(SessionOpenRequest {
             session_id: state.session_id.clone(),

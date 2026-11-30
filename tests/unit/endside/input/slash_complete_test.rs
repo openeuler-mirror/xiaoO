@@ -32,6 +32,7 @@ fn candidates_prefix_builtin() {
     assert_eq!(
         candidates_for_prefix("/", NO_EXT),
         vec![
+            "/btw",
             "/connect",
             "/cron",
             "/dir",

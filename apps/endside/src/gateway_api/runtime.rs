@@ -5,6 +5,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
+use super::btw::BtwUpdate;
 use super::remote::RemoteRuntimeConfig;
 use crate::gateway_api::http_timeouts::resolve_http_connect_timeout;
 use crate::interaction_prompt::UserPromptResult;
@@ -97,6 +98,11 @@ impl TurnClock {
 pub struct GatewayRuntime {
     pub(super) session_gateway: SessionGateway,
     pub(super) stream_rx: Option<UnboundedReceiver<SessionTurnUpdate>>,
+    /// `/btw` answer stream (local mode only). Independent of `stream_rx` so a
+    /// side question can run while the main turn streams.
+    pub(super) btw_rx: Option<UnboundedReceiver<BtwUpdate>>,
+    /// Cancels the in-flight `/btw` request (drops the LLM future).
+    pub(super) btw_cancel_token: Option<CancellationToken>,
     pub(crate) stream_message_index: Option<usize>,
     pub(super) stream_reveal_buffer: String,
     pub(super) pending_stream_done: Option<PendingStreamDone>,
@@ -174,6 +180,8 @@ impl GatewayRuntime {
         Self {
             session_gateway: SessionGateway::new(),
             stream_rx: None,
+            btw_rx: None,
+            btw_cancel_token: None,
             stream_message_index: None,
             stream_reveal_buffer: String::new(),
             pending_stream_done: None,
@@ -200,6 +208,10 @@ impl GatewayRuntime {
             self.cancel_streaming(state);
         }
         self.stream_rx = None;
+        self.btw_rx = None;
+        if let Some(token) = self.btw_cancel_token.take() {
+            token.cancel();
+        }
         self.stream_message_index = None;
         self.stream_reveal_buffer.clear();
         self.pending_stream_done = None;
@@ -228,6 +240,12 @@ impl GatewayRuntime {
         self.stream_rx.is_some()
             || !self.stream_reveal_buffer.is_empty()
             || self.pending_stream_done.is_some()
+            || self.btw_stream_in_flight()
+    }
+
+    /// Whether a `/btw` answer stream is still connected.
+    pub fn btw_stream_in_flight(&self) -> bool {
+        self.btw_rx.is_some()
     }
 
     /// Whether a turn's update stream has not fully settled yet: updates

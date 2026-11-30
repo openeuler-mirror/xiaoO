@@ -1,6 +1,6 @@
 use crate::gateway::{
-    AppTurnRequest, AppTurnResult, SessionDetachRequest, SessionHeartbeatRequest,
-    SessionOpenRequest, SessionRecord, SessionSubmitReceipt,
+    AppTurnRequest, AppTurnResult, BtwAnswer, BtwEventSink, BtwSideRequest, SessionDetachRequest,
+    SessionHeartbeatRequest, SessionOpenRequest, SessionRecord, SessionSubmitReceipt,
 };
 use crate::{
     RuntimeCheckoutRequest, RuntimeCheckoutResult, RuntimeCheckpointRequest,
@@ -132,6 +132,27 @@ impl SessionServiceError {
 pub trait SessionService: Send + Sync {
     async fn run_turn(&self, request: AppTurnRequest)
         -> Result<AppTurnResult, SessionServiceError>;
+
+    /// Answer a one-shot `/btw` side question against an existing session.
+    ///
+    /// Implementations must treat this as a read-only query: load the session
+    /// record, answer against the persisted system prompt + history, and never
+    /// write the session store, transcripts, snapshots or traces. The optional
+    /// sink receives streamed text deltas. `Ok(None)` means the call was
+    /// cancelled before completion; callers should close the side view
+    /// silently instead of surfacing an error.
+    ///
+    /// Default: unsupported (channels/daemon-only services do not expose it).
+    async fn btw(
+        &self,
+        _request: BtwSideRequest,
+        _sink: Option<Arc<dyn BtwEventSink>>,
+        _cancel: Option<CancellationToken>,
+    ) -> Result<Option<BtwAnswer>, SessionServiceError> {
+        Err(SessionServiceError::UnsupportedCapability {
+            capability: "btw".to_string(),
+        })
+    }
 
     async fn run_turn_with_events(
         &self,

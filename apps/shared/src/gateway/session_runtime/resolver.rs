@@ -58,6 +58,16 @@ pub struct ResolvedSessionRuntime {
     pub e2b_finalized: bool,
 }
 
+/// Minimal runtime pieces needed by an in-process `/btw` side question.
+///
+/// A side question needs the provider (to answer) and the skill catalog (so
+/// the system prompt composition matches the main turn's cacheable prefix),
+/// but not tools, MCP connections, compression pipelines or a full runtime.
+pub struct ResolvedBtwRuntime {
+    pub llm_provider: Arc<LlmProviderWrapper>,
+    pub skill_registry: Option<Arc<dyn SkillRegistry>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRuntimeBuildInput {
     pub session_id: String,
@@ -154,4 +164,21 @@ pub trait SessionRuntimeResolver: Send + Sync {
         request: &SessionRuntimeBuildInput,
         existing: Option<&SessionRecord>,
     ) -> Result<ResolvedSessionRuntime, SessionRuntimeResolveError>;
+
+    /// Lightweight resolution for an in-process `/btw` side question.
+    ///
+    /// The default implementation reuses [`Self::resolve`] and drops the heavy
+    /// pieces; resolvers that can assemble a provider without touching tools,
+    /// MCP servers or compression should override it to keep `/btw` cheap.
+    async fn resolve_btw_runtime(
+        &self,
+        request: &SessionRuntimeBuildInput,
+        existing: Option<&SessionRecord>,
+    ) -> Result<ResolvedBtwRuntime, SessionRuntimeResolveError> {
+        let resolved = self.resolve(request, existing).await?;
+        Ok(ResolvedBtwRuntime {
+            llm_provider: resolved.llm_provider,
+            skill_registry: resolved.skill_registry,
+        })
+    }
 }
