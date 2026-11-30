@@ -105,3 +105,109 @@ fn responses_preserves_reasoning_order_relative_to_tool_calls() {
         ])
     );
 }
+
+fn tool_reply(call_id: &str, reasoning: Value, input: Value) -> Value {
+    json!({"status":"completed","output":[
+        reasoning,
+        {"type":"function_call","call_id":call_id,"name":"todo_write","arguments":input.to_string()}
+    ]})
+}
+
+fn tool_messages(response: LlmResponse) -> [ChatMessage; 2] {
+    assert!(matches!(response.message.stop_reason, StopReason::ToolUse));
+    let [call]: [ToolUseBlock; 1] = response.message.tool_calls.try_into().unwrap();
+    let result = ChatMessage::tool_result(&call.call_id, &call.tool_name, "done", false, 0);
+    let mut message = ChatMessage::assistant("", 0);
+    message.blocks = vec![ContentBlock::ToolUse {
+        call_id: call.call_id,
+        tool_name: call.tool_name,
+        input: call.input,
+    }];
+    [message, result]
+}
+
+#[test]
+fn responses_retains_continuation_across_long_tool_conversations() {
+    for (turns, ciphertext) in [(257, "opaque".to_owned()), (9, "Z".repeat(256 * 1024))] {
+        let provider = ResponsesProvider::new(
+            "http://127.0.0.1/v1",
+            "fixture".into(),
+            "fixture-key".into(),
+            HeaderMap::new(),
+        )
+        .unwrap();
+        let mut messages = Vec::new();
+        for turn in 0..turns {
+            let reasoning = json!({
+                "type":"reasoning","id":format!("rs_{turn}"),"encrypted_content":ciphertext
+            });
+            let response = provider
+                .parse(tool_reply(&format!("call_{turn}"), reasoning, json!({})))
+                .unwrap();
+            messages.extend(tool_messages(response));
+        }
+        let snapshot = provider.state().snapshot().unwrap();
+        assert_eq!(snapshot.entries.len(), turns);
+        snapshot.validate(&messages).unwrap();
+        let body = provider.body(&LlmRequest::new(messages), false).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), turns * 3);
+        for (turn, group) in input.chunks_exact(3).enumerate() {
+            let call_id = format!("call_{turn}");
+            assert_eq!(group[0]["id"], format!("rs_{turn}"));
+            assert_eq!(group[1]["call_id"], call_id);
+            assert_eq!(group[2]["call_id"], call_id);
+        }
+    }
+}
+
+#[test]
+fn responses_skips_duplicate_and_invalid_continuation_without_losing_tool_replies() {
+    let provider = ResponsesProvider::new(
+        "http://127.0.0.1/v1",
+        "fixture".into(),
+        "fixture-key".into(),
+        HeaderMap::new(),
+    )
+    .unwrap();
+    let mut messages = Vec::new();
+    for (call_id, reasoning, input) in [
+        (
+            "repeated",
+            json!({"type":"reasoning","id":"first","encrypted_content":"original"}),
+            json!({"turn":1}),
+        ),
+        (
+            "repeated",
+            json!({"type":"reasoning","id":"second","encrypted_content":"duplicate"}),
+            json!({"turn":2}),
+        ),
+        (
+            "invalid",
+            json!({"type":"reasoning","encrypted_content":"missing-id"}),
+            json!({}),
+        ),
+    ] {
+        let response = provider
+            .parse(tool_reply(call_id, reasoning, input))
+            .unwrap();
+        messages.extend(tool_messages(response));
+    }
+    let snapshot = provider.state().snapshot().unwrap();
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].items[0].id, "first");
+    let body = provider.body(&LlmRequest::new(messages), false).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 7);
+    assert_eq!(input[0]["type"], "reasoning");
+    assert_eq!(input[0]["id"], "first");
+    for (pair, call_id) in input[1..]
+        .chunks_exact(2)
+        .zip(["repeated", "repeated", "invalid"])
+    {
+        assert_eq!(pair[0]["type"], "function_call");
+        assert_eq!(pair[0]["call_id"], call_id);
+        assert_eq!(pair[1]["type"], "function_call_output");
+        assert_eq!(pair[1]["call_id"], call_id);
+    }
+}

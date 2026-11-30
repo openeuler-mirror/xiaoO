@@ -1242,8 +1242,14 @@ async fn responses_restores_stateless_tool_continuation() {
             send_sse(&mut socket, format!("data: {done}\n\n")).await;
         }
     });
-    let configure =
-        |config: String| config.replace("provider = \"openai\"", "provider = \"openai-responses\"");
+    let configure = |config: String| {
+        format!(
+            "{}{}{}",
+            config.replace("provider = \"openai\"", "provider = \"openai-responses\""),
+            profile("chat", "scripted", &endpoint, "ACP_TEST_KEY"),
+            profile("unavailable", "scripted", &endpoint, "ACP_MISSING_KEY"),
+        )
+    };
     let mut original = Fixture::configured(&endpoint, "ask", json!({}), configure).await;
     original.prompt(4).await;
     let boundary = finish_fixture_prompt(&mut original, 4).await;
@@ -1366,6 +1372,38 @@ async fn responses_restores_stateless_tool_continuation() {
         "{cancelled}"
     );
     assert_eq!(portable_export(&mut restored, 13).await, stable);
+    let failed_switch = restored
+        .agent
+        .request(
+            16,
+            "session/set_config_option",
+            json!({"sessionId":restored.session,"configId":"model","value":"unavailable"}),
+        )
+        .await;
+    assert!(failed_switch.get("error").is_some(), "{failed_switch}");
+    assert_eq!(portable_export(&mut restored, 13).await, stable);
+    for (fixture, target, before) in [
+        (&mut original, "chat", &state),
+        (&mut restored, "other", &stable["result"]["state"]),
+    ] {
+        let switched = fixture
+            .agent
+            .request(
+                17,
+                "session/set_config_option",
+                json!({"sessionId":fixture.session,"configId":"model","value":target}),
+            )
+            .await;
+        assert_eq!(
+            switched["result"]["configOptions"][0]["currentValue"], target,
+            "{switched}"
+        );
+        let exported = portable_export(fixture, 18).await;
+        let after = &exported["result"]["state"];
+        assert_eq!(after["version"], 1, "{exported}");
+        assert!(after.get("responses").is_none());
+        assert_eq!(after["messages"], before["messages"]);
+    }
     restored.close().await;
     original.close().await;
     model.abort();

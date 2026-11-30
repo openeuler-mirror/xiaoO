@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CONTINUATION_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,7 +49,13 @@ pub struct ResponsesState {
 
 impl ResponsesState {
     pub fn snapshot(&self) -> Option<ResponsesContinuation> {
-        let mut entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        let mut entries: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
         entries.sort_by(|a, b| a.call_id.cmp(&b.call_id));
         (!entries.is_empty()).then(|| ResponsesContinuation {
             domain: self.domain.clone(),
@@ -70,10 +76,21 @@ impl ResponsesState {
         for entry in &entries {
             self.verify(entry)?;
         }
-        *self.entries.lock().unwrap() = entries
+        *self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = entries
             .into_iter()
             .map(|entry| (entry.call_id.clone(), entry))
             .collect();
+        Ok(())
+    }
+
+    /// Migrate a snapshot into a newly resolved model with the same domain.
+    pub fn restore_compatible(&self, snapshot: ResponsesContinuation) -> Result<(), LlmError> {
+        if snapshot.domain == self.domain {
+            self.restore(Some(snapshot))?;
+        }
         Ok(())
     }
 
@@ -81,7 +98,7 @@ impl ResponsesState {
         let present: HashMap<_, _> = messages.iter().filter_map(message_identity).collect();
         self.entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .retain(|id, entry| present.get(id.as_str()) == Some(&entry.message_hash));
     }
 
@@ -89,7 +106,10 @@ impl ResponsesState {
         let Some((call_id, hash)) = message_identity(message) else {
             return Ok(Vec::new());
         };
-        let entries = self.entries.lock().unwrap();
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let Some(entry) = entries
             .get(call_id)
             .filter(|entry| entry.message_hash == hash)
@@ -142,19 +162,21 @@ impl ResponsesState {
             items,
             tag: [0; 32],
         };
-        validate_entry(&entry)?;
-        entry.tag = self.authenticator(&entry).finalize().into_bytes().into();
-        let mut entries = self.entries.lock().unwrap();
-        if entries.contains_key(&entry.call_id)
-            || entries.len() >= 256
-            || entries.values().map(encrypted_bytes).sum::<usize>() + encrypted_bytes(&entry)
-                > MAX_CONTINUATION_BYTES
-        {
-            return Err(LlmError::ConfigError(
-                "Responses continuation limit or duplicate identity".into(),
-            ));
+        if validate_entry(&entry).is_err() {
+            tracing::warn!("Skipping invalid Responses continuation");
+            return Ok(());
         }
-        entries.insert(entry.call_id.clone(), entry);
+        entry.tag = self.authenticator(&entry).finalize().into_bytes().into();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match entries.entry(entry.call_id.clone()) {
+            Entry::Occupied(_) => tracing::warn!("Skipping duplicate Responses continuation"),
+            Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+        }
         Ok(())
     }
 }
@@ -169,10 +191,7 @@ impl ResponsesContinuation {
             }
         }
         let mut attached = HashSet::new();
-        if self.entries.is_empty()
-            || self.entries.len() > 256
-            || self.entries.iter().map(encrypted_bytes).sum::<usize>() > MAX_CONTINUATION_BYTES
-        {
+        if self.entries.is_empty() {
             return Err(malformed());
         }
         for entry in &self.entries {
@@ -186,14 +205,6 @@ impl ResponsesContinuation {
         }
         Ok(())
     }
-}
-
-fn encrypted_bytes(entry: &ContinuationEntry) -> usize {
-    entry
-        .items
-        .iter()
-        .map(|item| item.encrypted_content.len())
-        .sum()
 }
 
 fn validate_entry(entry: &ContinuationEntry) -> Result<(), LlmError> {
@@ -476,7 +487,7 @@ impl ResponsesProvider {
                     }
                     if let Some(ciphertext) = item["encrypted_content"].as_str() {
                         items.push(ReasoningItem {
-                            id: field(item, "id")?.to_owned(),
+                            id: item["id"].as_str().unwrap_or_default().to_owned(),
                             encrypted_content: ciphertext.to_owned(),
                             before_tool: calls.len(),
                         });

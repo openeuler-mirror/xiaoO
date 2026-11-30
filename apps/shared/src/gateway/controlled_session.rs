@@ -637,15 +637,12 @@ impl ControlledSession {
     pub async fn select_model(&self, profile: &ControlledModelProfile) -> anyhow::Result<()> {
         let model = profile.resolve(self.usage.clone()).await?;
         let boundary = self.boundary().await?;
-        let previous = self.resolver.model.read().await;
-        let responses = previous.responses.as_ref().and_then(|state| {
+        if let (Some(state), Some(snapshot)) = (&model.responses, boundary.responses) {
+            state.restore_compatible(snapshot)?;
             if let Some(loop_state) = boundary.loop_state.as_ref() {
                 state.prune(&loop_state.messages);
             }
-            state.snapshot()
-        });
-        drop(previous);
-        model.restore_responses(responses)?;
+        }
         *self.resolver.model.write().await = model;
         Ok(())
     }
@@ -676,7 +673,8 @@ impl ControlledSession {
             .as_ref()
             .is_ok_and(|outcome| !matches!(outcome, TurnOutcome::Cancelled))
         {
-            if let Some(responses) = &self.resolver.model.read().await.responses {
+            let responses = self.resolver.model.read().await.responses.clone();
+            if let Some(responses) = responses {
                 if let Some(state) = self
                     .store
                     .load(&self.entry.session_id)
