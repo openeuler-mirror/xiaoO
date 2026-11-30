@@ -17,6 +17,7 @@ async fn controlled_open_requires_a_bound_backend() {
         api_key_file: Some(credential.clone()),
         context_window: None,
         max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -203,6 +204,7 @@ async fn controlled_non_streaming_deadlines_are_optional() {
             api_key_file: None,
             context_window: None,
             max_tokens: None,
+            reserved_for_output: None,
             default_reasoning: ReasoningEffort::Default,
             reasoning_efforts: None,
         };
@@ -377,6 +379,7 @@ async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> Cont
         api_key_file: Some(credential),
         context_window: None,
         max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -439,6 +442,7 @@ async fn dropping_prompt_restores_session_tools() {
         api_key_file: Some(credential),
         context_window: None,
         max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -538,6 +542,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         api_key_file: Some(credential),
         context_window: None,
         max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };

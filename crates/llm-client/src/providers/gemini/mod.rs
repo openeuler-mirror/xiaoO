@@ -138,7 +138,9 @@ impl LlmProvider for GeminiProvider {
 
             Ok(LlmResponse {
                 message: AssistantMessage {
-                    text: if tool_use_blocks.is_empty() {
+                    text: if matches!(stop_reason, StopReason::MaxTokens)
+                        || tool_use_blocks.is_empty()
+                    {
                         content
                     } else {
                         None

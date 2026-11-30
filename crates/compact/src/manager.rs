@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use agent_contracts::{CompressionError, CompressionPipeline, TokenBudgetPolicy, TokenEstimator};
 use agent_llm::{ChatMessageExt, CompletionConfigExt};
-use agent_types::compression::{CompressedView, CompressionMeta, ContextAnalysis};
+use agent_types::compression::{CompressedView, CompressionMeta, ContextAnalysis, ContextSeverity};
 use agent_types::{ChatMessage, CompletionConfig, ContentBlock, MessageRole, TokenBudgetConfig};
 use async_trait::async_trait;
 use llm_client::LlmProviderWrapper;
@@ -184,8 +184,18 @@ impl ContextManager {
 impl CompressionPipeline for ContextManager {
     fn analyze(&self, messages: &[ChatMessage], budget: &dyn TokenBudgetPolicy) -> ContextAnalysis {
         let config = budget_to_config(budget);
-        self.checked_analyze(messages, &config)
-            .expect("ContextManager.analyze received an invalid token budget")
+        self.checked_analyze(messages, &config).unwrap_or_else(|_| {
+            // The fallible compression step reports the invalid configuration.
+            let estimated_tokens = self.estimator.estimate_messages_tokens(messages);
+            ContextAnalysis {
+                severity: ContextSeverity::Blocking,
+                estimated_tokens,
+                should_compact: true,
+                total_tokens: estimated_tokens,
+                available_tokens: 0,
+                usage_ratio: 0.0,
+            }
+        })
     }
 
     async fn compress(

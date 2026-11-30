@@ -21,7 +21,7 @@ use agent_contracts::tool::ToolRegistry;
 use agent_contracts::{LlmProvider, LoopEventSink, ProviderCapabilities};
 use agent_types::context::{FeatureFlags, TokenBudgetConfig};
 use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
-use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StreamChunk};
+use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
 use llm_client::{LlmProviderWrapper, ResponsesContinuation, ResponsesState};
@@ -123,8 +123,9 @@ impl ControlledModelProfile {
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
     ) -> anyhow::Result<ResolvedModel> {
+        self.validate_token_budget()?;
         let key = self.read_credential().await?;
-        let (provider, context_window) = build_controlled_llm_provider(LlmAssemblyInput {
+        let (provider, _) = build_controlled_llm_provider(LlmAssemblyInput {
             provider: self.provider.clone(),
             model: self.model.clone(),
             api_base: self.api_base.clone(),
@@ -146,9 +147,8 @@ impl ControlledModelProfile {
             .with_request_policy(limits.request_policy(self));
         Ok(ResolvedModel {
             name: self.model.clone(),
-            context_window: context_window as usize,
+            token_budget: self.token_budget(),
             provider: Arc::new(provider),
-            reserved_for_output: self.output_reserve(),
             responses,
         })
     }
@@ -156,8 +156,7 @@ impl ControlledModelProfile {
 
 struct ResolvedModel {
     name: String,
-    context_window: usize,
-    reserved_for_output: usize,
+    token_budget: TokenBudgetConfig,
     provider: Arc<LlmProviderWrapper>,
     responses: Option<ResponsesState>,
 }
@@ -298,6 +297,9 @@ fn check_tool_names(
     result: Result<LlmResponse, LlmError>,
 ) -> Result<LlmResponse, LlmError> {
     let response = result?;
+    if matches!(response.message.stop_reason, StopReason::MaxTokens) {
+        return Ok(response);
+    }
     if request.tools.is_empty() && !response.message.tool_calls.is_empty() {
         return Err(LlmError::ParseError(
             "model returned tools when tools were disabled".into(),
@@ -399,12 +401,7 @@ impl SessionRuntimeResolver for ControlledResolver {
                     kvcache_debug_enabled: false,
                     ..Default::default()
                 },
-                token_budget: TokenBudgetConfig {
-                    total_budget: model.context_window,
-                    reserved_for_output: model.reserved_for_output,
-                    reserved_for_system: 512,
-                    hard_limit_ratio: 0.9,
-                },
+                token_budget: model.token_budget.clone(),
                 workspace_root: self.cwd.clone(),
                 max_turns: Some(self.role.turn_limit()),
                 subagent_roles: Default::default(),

@@ -462,6 +462,7 @@ impl ResponsesProvider {
                         }
                     }
                 }
+                Some("function_call") if status == "incomplete" => {}
                 Some("function_call") => {
                     let call_id = field(item, "call_id")?;
                     let tool_name = field(item, "name")?;

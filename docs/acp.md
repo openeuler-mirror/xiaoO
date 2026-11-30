@@ -32,7 +32,7 @@ profile ID and never submit model credentials. By default the agent uses a
 
 | TOML field | Default | Applies to |
 | --- | --- | --- |
-| `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. Input budgeting reserves this configured value or 2048 tokens. |
+| `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. |
 | `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
 | `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
 | `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each non-streaming attempt and the full call including retries, for foreground and summary requests. |
@@ -43,6 +43,18 @@ profile ID and never submit model credentials. By default the agent uses a
 | `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
 
 Explicit token, turn, timeout, and history limits must be positive.
+Set `models.<id>.reserved_for_output` to adjust the local input estimate's output
+reserve (2048 tokens by default). This reserve has no effect on the generation
+limit sent to the provider. Opening a session or selecting a profile fails if its
+context window and reserves leave no input history budget.
+
+A provider output cap ends the prompt with `max_tokens`. ACP keeps the text,
+reasoning, and usage received before the stop and discards tool calls from that response.
+If a stream fails before any text or reasoning updates are published, it can
+retry transparently. A failed stream with published output cannot be replayed
+on the same prompt. The error reports how many UTF-8 bytes of text and reasoning
+were published before delivery stopped.
+
 For each MCP server, `initialize` and `list_tools` share an 8-second connection
 deadline for liveness detection. This includes rate-limit retries and backoff,
 so the deadline can expire before all configured retries run.

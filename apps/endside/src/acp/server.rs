@@ -365,6 +365,9 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
+        configured
+            .validate_token_budget()
+            .map_err(|error| invalid(&format!("model profile {profile:?}: {error}")))?;
         let role_profile = role_profile.or(self.config.default_role.as_deref());
         let role = match role_profile {
             Some(id) => self
@@ -613,6 +616,9 @@ impl Server {
                     .models
                     .get(&value)
                     .ok_or_else(|| invalid("unknown model profile"))?;
+                configured
+                    .validate_token_budget()
+                    .map_err(|error| invalid(&format!("model profile {value:?}: {error}")))?;
                 session
                     .runtime
                     .select_model(configured)
@@ -873,9 +879,16 @@ impl TurnUpdates {
     }
 
     pub fn emit(&self, update: acp::SessionUpdate) -> Result<(), ()> {
-        self.sender
-            .try_send(QueuedUpdate::Notification(update))
-            .map_err(|_| self.fail())
+        match self.sender.try_send(QueuedUpdate::Notification(update)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(update)) => {
+                // The event sink is synchronous. Its producer runs separately
+                // from the drain, so waiting for capacity cannot stall the drain.
+                tokio::task::block_in_place(|| self.sender.blocking_send(update))
+                    .map_err(|_| self.fail())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(self.fail()),
+        }
     }
 
     pub async fn flush(&self) -> Result<(), ()> {
@@ -898,6 +911,15 @@ struct TurnOutput {
 }
 
 impl TurnOutput {
+    fn has_current_output(&self) -> bool {
+        [&self.text, &self.reasoning].iter().any(|buffer| {
+            !buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        })
+    }
+
     fn emit_snapshot(
         &self,
         previous: &SyncMutex<String>,
@@ -913,8 +935,7 @@ impl TurnOutput {
                 previous.push_str(delta);
             }
         } else {
-            // ACP updates append text. A provider retry cannot replace what was
-            // already sent to the client.
+            // ACP updates append text. A changed prefix cannot be sent.
             self.updates.fail();
         }
     }
@@ -965,7 +986,7 @@ impl PromptSettings {
 }
 
 async fn run_prompt(
-    session: &Session,
+    session: &Arc<Session>,
     text: String,
     settings: PromptSettings,
     cancel: CancellationToken,
@@ -985,25 +1006,50 @@ async fn run_prompt(
         reasoning: SyncMutex::default(),
     });
     let turn_meta = settings.metadata();
-    if let Some(delegation) = &session.delegation {
-        delegation.start(cancel.clone(), updates.clone(), settings.interaction);
-    }
-    let turn = session.runtime.prompt(
-        text,
-        settings.tools,
-        settings.reasoning,
-        output,
-        cancel.clone(),
-    );
-    tokio::pin!(turn);
+    let task_session = Arc::clone(session);
+    let task_updates = updates.clone();
+    let task_cancel = cancel.clone();
+    let mut turn = tokio::spawn(async move {
+        if let Some(delegation) = &task_session.delegation {
+            delegation.start(task_cancel.clone(), task_updates, settings.interaction);
+        }
+        let (result, usage) = task_session
+            .runtime
+            .prompt(
+                text,
+                settings.tools,
+                settings.reasoning,
+                output.clone(),
+                task_cancel,
+            )
+            .await;
+        let has_current_output = output.has_current_output();
+        let settled = if let Some(delegation) = &task_session.delegation {
+            delegation.settle().await
+        } else {
+            (DelegationOutcome::Settled, false)
+        };
+        (result, usage, settled, has_current_output)
+    });
 
     let mut history_error = None;
+    let mut text_bytes = 0;
+    let mut reasoning_bytes = 0;
     let mut emit = |queued| match queued {
         QueuedUpdate::Notification(update) => {
+            if history_error.is_some() || updates.delivery_failed.load(Ordering::Acquire) {
+                return;
+            }
+            let mut delivered = (0, 0);
             if let Some(event) = HistoryEvent::capture(&update) {
+                delivered = match &event {
+                    HistoryEvent::Assistant { text } => (text.len(), 0),
+                    HistoryEvent::Thought { text } => (0, text.len()),
+                    _ => (0, 0),
+                };
                 if let Err(error) = capture.history.push(event) {
-                    history_error.get_or_insert(error);
-                    updates.fail();
+                    history_error = Some(error);
+                    cancel.cancel();
                     return;
                 }
             }
@@ -1012,13 +1058,16 @@ async fn run_prompt(
                 .is_err()
             {
                 updates.fail();
+            } else {
+                text_bytes += delivered.0;
+                reasoning_bytes += delivered.1;
             }
         }
         QueuedUpdate::Flush(flushed) => {
             let _ = flushed.send(());
         }
     };
-    let (result, usage) = loop {
+    let turn = loop {
         tokio::select! {
             result = &mut turn => break result,
             Some(update) = receiver.recv() => emit(update),
@@ -1027,22 +1076,19 @@ async fn run_prompt(
     while let Ok(update) = receiver.try_recv() {
         emit(update);
     }
+    let (result, usage, (outcome, changed_workspace), has_current_output) =
+        turn.map_err(|_| Error::internal_error())?;
+    capture.changed_workspace = changed_workspace;
+
     let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
     let error_data = || json!({"usage": usage, "turn": turn_meta});
-    if let Some(delegation) = &session.delegation {
-        let (outcome, changed_workspace) = delegation.settle().await;
-        capture.changed_workspace = changed_workspace;
-        while let Ok(update) = receiver.try_recv() {
-            emit(update);
-        }
-        let message = match outcome {
-            DelegationOutcome::Settled => None,
-            DelegationOutcome::InteractionRequired => Some("interaction_required"),
-            DelegationOutcome::Uncertain => Some("operation_result_unknown"),
-        };
-        if let Some(message) = message {
-            return Err(Error::new(-32000, message).data(error_data()));
-        }
+    let delegation_error = match outcome {
+        DelegationOutcome::Settled => None,
+        DelegationOutcome::InteractionRequired => Some("interaction_required"),
+        DelegationOutcome::Uncertain => Some("operation_result_unknown"),
+    };
+    if let Some(message) = delegation_error {
+        return Err(Error::new(-32000, message).data(error_data()));
     }
     if let Some(error) = history_error {
         return Err(Error::new(-32000, error.to_string()).data(error_data()));
@@ -1058,7 +1104,14 @@ async fn run_prompt(
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
         Err(_) => {
-            return Err(Error::new(-32000, "prompt failed").data(error_data()));
+            let message = if has_current_output && (text_bytes != 0 || reasoning_bytes != 0) {
+                format!(
+                    "prompt delivery interrupted after publishing {text_bytes} text bytes and {reasoning_bytes} reasoning bytes"
+                )
+            } else {
+                "prompt failed".to_owned()
+            };
+            return Err(Error::new(-32000, message).data(error_data()));
         }
     };
     if reason != acp::StopReason::Cancelled {
@@ -1182,5 +1235,5 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/endside/acp/server_test.rs"]
+#[path = "../../../../tests/unit/endside/acp/server_updates_test.rs"]
 mod tests;

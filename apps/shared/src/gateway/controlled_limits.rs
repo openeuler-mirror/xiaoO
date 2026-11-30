@@ -2,8 +2,9 @@
 
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
-use agent_types::ReasoningEffort;
+use agent_types::{ReasoningEffort, TokenBudgetConfig};
 use anyhow::{ensure, Result};
+use compact::CompactionPolicy;
 use llm_client::{LlmProviderWrapper, RequestPolicy};
 use serde::Deserialize;
 
@@ -46,6 +47,7 @@ pub struct ControlledModelProfile {
     pub api_key_file: Option<PathBuf>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
+    pub reserved_for_output: Option<u32>,
     #[serde(default)]
     pub default_reasoning: ReasoningEffort,
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
@@ -169,9 +171,27 @@ impl ControlledModelProfile {
         self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW)
     }
 
-    pub(crate) fn output_reserve(&self) -> usize {
-        self.max_tokens
-            .map_or(DEFAULT_OUTPUT_RESERVE, |tokens| tokens as usize)
+    pub(crate) fn token_budget(&self) -> TokenBudgetConfig {
+        TokenBudgetConfig {
+            total_budget: self.context_window() as usize,
+            reserved_for_output: self
+                .reserved_for_output
+                .map_or(DEFAULT_OUTPUT_RESERVE, |tokens| tokens as usize),
+            reserved_for_system: 512,
+            hard_limit_ratio: 0.9,
+        }
+    }
+
+    pub fn validate_token_budget(&self) -> Result<()> {
+        let budget = self.token_budget();
+        ensure!(
+            CompactionPolicy::from_budget(&budget).history_limit()? > 0,
+            "context_window {} leaves no input history budget with reserved_for_output {} and system reserve {}",
+            budget.total_budget,
+            budget.reserved_for_output,
+            budget.reserved_for_system,
+        );
+        Ok(())
     }
 }
 

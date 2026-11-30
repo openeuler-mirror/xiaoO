@@ -157,7 +157,12 @@ fn contents(path: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn spawn_agent(config: &Path, cwd: &Path, home: &Path) -> Agent {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xiaoo"))
+    spawn_agent_with_streaming(config, cwd, home, true)
+}
+
+fn spawn_agent_with_streaming(config: &Path, cwd: &Path, home: &Path, streaming: bool) -> Agent {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xiaoo"));
+    command
         .args(["acp", "--config"])
         .arg(config)
         .current_dir(cwd)
@@ -171,9 +176,11 @@ fn spawn_agent(config: &Path, cwd: &Path, home: &Path) -> Agent {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    if !streaming {
+        command.env("XIAOO_NON_STREAMING", "1");
+    }
+    let mut child = command.spawn().unwrap();
     Agent {
         input: child.stdin.take().unwrap(),
         output: BufReader::new(child.stdout.take().unwrap()),
@@ -555,7 +562,7 @@ async fn close_cancels_in_flight_compaction_before_releasing_session() {
 }
 
 #[tokio::test]
-async fn retry_cannot_succeed_after_restarting_published_text() {
+async fn stream_failure_reports_the_published_boundary() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut agent, session) = start_text_fixture(&listener, root.path()).await;
@@ -574,12 +581,9 @@ async fn retry_cannot_succeed_after_restarting_published_text() {
             body.len()
         ).as_bytes()).await.unwrap();
         wait_for_publication.await.unwrap();
-        // End the first attempt without the HTTP chunk terminator. A retry
-        // would otherwise return the shortened prefix as a successful answer.
+        // End the first attempt without the HTTP chunk terminator.
         drop(socket);
-        let (mut retry, _) = listener.accept().await.unwrap();
-        receive_request(&mut retry).await;
-        reply(&mut retry, "test-model", "the first reply", None).await;
+        listener
     });
 
     agent
@@ -596,10 +600,260 @@ async fn retry_cannot_succeed_after_restarting_published_text() {
 
     let (response, remaining_text) = agent.response(3).await;
     assert_eq!(
-        response["error"]["message"], "prompt output could not be delivered in order",
+        response["error"]["message"],
+        format!(
+            "prompt delivery interrupted after publishing {} text bytes and 0 reasoning bytes",
+            prefix.len()
+        ),
         "{response}"
     );
     assert!(remaining_text.is_empty());
-    provider.abort();
-    let _ = provider.await;
+    let listener = provider.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn truncated_stream_reports_max_tokens() {
+    assert_truncated_response(true, true).await;
+}
+
+#[tokio::test]
+async fn truncated_completion_reports_max_tokens() {
+    assert_truncated_response(false, true).await;
+}
+
+#[tokio::test]
+async fn truncated_stream_without_content_preserves_usage_and_export() {
+    assert_truncated_response(true, false).await;
+}
+
+async fn assert_truncated_response(streaming: bool, has_content: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let config = root.path().join("acp.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "default_model = \"test\"\ndefault_role = \"test\"\n{}max_tokens = 32768\n[roles.test]\ntools = [\"todo_write\"]\n[delegation]\npermission = \"preauthorized\"\n",
+            profile("test", "test-model", &endpoint, "ACP_TEST_KEY"),
+        ),
+    )
+    .unwrap();
+    let mut agent = spawn_agent_with_streaming(&config, root.path(), root.path(), streaming);
+    agent
+        .request(1, "initialize", json!({"protocolVersion": 1}))
+        .await;
+    let opened = agent
+        .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+        .await;
+    let session = opened["result"]["sessionId"].as_str().expect("session ID");
+    let text = "The provider stopped partway through its answer.";
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["stream"].as_bool().unwrap_or(false), streaming);
+        assert_eq!(request["max_tokens"], 32768);
+        assert!(
+            request["tools"].to_string().contains("todo_write"),
+            "{request}"
+        );
+        let mut message = json!({
+            "role": "assistant",
+            "content": text,
+            "tool_calls": [
+                {"index": 0, "id": "complete", "type": "function", "function": {
+                    "name": "todo_write",
+                    "arguments": "{\"todos\":[{\"content\":\"must never run\",\"status\":\"completed\"}]}"
+                }},
+                {"index": 1, "id": "partial", "type": "function", "function": {
+                    "name": "todo_write", "arguments": "{\"todos\":["
+                }}
+            ]
+        });
+        if !has_content {
+            message = json!({"role": "assistant"});
+        }
+        let choice = if streaming { "delta" } else { "message" };
+        let body = json!({
+            "id":"test", "object":if streaming { "chat.completion.chunk" } else { "chat.completion" },
+            "created":0, "model":"test-model",
+            "choices":[{"index":0, (choice):message, "finish_reason":"length"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":9,"total_tokens":14}
+        });
+        if streaming {
+            send_sse(&mut socket, format!("data: {body}\n\ndata: [DONE]\n\n")).await;
+        } else {
+            let response = body.to_string();
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    agent
+        .send(
+            Some(3),
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"reply once"}]}),
+        )
+        .await;
+    let (response, published) = agent.response(3).await;
+    assert_eq!(response["result"]["stopReason"], "max_tokens", "{response}");
+    assert_eq!(
+        response["result"]["_meta"][USAGE],
+        json!({"version":1,"inputTokens":5,"outputTokens":9,"status":"complete"})
+    );
+    assert_eq!(published, if has_content { text } else { "" });
+    let saved = agent
+        .request(
+            4,
+            "_org.openeuler.xiaoo/session/export",
+            json!({"sessionId":session}),
+        )
+        .await;
+    let messages = saved["result"]["state"]["messages"]
+        .as_array()
+        .expect("exported messages");
+    assert_eq!(messages.len(), if has_content { 2 } else { 1 });
+    assert_eq!(
+        messages
+            .iter()
+            .any(|message| message.to_string().contains(text)),
+        has_content
+    );
+    assert!(
+        !saved["result"].to_string().contains("must never run"),
+        "{saved}"
+    );
+    provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn conflicting_output_reserve_is_rejected_on_open_and_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("acp.toml");
+    let endpoint = "http://127.0.0.1:1/v1/chat/completions";
+    std::fs::write(
+        &config,
+        format!(
+            "default_model = \"ok\"\n{}{}context_window = 4096\nreserved_for_output = 3583\n",
+            profile("ok", "good-model", endpoint, "ACP_TEST_KEY"),
+            profile("bad", "bad-model", endpoint, "ACP_TEST_KEY"),
+        ),
+    )
+    .unwrap();
+    let mut agent = spawn_agent(&config, root.path(), root.path());
+    agent
+        .request(1, "initialize", json!({"protocolVersion": 1}))
+        .await;
+    let rejected = agent
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":"/client","mcpServers":[],"_meta":{(PROFILE):{"modelProfile":"bad"}}}),
+        )
+        .await;
+    let accepted = agent
+        .request(3, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+        .await;
+    let session = accepted["result"]["sessionId"]
+        .as_str()
+        .expect("session ID");
+    let switch = agent
+        .request(
+            4,
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":"model","value":"bad"}),
+        )
+        .await;
+    for response in [rejected, switch] {
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "model profile \"bad\": context_window 4096 leaves no input history budget with reserved_for_output 3583 and system reserve 512"
+        );
+    }
+    let saved = agent
+        .request(
+            5,
+            "_org.openeuler.xiaoo/session/export",
+            json!({"sessionId":session}),
+        )
+        .await;
+    assert_eq!(saved["result"]["state"]["modelProfile"], "ok", "{saved}");
+}
+
+#[tokio::test]
+async fn slow_client_receives_a_burst_in_order_before_prompt_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut agent, session) = start_text_fixture(&listener, root.path()).await;
+    let (sent, burst_sent) = oneshot::channel();
+    // Each delta is large enough to emit immediately. The burst exceeds both
+    // the notification queue and the stdout pipe while the client pauses reads.
+    let text = "visible answer ".repeat(8);
+    let thought = "provider reasoning ".repeat(8);
+    let provider_text = text.clone();
+    let provider_thought = thought.clone();
+    let chunks = 512;
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        receive_request(&mut socket).await;
+        let mut body = String::new();
+        for index in 0..chunks {
+            let chunk = json!({
+                "id":"burst","object":"chat.completion.chunk","created":0,"model":"test-model",
+                "choices":[{"index":0,"delta":{
+                    "content":format!("{index}:{provider_text}"),
+                    "reasoning_content":format!("{index}:{provider_thought}")
+                }}]
+            });
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        send_sse(&mut socket, body).await;
+        sent.send(()).unwrap();
+    });
+    agent
+        .send(
+            Some(3),
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"reply once"}]}),
+        )
+        .await;
+    tokio::time::timeout(DEADLINE, burst_sent)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for index in 0..chunks {
+        for (kind, delta) in [
+            ("agent_thought_chunk", &thought),
+            ("agent_message_chunk", &text),
+        ] {
+            let update = agent.next().await;
+            assert_eq!(update["method"], "session/update", "{update}");
+            let update = &update["params"]["update"];
+            assert_eq!(update["sessionUpdate"], kind, "{update}");
+            assert_eq!(update["content"]["text"], format!("{index}:{delta}"));
+        }
+    }
+    let result = agent.next().await;
+    assert_eq!(result["id"], 3);
+    assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+    assert_eq!(
+        agent
+            .request(4, "session/close", json!({"sessionId":session}))
+            .await["result"],
+        json!({})
+    );
+    provider.await.unwrap();
 }

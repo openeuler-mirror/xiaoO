@@ -19,6 +19,7 @@ use agent_types::{
     AgentId, AssistantMessage, ChatMessage, ContentBlock, LlmError, MessageRole, StopReason,
     StreamChunk, Usage,
 };
+use llm_client::factory::complete_stream_scoped_with_retry_guard;
 use serde_json::{json, Value};
 
 use crate::input::AgentLoopInput;
@@ -1539,13 +1540,20 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
             }
             stream_assistant_chunk(event_sink.as_deref(), &agent_id, &stream, chunk, &secrets);
         };
+        let append_only = ctx.snapshot.llm_provider.request_policy().is_some();
+        let can_retry = || {
+            !append_only
+                || [&stream.last_text_emit, &stream.last_reasoning_emit]
+                    .iter()
+                    .all(|state| state.lock().is_ok_and(|state| state.last_emit_len() == 0))
+        };
         // Race the in-flight stream against cancellation so an Esc lands
         // in milliseconds instead of after the model finishes the whole
         // response: the session supervisor persists the partial loop state
         // only once this call returns (and the TUI's `/save` /
         // interrupt auto-save wait on that — see the endside drain fix).
         // The race lives inside the provider wrapper
-        // (`complete_stream_scoped_with_cancel`) so the wrapper can close
+        // (`complete_stream_scoped_with_retry_guard`) so the wrapper can close
         // its LLM-call trace span with `TraceOutcome::Cancelled` before
         // dropping the losing stream future (aborting the underlying HTTP
         // stream). On cancellation the wrapper returns
@@ -1554,16 +1562,15 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
         // winds down through `tool_exec::run` (which appends the partial
         // to the history) and `decide` → `LoopDecision::ReturnCancelled`,
         // which persists it.
-        match ctx
-            .snapshot
-            .llm_provider
-            .complete_stream_scoped_with_cancel(
-                runtime_view,
-                &build_result.request,
-                &on_chunk,
-                ctx.state.cancel.cancelled(),
-            )
-            .await
+        match complete_stream_scoped_with_retry_guard(
+            &ctx.snapshot.llm_provider,
+            runtime_view,
+            &build_result.request,
+            &on_chunk,
+            ctx.state.cancel.cancelled(),
+            &can_retry,
+        )
+        .await
         {
             Ok(response) => response,
             Err(LlmError::Cancelled) => {
@@ -1639,6 +1646,10 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
                 });
                 return Ok(());
             }
+            Err(LlmError::ContextLengthExceeded { message }) if !can_retry() => {
+                // Context recovery would also restart an append-only stream.
+                return Err(LlmError::RequestFailed { message });
+            }
             Err(error) => return Err(error),
         }
     };
@@ -1702,7 +1713,12 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
         }
     }
 
-    ctx.turn.assistant_message = Some(response.message);
+    let mut message = response.message;
+    if matches!(message.stop_reason, StopReason::MaxTokens) {
+        // The provider may have stopped in the middle of a tool argument.
+        message.tool_calls.clear();
+    }
+    ctx.turn.assistant_message = Some(message);
 
     if ctx.snapshot.feature_flags.kvcache_enabled {
         let deleted_hashes = ctx
@@ -2078,6 +2094,16 @@ fn decide(ctx: &mut LoopContext<'_>) {
         return;
     }
 
+    if ctx
+        .turn
+        .assistant_message
+        .as_ref()
+        .is_some_and(|message| matches!(message.stop_reason, StopReason::MaxTokens))
+    {
+        ctx.turn.decision = Some(LoopDecision::ReturnBudgetExhausted);
+        return;
+    }
+
     if ctx.turn.force_return_complete {
         ctx.turn.decision = Some(LoopDecision::ReturnComplete);
         return;
@@ -2151,6 +2177,13 @@ fn append_assistant_to_history(ctx: &mut LoopContext<'_>) {
         Some(ref msg) => msg,
         None => return,
     };
+
+    if matches!(msg.stop_reason, StopReason::MaxTokens)
+        && msg.text.as_deref().is_none_or(str::is_empty)
+        && msg.reasoning_content.as_deref().is_none_or(str::is_empty)
+    {
+        return;
+    }
 
     let mut blocks = Vec::new();
 

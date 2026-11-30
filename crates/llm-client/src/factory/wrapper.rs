@@ -683,6 +683,7 @@ impl LlmProviderWrapper {
                 policy.overall_timeout,
                 policy.retry_count,
                 policy.retry_count,
+                || true,
             )
             .await;
         }
@@ -700,6 +701,7 @@ impl LlmProviderWrapper {
         &self,
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        can_retry: &(dyn Fn() -> bool + Sync),
     ) -> Result<LlmResponse, LlmError> {
         let call = |attempt| {
             if attempt > 0 {
@@ -720,6 +722,7 @@ impl LlmProviderWrapper {
                     None,
                     policy.retry_count,
                     policy.retry_count,
+                    can_retry,
                 )
                 .await
             }
@@ -799,10 +802,13 @@ impl LlmProviderWrapper {
     where
         Fut: std::future::Future<Output = ()>,
     {
-        self.run_scoped_lifecycle(
+        complete_stream_scoped_with_retry_guard(
+            self,
             runtime_view,
             request,
-            ScopedCall::StreamWithCancel { on_chunk, cancel },
+            on_chunk,
+            cancel,
+            &|| true,
         )
         .await
     }
@@ -920,7 +926,14 @@ impl LlmProviderWrapper {
                     None => ScopedCallOutcome::Response(completion.await),
                 }
             }
-            (Ok(()), ScopedCall::StreamWithCancel { on_chunk, cancel }) => {
+            (
+                Ok(()),
+                ScopedCall::StreamWithCancel {
+                    on_chunk,
+                    cancel,
+                    can_retry,
+                },
+            ) => {
                 let traced_on_chunk = |chunk: StreamChunk| {
                     if let Some(stats) = stream_stats.as_ref() {
                         if let Ok(mut stats) = stats.lock() {
@@ -940,7 +953,7 @@ impl LlmProviderWrapper {
                 // of being discarded for a synthesized partial.
                 tokio::select! {
                     biased;
-                    result = self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk) => match result {
+                    result = self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk, can_retry) => match result {
                         // A provider-side Cancelled is treated like the user
                         // cancellation here: both skip error hooks.
                         Err(LlmError::Cancelled) => ScopedCallOutcome::Cancelled,
@@ -1124,6 +1137,32 @@ impl LlmProviderWrapper {
     }
 }
 
+/// For controlled streams, check whether the caller can replay an attempt
+/// before issuing a reset and retrying the request.
+pub async fn complete_stream_scoped_with_retry_guard<Fut>(
+    provider: &LlmProviderWrapper,
+    runtime_view: Option<&dyn RuntimeView>,
+    request: &LlmRequest,
+    on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    cancel: Fut,
+    can_retry: &(dyn Fn() -> bool + Sync),
+) -> Result<LlmResponse, LlmError>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    provider
+        .run_scoped_lifecycle(
+            runtime_view,
+            request,
+            ScopedCall::StreamWithCancel {
+                on_chunk,
+                cancel,
+                can_retry,
+            },
+        )
+        .await
+}
+
 /// How the provider call is executed inside
 /// [`LlmProviderWrapper::run_scoped_lifecycle`].
 enum ScopedCall<'a, Fut> {
@@ -1135,6 +1174,7 @@ enum ScopedCall<'a, Fut> {
     StreamWithCancel {
         on_chunk: &'a (dyn Fn(StreamChunk) + Send + Sync),
         cancel: Fut,
+        can_retry: &'a (dyn Fn() -> bool + Sync),
     },
 }
 

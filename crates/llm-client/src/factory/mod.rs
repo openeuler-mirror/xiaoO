@@ -13,4 +13,6 @@ pub use config::{
 pub use create::{
     create_controlled_provider, create_llm_provider, create_llm_provider_from_resolved,
 };
-pub use wrapper::{LlmProviderWrapper, RequestPolicy, RetryBudget};
+pub use wrapper::{
+    complete_stream_scoped_with_retry_guard, LlmProviderWrapper, RequestPolicy, RetryBudget,
+};

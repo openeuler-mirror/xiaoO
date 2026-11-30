@@ -128,6 +128,7 @@ where
         Some(REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
         MAX_NON_STREAM_RETRIES,
+        || true,
     )
     .await
 }
@@ -146,6 +147,7 @@ where
         Some(BACKGROUND_REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
         MAX_NON_STREAM_RETRIES,
+        || true,
     )
     .await
 }
@@ -168,6 +170,7 @@ where
         None,
         MAX_STREAM_RETRIES,
         MAX_STREAM_RATE_LIMIT_RETRIES,
+        || true,
     )
     .await
 }
@@ -178,6 +181,7 @@ pub(crate) async fn run_with_budget<T, F, Fut>(
     overall_budget: Option<Duration>,
     max_retries: u32,
     rate_limit_retries: u32,
+    can_retry: impl Fn() -> bool,
 ) -> Result<T, LlmError>
 where
     F: FnMut(u32) -> Fut,
@@ -217,7 +221,7 @@ where
                 Err(error) => error,
             },
         };
-        if !is_retryable(&error) {
+        if !is_retryable(&error) || !can_retry() {
             return Err(error);
         }
         // Compare the shared attempt counter with the cap for the current error.

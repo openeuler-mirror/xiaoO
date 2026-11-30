@@ -376,7 +376,11 @@ impl OpenAiFamilyProvider {
             })
             .collect();
 
-        if full_text.is_empty() && full_reasoning.is_empty() && tool_use_blocks.is_empty() {
+        if !matches!(stop_reason, StopReason::MaxTokens)
+            && full_text.is_empty()
+            && full_reasoning.is_empty()
+            && tool_use_blocks.is_empty()
+        {
             return Err(LlmError::ApiError(
                 "empty stream response: stream completed but received no content. \
                  The endpoint may not support SSE streaming or returned an unexpected response."
