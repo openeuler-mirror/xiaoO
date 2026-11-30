@@ -785,6 +785,74 @@ async fn failed_read_turn_restores_the_boundary_and_allows_rereading() {
 }
 
 #[tokio::test]
+async fn failed_search_turn_preserves_the_export_boundary() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        reply_with_tool(
+            &mut socket,
+            0,
+            "grep",
+            json!({"pattern": "sample", "output_mode": "content"}),
+        )
+        .await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let mut fixture = Fixture::start(&endpoint, "preauthorized", capabilities()).await;
+    let boundary = portable_export(&mut fixture, 3).await;
+    assert!(boundary.get("result").is_some(), "{boundary}");
+    fixture.prompt(4).await;
+    let mut commands = Vec::new();
+    loop {
+        let message = fixture.agent.next().await;
+        let params = &message["params"];
+        let result = match message["method"].as_str() {
+            Some("session/update") => continue,
+            Some("terminal/create") => {
+                let command = params["command"].as_str().unwrap();
+                commands.push(command.to_owned());
+                json!({"terminalId": command})
+            }
+            Some("terminal/wait_for_exit") => {
+                let code = match params["terminalId"].as_str() {
+                    Some("bash") => 127,
+                    Some("grep") => 1,
+                    _ => panic!("unexpected command: {message}"),
+                };
+                json!({"exitCode": code})
+            }
+            Some("terminal/output") => json!({"output": "", "truncated": false}),
+            Some("terminal/release") => json!({}),
+            None => {
+                assert_eq!(message["id"], 4);
+                assert_eq!(message["error"]["message"], "prompt failed", "{message}");
+                break;
+            }
+            _ => panic!("unexpected callback: {message}"),
+        };
+        fixture.answer(&message, result).await;
+    }
+    assert_eq!(commands, ["bash", "grep"]);
+    let exported = portable_export(&mut fixture, 5).await;
+    assert_eq!(exported["result"], boundary["result"], "{exported}");
+    model.await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn portable_state_restores_tool_history_in_independent_processes() {
     const FIRST_FRAGMENT: &str = "A reply long enough to stream separately. separate-";
     let (endpoint, original_model) = scripted_model(

@@ -70,6 +70,8 @@ pub struct ClientCommand {
     pub cwd: String,
     pub timeout: Duration,
     pub output_byte_limit: u64,
+    /// Whether the command was constructed for a read-only workspace operation.
+    pub read_only: bool,
 }
 
 /// Requests within an existing, authorized client session and prompt.
@@ -134,6 +136,7 @@ impl ClientBackend {
         command: &str,
         args: Vec<String>,
         limit: u64,
+        read_only: bool,
     ) -> Result<ExecResult, OperationError> {
         let result = self
             .terminal(
@@ -142,6 +145,7 @@ impl ClientBackend {
                 args,
                 Duration::from_secs(20),
                 limit,
+                read_only,
             )
             .await?;
         if result.timed_out || matches!(result.output, ExecOutput::Combined { truncated: true }) {
@@ -157,6 +161,7 @@ impl ClientBackend {
         args: Vec<String>,
         timeout: Duration,
         output_byte_limit: u64,
+        read_only: bool,
     ) -> Result<ExecResult, OperationError> {
         if !self.capabilities.terminal {
             return Err(unsupported("client terminal capability is required"));
@@ -172,6 +177,7 @@ impl ClientBackend {
                 cwd,
                 timeout,
                 output_byte_limit,
+                read_only,
             })
             .await
     }
@@ -183,7 +189,7 @@ impl ClientBackend {
     ) -> Result<Vec<BackendPath>, OperationError> {
         let mut args = strings(&[".", "-mindepth", "1"]);
         args.extend(filters);
-        let result = self.query(cwd, "find", args, 64 * 1024).await?;
+        let result = self.query(cwd, "find", args, 64 * 1024, true).await?;
         let output = command_output(result, &[0])?;
         if !output.is_empty() && !output.ends_with('\0') {
             return Err(failed("invalid client path listing"));
@@ -361,6 +367,7 @@ impl OperationFileSystem for ClientBackend {
                 "bash",
                 strings(&["-c", STAT, "stat", path.native()]),
                 512,
+                true,
             )
             .await?;
         if result.exit_code == Some(44) {
@@ -437,6 +444,7 @@ impl OperationFileSystem for ClientBackend {
                 "mkdir",
                 strings(&["-p", "--", path.native()]),
                 512,
+                false,
             )
             .await?;
         command_output(result, &[0])?;
@@ -461,30 +469,33 @@ impl OperationFileSystem for ClientBackend {
     }
 }
 
-#[async_trait]
-impl OperationExec for ClientBackend {
-    fn default_shell(&self) -> Option<&str> {
-        Some("bash")
-    }
-
-    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+impl ClientBackend {
+    async fn run_exec(
+        &self,
+        request: ExecRequest,
+        search: bool,
+    ) -> Result<ExecResult, OperationError> {
         if request.env.is_some() || request.extra.is_some() {
             return Err(unsupported(
                 "environment overrides and plugin data are unsupported",
             ));
         }
-        let (command, args) = match request.shell.as_deref() {
+        let (command, args, read_only) = match request.shell.as_deref() {
             Some("bash") if request.args.is_empty() => {
-                ("bash".into(), vec!["-c".into(), request.command])
+                ("bash".into(), vec!["-c".into(), request.command], false)
             }
             None if request.command == "rg" => {
                 // The shell preserves each argv element and reports a missing
                 // executable as exit 127, which permits the GNU grep fallback.
                 let mut args = strings(&["-c", "exec \"$@\"", "rg", "rg"]);
+                if search {
+                    args.push("--no-config".into());
+                }
                 args.extend(request.args);
-                ("bash".into(), args)
+                ("bash".into(), args, search)
             }
-            None => (request.command, request.args),
+            None if search && request.command == "grep" => (request.command, request.args, true),
+            None => (request.command, request.args, false),
             _ => {
                 return Err(unsupported(
                     "only bash shell commands and argv are supported",
@@ -497,8 +508,20 @@ impl OperationExec for ClientBackend {
             args,
             Duration::from_millis(request.timeout_ms.unwrap_or(120_000).min(600_000)),
             16 * 1024,
+            read_only,
         )
         .await
+    }
+}
+
+#[async_trait]
+impl OperationExec for ClientBackend {
+    fn default_shell(&self) -> Option<&str> {
+        Some("bash")
+    }
+
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        self.run_exec(request, false).await
     }
 
     async fn exec_streaming(
@@ -506,7 +529,8 @@ impl OperationExec for ClientBackend {
         request: ExecRequest,
         sink: Arc<dyn LineSink>,
     ) -> Result<ExecResult, OperationError> {
-        let mut result = OperationExec::exec(self, request).await?;
+        // The client grep tool streams fixed ripgrep and GNU grep searches.
+        let mut result = self.run_exec(request, true).await?;
         let stdout = std::mem::take(&mut result.stdout);
         result.stopped_early = false;
         // A buffered terminal has already exited. Only a successful search
@@ -587,7 +611,7 @@ impl OperationSearch for ClientBackend {
         let mut args = strings(&["-aFZ", mode, "--", &request.query]);
         args.extend(files.iter().map(|file| file.native().to_owned()));
         let result = self
-            .query(&request.base_dir, "grep", args, 64 * 1024)
+            .query(&request.base_dir, "grep", args, 64 * 1024, true)
             .await?;
         let output = command_output(result, &[0, 1])?;
         let mut remaining = output.as_str();

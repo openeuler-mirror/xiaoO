@@ -42,6 +42,13 @@ pub struct Conversation {
     pub history: Vec<HistoryEvent>,
 }
 
+#[derive(Debug)]
+pub enum EncodeError {
+    IncompleteHistory,
+    Serialization,
+    SizeLimit,
+}
+
 impl Conversation {
     pub fn decode(raw: &Value) -> anyhow::Result<Self> {
         check_size(raw)?;
@@ -57,7 +64,10 @@ impl Conversation {
         profile: &str,
         context: PortableContext,
         history: &History,
-    ) -> anyhow::Result<Value> {
+    ) -> Result<Value, EncodeError> {
+        history
+            .ensure_complete()
+            .map_err(|_| EncodeError::IncompleteHistory)?;
         let raw = serde_json::to_value(Self {
             format: STATE_FORMAT.into(),
             version: STATE_VERSION,
@@ -65,8 +75,9 @@ impl Conversation {
             messages: context.messages,
             plan: context.plan,
             history: history.events.clone(),
-        })?;
-        check_size(&raw)?;
+        })
+        .map_err(|_| EncodeError::Serialization)?;
+        check_size(&raw).map_err(|_| EncodeError::SizeLimit)?;
         Ok(raw)
     }
 }
@@ -340,3 +351,7 @@ impl History {
         self.events.iter().map(HistoryEvent::replay)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp/state_test.rs"]
+mod tests;

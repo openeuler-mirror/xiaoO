@@ -420,10 +420,6 @@ impl TerminalController {
         if self.turn.cancel.is_cancelled() {
             return Err(cancelled());
         }
-        // Explicit shell calls carry only "-c" and the command. The
-        // fixed stat and ripgrep wrappers carry their parameters as argv.
-        let may_change_workspace =
-            command.command == "mkdir" || (command.command == "bash" && command.args.len() == 2);
         let deadline = Instant::now() + command.timeout;
         let request = acp::CreateTerminalRequest::new(self.session.clone(), command.command)
             .args(command.args)
@@ -442,7 +438,7 @@ impl TerminalController {
             Ok(Err(error)) if definitive_rejection(&error) => return Err(denied()),
             _ => return Err(self.mark_uncertain()),
         };
-        if may_change_workspace {
+        if !command.read_only {
             self.turn.changed_workspace.store(true, Ordering::Release);
         }
 

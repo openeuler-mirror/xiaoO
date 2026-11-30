@@ -33,8 +33,8 @@ use xiaoo_shared::gateway::{
 use super::{
     delegation::{Delegation, DelegationOutcome},
     state::{
-        Conversation, ExportRequest, History, HistoryEvent, ImportRequest, STATE_FORMAT,
-        STATE_VERSION,
+        Conversation, EncodeError, ExportRequest, History, HistoryEvent, ImportRequest,
+        STATE_FORMAT, STATE_VERSION,
     },
     Config,
 };
@@ -334,8 +334,17 @@ impl Server {
             .portable_context()
             .await
             .map_err(|_| Error::new(-32000, "conversation cannot be exported"))?;
-        let raw = Conversation::encode(&state.profile, context, &state.history)
-            .map_err(|_| Error::new(-32000, "conversation exceeds portable state limits"))?;
+        let raw =
+            Conversation::encode(&state.profile, context, &state.history).map_err(|error| {
+                let message = match error {
+                    EncodeError::IncompleteHistory => {
+                        "conversation history has unfinished tool calls"
+                    }
+                    EncodeError::Serialization => "conversation cannot be exported",
+                    EncodeError::SizeLimit => "conversation exceeds portable state limits",
+                };
+                Error::new(-32000, message)
+            })?;
         if ControlledSession::contains_configured_credential(
             &raw,
             &state.history.logical_messages(),
@@ -906,3 +915,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     while closing.join_next().await.is_some() {}
     result.map_err(|_| anyhow::anyhow!("ACP transport failed"))
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp/server_test.rs"]
+mod tests;
