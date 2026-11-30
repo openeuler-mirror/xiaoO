@@ -1,5 +1,6 @@
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use agent_contracts::backend::capability::{
     exec::{ExecRequest, ExecResult, OperationExec},
@@ -22,24 +23,34 @@ use agent_types::context::{FeatureFlags, TokenBudgetConfig};
 use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
 use async_trait::async_trait;
+use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
 use llm_client::LlmProviderWrapper;
 use operation_backend::ClientBackend;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tool::{restore_checkpoint_todos, EmptyToolRegistry};
-use xiaoo_api::chat::AgentId;
+use tool::{
+    checkpoint_todos, restore_checkpoint_todos, BuiltinToolSource, CheckpointTodoItem,
+    EmptyToolRegistry,
+};
+use xiaoo_api::{
+    chat::AgentId,
+    runtime::{LoopStateSnapshot, RuntimeState},
+};
 
-use crate::backend::BackendManager;
+use crate::backend::{BackendError, BackendManager};
 
 use super::controlled_delegation::{registry, ClientOperationCapabilities, ControlledToolClient};
+use super::controlled_state::{decode_plan, encode_plan, PortableContext};
 use super::llm_assembly::{build_llm_provider, LlmAssemblyInput};
 use super::{
-    AppBootstrap, GatewayEntryContext, InMemorySessionStore, ResolvedSessionRuntime,
+    CoreBackedSessionService, GatewayEntryContext, InMemorySessionStore, ResolvedSessionRuntime,
     SessionControlPlane, SessionOpenRequest, SessionRecord, SessionRuntimeBindings,
     SessionRuntimeBuildInput, SessionRuntimeDescriptor, SessionRuntimeResolveError,
-    SessionRuntimeResolver, SessionService, TurnOutcome,
+    SessionRuntimeResolver, SessionService, SessionStore, TurnOutcome,
 };
+
+static CONFIGURED_CREDENTIALS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,20 +83,34 @@ impl ControlledModelProfile {
         Ok(())
     }
 
-    async fn resolve(&self, usage: Arc<Mutex<TurnUsage>>) -> anyhow::Result<ResolvedModel> {
+    async fn read_credential(&self) -> anyhow::Result<String> {
         self.validate()?;
         let key = match (&self.api_key_env, &self.api_key_file) {
             (Some(name), None) => std::env::var(name).ok(),
             (None, Some(path)) => tokio::fs::read_to_string(path).await.ok(),
             _ => None,
         }
-        .filter(|key| !key.trim().is_empty())
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
         .ok_or_else(|| anyhow::anyhow!("model credential unavailable"))?;
+        CONFIGURED_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.clone());
+        Ok(key)
+    }
+
+    pub async fn remember_credential(&self) {
+        let _ = self.read_credential().await;
+    }
+
+    async fn resolve(&self, usage: Arc<Mutex<TurnUsage>>) -> anyhow::Result<ResolvedModel> {
+        let key = self.read_credential().await?;
         let (provider, context_window) = build_llm_provider(LlmAssemblyInput {
             provider: self.provider.clone(),
             model: self.model.clone(),
             api_base: self.api_base.clone(),
-            api_key: Some(key.trim().to_string()),
+            api_key: Some(key),
             api_key_env: None,
             request_headers: Default::default(),
             context_window_override: Some(self.context_window.unwrap_or(32_768)),
@@ -302,22 +327,30 @@ impl SessionRuntimeResolver for ControlledResolver {
 pub struct ControlledSession {
     entry: SessionOpenRequest,
     resolver: Arc<ControlledResolver>,
-    service: Arc<dyn SessionService>,
-    control: Arc<dyn SessionControlPlane>,
+    service: Arc<CoreBackedSessionService>,
+    store: Arc<InMemorySessionStore>,
     usage: Arc<Mutex<TurnUsage>>,
+    builtin_tools: Option<BuiltinToolSource>,
+}
+
+pub struct ControlledTurnBoundary {
+    loop_state: Option<LoopStateSnapshot>,
+    plan: Vec<CheckpointTodoItem>,
 }
 
 impl ControlledSession {
+    pub fn normalize_workspace_root(cwd: &Path) -> Result<PathBuf, OperationError> {
+        ClientBackend::normalize_workspace_root(cwd)
+    }
+
     pub async fn open(
         session_id: String,
         cwd: PathBuf,
         profile: &ControlledModelProfile,
+        initial: PortableContext,
     ) -> anyhow::Result<Self> {
-        let workspace = cwd
-            .to_str()
-            .filter(|_| cwd.is_absolute())
-            .ok_or_else(|| anyhow::anyhow!("cwd must be an absolute UTF-8 path"))?;
-        let root = BackendPath::from_raw(workspace);
+        let cwd = Self::normalize_workspace_root(&cwd)?;
+        let root = BackendPath::from_raw(cwd.to_str().expect("normalized UTF-8 path"));
         let backend = Arc::new(TextOnlyBackend {
             session_id: session_id.clone(),
             root,
@@ -328,6 +361,7 @@ impl ControlledSession {
             profile,
             backend,
             Arc::new(EmptyToolRegistry::new()),
+            initial,
         )
         .await
     }
@@ -338,6 +372,7 @@ impl ControlledSession {
         profile: &ControlledModelProfile,
         capabilities: ClientOperationCapabilities,
         client: Arc<dyn ControlledToolClient>,
+        initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let backend = Arc::new(ClientBackend::new(
             session_id.clone(),
@@ -346,14 +381,18 @@ impl ControlledSession {
             client.clone(),
         )?);
         let cwd = PathBuf::from(backend.paths().workspace_root().native());
-        Self::open_bound(
+        let builtins = BuiltinToolSource::new(Default::default());
+        let mut session = Self::open_bound(
             session_id,
             cwd,
             profile,
             backend,
-            registry(capabilities, client)?,
+            registry(&builtins, capabilities, client)?,
+            initial,
         )
-        .await
+        .await?;
+        session.builtin_tools = Some(builtins);
+        Ok(session)
     }
 
     async fn open_bound(
@@ -362,14 +401,33 @@ impl ControlledSession {
         profile: &ControlledModelProfile,
         backend: Arc<dyn OperationBackend>,
         tools: Arc<dyn ToolRegistry>,
+        initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let backend_manager = Arc::new(BackendManager::new_controlled());
+        Self::bind_backend(&backend_manager, &session_id, backend).await?;
+        Self::open_with_backend_manager(
+            session_id,
+            cwd,
+            profile,
+            backend_manager,
+            Arc::new(InMemorySessionStore::default()),
+            tools,
+            initial,
+        )
+        .await
+    }
+
+    async fn bind_backend(
+        backend_manager: &BackendManager,
+        session_id: &str,
+        backend: Arc<dyn OperationBackend>,
+    ) -> Result<(), BackendError> {
         let now = agent_types::current_time_ms();
         let instance = BackendInstance {
-            backend_id: BackendId(session_id.clone()),
+            backend_id: BackendId(session_id.to_owned()),
             provider: BackendProviderKind("acp".to_string()),
-            instance_id: BackendInstanceId(session_id.clone()),
-            session_id: session_id.clone(),
+            instance_id: BackendInstanceId(session_id.to_owned()),
+            session_id: session_id.to_owned(),
             state: BackendLifecycleState::Active,
             workspace_root: backend.paths().workspace_root().clone(),
             endpoint: None,
@@ -380,8 +438,7 @@ impl ControlledSession {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        backend_manager.bind_controlled(instance, backend).await?;
-        Self::open_with_backend_manager(session_id, cwd, profile, backend_manager, tools).await
+        backend_manager.bind_controlled(instance, backend).await
     }
 
     async fn open_with_backend_manager(
@@ -389,8 +446,37 @@ impl ControlledSession {
         cwd: PathBuf,
         profile: &ControlledModelProfile,
         backend_manager: Arc<BackendManager>,
+        store: Arc<InMemorySessionStore>,
         tools: Arc<dyn ToolRegistry>,
+        initial: PortableContext,
     ) -> anyhow::Result<Self> {
+        let result = Self::assemble(
+            session_id.clone(),
+            cwd,
+            profile,
+            backend_manager.clone(),
+            store.clone(),
+            tools,
+            initial,
+        )
+        .await;
+        if result.is_err() {
+            store.delete(&session_id).await;
+            let _ = backend_manager.release_session(&session_id).await;
+        }
+        result
+    }
+
+    async fn assemble(
+        session_id: String,
+        cwd: PathBuf,
+        profile: &ControlledModelProfile,
+        backend_manager: Arc<BackendManager>,
+        store: Arc<InMemorySessionStore>,
+        tools: Arc<dyn ToolRegistry>,
+        initial: PortableContext,
+    ) -> anyhow::Result<Self> {
+        initial.validate()?;
         let usage = Arc::new(Mutex::new(TurnUsage::default()));
         let model = profile.resolve(usage.clone()).await?;
         let resolver = Arc::new(ControlledResolver {
@@ -412,22 +498,87 @@ impl ControlledSession {
             client_pid: None,
             client_hostname: None,
         };
-        let app = AppBootstrap::from_session_components_with_hooks_and_backend_manager(
-            Arc::new(InMemorySessionStore::default()),
+        let plan = decode_plan(initial.plan)?;
+        let mut loop_state = RuntimeState::new(session_id.clone()).to_snapshot();
+        loop_state.messages = initial.messages.into_iter().map(Into::into).collect();
+
+        let hooks = no_hooks();
+        let chain_depth = hooks.max_prompt_chain_depth;
+        let hookers = HookerRegistryBuilderImpl::new()
+            .with_config(hooks)
+            .build()?;
+        let service = Arc::new(CoreBackedSessionService::new(
+            store.clone(),
             resolver.clone(),
-            no_hooks(),
+            Arc::from(hookers),
             backend_manager,
-        )?;
-        app.session_control_plane
-            .open_session(entry.clone())
+            chain_depth,
+            None,
+        ));
+        service
+            .open_controlled_session(entry.clone(), Some(loop_state))
             .await?;
+        if !plan.is_empty() {
+            restore_checkpoint_todos(&session_id, plan);
+        }
         Ok(Self {
             entry,
             resolver,
-            service: app.session_service,
-            control: app.session_control_plane,
+            service,
+            store,
             usage,
+            builtin_tools: None,
         })
+    }
+
+    pub async fn boundary(&self) -> anyhow::Result<ControlledTurnBoundary> {
+        let record = self
+            .store
+            .load(&self.entry.session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("controlled session unavailable"))?;
+        Ok(ControlledTurnBoundary {
+            loop_state: record.loop_state,
+            plan: checkpoint_todos(&self.entry.session_id),
+        })
+    }
+
+    pub async fn rollback(&self, boundary: ControlledTurnBoundary) -> anyhow::Result<()> {
+        if let Some(tools) = &self.builtin_tools {
+            tools.invalidate_file_reads().await;
+        }
+        self.service
+            .restore_controlled_turn(&self.entry.session_id, boundary.loop_state)
+            .await?;
+        restore_checkpoint_todos(&self.entry.session_id, boundary.plan);
+        Ok(())
+    }
+
+    pub async fn portable_context(&self) -> anyhow::Result<PortableContext> {
+        let boundary = self.boundary().await?;
+        let messages = boundary
+            .loop_state
+            .map(|state| state.messages)
+            .unwrap_or_default();
+        let context = PortableContext {
+            messages: messages
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<anyhow::Result<_>>()?,
+            plan: encode_plan(boundary.plan)?,
+        };
+        context.validate()?;
+        Ok(context)
+    }
+
+    pub fn contains_configured_credential(data: &serde_json::Value, text: &[String]) -> bool {
+        let known = CONFIGURED_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        value_contains_credential(data, &known)
+            || text
+                .iter()
+                .any(|text| known.iter().any(|secret| text.contains(secret)))
     }
 
     pub fn tool_names(&self) -> Vec<String> {
@@ -481,13 +632,25 @@ impl ControlledSession {
     }
 
     pub async fn close(&self) -> Result<(), super::SessionServiceError> {
-        self.control
+        self.service
             .force_close_session(&self.entry.session_id)
             .await?;
-        if self.resolver.tools.spec_count() != 0 {
-            restore_checkpoint_todos(&self.entry.session_id, Vec::new());
-        }
+        restore_checkpoint_todos(&self.entry.session_id, Vec::new());
         Ok(())
+    }
+}
+
+fn value_contains_credential(value: &serde_json::Value, credentials: &HashSet<String>) -> bool {
+    let contains = |text: &str| credentials.iter().any(|secret| text.contains(secret));
+    match value {
+        serde_json::Value::String(text) => contains(text),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| value_contains_credential(value, credentials)),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| contains(key) || value_contains_credential(value, credentials)),
+        _ => false,
     }
 }
 

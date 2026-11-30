@@ -34,6 +34,10 @@ impl BuiltinToolSource {
             file_read_state: Arc::new(Mutex::new(DedupStateStore::new())),
         }
     }
+
+    pub async fn invalidate_file_reads(&self) {
+        *self.file_read_state.lock().await = DedupStateStore::default();
+    }
 }
 
 impl ToolSource for BuiltinToolSource {

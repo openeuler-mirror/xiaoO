@@ -1325,6 +1325,15 @@ impl SessionSupervisor {
         Ok(lane.tool_manifest.clone())
     }
 
+    pub(crate) async fn restore_controlled_turn(&self, loop_state: Option<LoopStateSnapshot>) {
+        let mut session = self.session.lock().await;
+        session.loop_state = loop_state;
+        session.memory_snapshot = None;
+        let snapshot = session.clone();
+        drop(session);
+        self.session_store.save(snapshot).await;
+    }
+
     async fn persist_lane_state(
         &self,
         agent_id: &AgentId,

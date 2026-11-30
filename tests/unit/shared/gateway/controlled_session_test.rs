@@ -2,6 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn controlled_open_requires_a_bound_backend() {
+    use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
+
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -12,16 +14,20 @@ async fn controlled_open_requires_a_bound_backend() {
         model: "test-model".to_string(),
         api_base: Some("http://127.0.0.1:1/v1/chat/completions".to_string()),
         api_key_env: None,
-        api_key_file: Some(credential),
+        api_key_file: Some(credential.clone()),
         context_window: None,
     };
 
+    let manager = Arc::new(BackendManager::new_controlled());
+    let store = Arc::new(InMemorySessionStore::default());
     let error = ControlledSession::open_with_backend_manager(
         "unbound".to_string(),
         workspace.clone(),
         &profile,
-        Arc::new(BackendManager::new_controlled()),
+        manager.clone(),
+        store.clone(),
         Arc::new(EmptyToolRegistry::new()),
+        PortableContext::default(),
     )
     .await
     .err()
@@ -32,7 +38,44 @@ async fn controlled_open_requires_a_bound_backend() {
         Some(crate::gateway::SessionServiceError::RuntimeBuild { message })
             if message == "controlled session has no operation backend binding"
     ));
+    assert!(store.list_all().await.is_empty());
     assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 0);
+
+    let id = "failed-import";
+    ControlledSession::bind_backend(
+        &manager,
+        id,
+        Arc::new(TextOnlyBackend {
+            session_id: id.to_owned(),
+            root: BackendPath::from_raw(temp.path().to_str().unwrap()),
+        }),
+    )
+    .await;
+    assert!(manager.lease_bound_session(id).await.is_ok());
+    std::fs::remove_file(credential).unwrap();
+    let error = ControlledSession::open_with_backend_manager(
+        id.to_owned(),
+        temp.path().to_path_buf(),
+        &profile,
+        manager.clone(),
+        store.clone(),
+        Arc::new(EmptyToolRegistry::new()),
+        PortableContext {
+            plan: vec![PortableTodo {
+                id: None,
+                content: "pending work".to_owned(),
+                status: PortableTodoStatus::Pending,
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("import assembly requires an available model credential");
+    assert_eq!(error.to_string(), "model credential unavailable");
+    assert!(store.list_all().await.is_empty());
+    assert!(manager.lease_bound_session(id).await.is_err());
+    assert!(checkpoint_todos(id).is_empty());
 }
 
 struct TimesOutThenReplies {
@@ -124,6 +167,51 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
         (report.input_tokens, report.output_tokens),
         (Some(4), Some(2))
     );
+}
+
+#[tokio::test]
+async fn portable_context_uses_fresh_runtime_and_todo_identities() {
+    use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
+
+    let temp = tempfile::tempdir().unwrap();
+    let credential = temp.path().join("key");
+    std::fs::write(&credential, "test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "openai".into(),
+        model: "test-model".into(),
+        api_base: Some("http://127.0.0.1:1/v1/chat/completions".into()),
+        api_key_env: None,
+        api_key_file: Some(credential),
+        context_window: None,
+    };
+    let mut sessions = Vec::new();
+    for id in ["restored-a", "restored-b"] {
+        let session = ControlledSession::open(
+            id.into(),
+            temp.path().to_owned(),
+            &profile,
+            PortableContext {
+                messages: Vec::new(),
+                plan: vec![PortableTodo {
+                    id: Some("task".into()),
+                    content: "saved todo".into(),
+                    status: PortableTodoStatus::Pending,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let record = session.store.load(id).await.unwrap();
+        assert_eq!(record.session_id, id);
+        assert_eq!(record.conversation_id, id);
+        assert_eq!(record.loop_state.unwrap().session_id, id);
+        assert_eq!(checkpoint_todos(id)[0].content, "saved todo");
+        sessions.push(session);
+    }
+    sessions[0].close().await.unwrap();
+    assert!(checkpoint_todos("restored-a").is_empty());
+    assert_eq!(checkpoint_todos("restored-b")[0].content, "saved todo");
+    sessions[1].close().await.unwrap();
 }
 
 #[tokio::test]

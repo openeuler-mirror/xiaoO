@@ -40,6 +40,7 @@ impl Agent {
             .unwrap();
         assert_ne!(bytes, 0, "unexpected ACP EOF");
         assert!(!line.contains("isolated-test-token"));
+        assert!(!line.contains("separate-fixture-credential"));
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("non-ACP stdout: {line:?}"))
     }
 
@@ -115,7 +116,10 @@ async fn reply(socket: &mut TcpStream, model: &str, text: &str, usage: Option<Va
     if let Some(usage) = usage {
         chunk["usage"] = usage;
     }
-    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    send_sse(socket, format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+}
+
+async fn send_sse(socket: &mut TcpStream, body: String) {
     socket.write_all(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
@@ -151,6 +155,7 @@ fn spawn_agent(config: &Path, cwd: &Path, home: &Path) -> Agent {
         .env("XDG_CONFIG_HOME", home)
         .env("XIAOO_CONFIG", home.join("unexpected-default-config.toml"))
         .env("ACP_TEST_KEY", "isolated-test-token")
+        .env("ACP_TEST_OTHER_KEY", "separate-fixture-credential")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -244,7 +249,11 @@ async fn controlled_text_session_over_stdio() {
         handshake["agentCapabilities"]["_meta"][PROFILE]["mode"],
         "controlled-text"
     );
-    assert_ne!(handshake["agentCapabilities"]["loadSession"], true);
+    assert_eq!(handshake["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        handshake["agentCapabilities"]["_meta"][PROFILE]["state"]["readVersions"],
+        json!([1])
+    );
     assert_ne!(
         handshake["agentCapabilities"]["mcpCapabilities"]["http"],
         true

@@ -2,6 +2,7 @@ use super::*;
 
 struct TestClient {
     allow_terminal: bool,
+    read_only: bool,
 }
 
 #[async_trait]
@@ -16,6 +17,7 @@ impl ClientOperations for TestClient {
 
     async fn run_terminal(&self, command: ClientCommand) -> Result<ExecResult, OperationError> {
         assert!(self.allow_terminal, "unexpected terminal callback");
+        assert_eq!(command.read_only, self.read_only);
         let output = tokio::process::Command::new(command.command)
             .args(command.args)
             .current_dir(command.cwd)
@@ -56,6 +58,7 @@ async fn glob_filters_remote_listing_before_the_output_limit() {
         },
         Arc::new(TestClient {
             allow_terminal: true,
+            read_only: true,
         }),
     )
     .unwrap();
@@ -84,6 +87,36 @@ async fn glob_filters_remote_listing_before_the_output_limit() {
 }
 
 #[tokio::test]
+async fn passthrough_argv_can_change_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = ClientBackend::new(
+        "client".into(),
+        temp.path(),
+        ClientOperationCapabilities {
+            terminal: true,
+            ..Default::default()
+        },
+        Arc::new(TestClient {
+            allow_terminal: true,
+            read_only: false,
+        }),
+    )
+    .unwrap();
+    let result = OperationExec::exec(
+        &backend,
+        ExecRequest {
+            command: "touch".into(),
+            args: strings(&["created-by-argv"]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(temp.path().join("created-by-argv").is_file());
+}
+
+#[tokio::test]
 async fn incomplete_file_capabilities_issue_no_callbacks() {
     let read_only = ClientBackend::new(
         "read-only".into(),
@@ -94,6 +127,7 @@ async fn incomplete_file_capabilities_issue_no_callbacks() {
         },
         Arc::new(TestClient {
             allow_terminal: false,
+            read_only: true,
         }),
     )
     .unwrap();
@@ -115,6 +149,7 @@ async fn incomplete_file_capabilities_issue_no_callbacks() {
         },
         Arc::new(TestClient {
             allow_terminal: false,
+            read_only: true,
         }),
     )
     .unwrap();

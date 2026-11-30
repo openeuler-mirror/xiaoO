@@ -51,20 +51,7 @@ async fn scripted_model(
                     assert!(!body.contains("preview-end"));
                 }
             }
-            let chunk = json!({
-                "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "scripted",
-                "choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {
-                    "content": "Preparing client call. ",
-                    "tool_calls": [{"index": 0, "id": format!("call-{index}"), "type": "function",
-                    "function": {"name": name, "arguments": args.to_string()}}]
-                }}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
-            });
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ).as_bytes()).await.unwrap();
+            reply_with_tool(&mut socket, index, name, args).await;
         }
         if final_text {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -81,6 +68,20 @@ async fn scripted_model(
         }
     });
     (endpoint, task)
+}
+
+async fn reply_with_tool(socket: &mut TcpStream, index: usize, name: &str, args: Value) {
+    let chunk = json!({
+        "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "scripted",
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {
+            "content": "Preparing client call. ",
+            "reasoning_content": "fixture reasoning",
+            "tool_calls": [{"index": 0, "id": format!("call-{index}"), "type": "function",
+            "function": {"name": name, "arguments": args.to_string()}}]
+        }}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
+    });
+    send_sse(socket, format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
 }
 
 struct Fixture {
@@ -131,8 +132,9 @@ stdin = "none"
         fs::write(
             &config,
             format!(
-                "default_model = \"mock\"\n[delegation]\npermission = \"{permission}\"\nexclusive_writer = true\n{}context_window = 65536\n",
-                profile("mock", "scripted", endpoint, "ACP_TEST_KEY")
+                "default_model = \"mock\"\n[delegation]\npermission = \"{permission}\"\nexclusive_writer = true\n{}context_window = 65536\n{}",
+                profile("mock", "scripted", endpoint, "ACP_TEST_KEY"),
+                profile("other", "scripted", endpoint, "ACP_TEST_OTHER_KEY")
             ),
         )
         .unwrap();
@@ -232,6 +234,17 @@ stdin = "none"
             .unwrap()
             .unwrap()
             .success());
+        let mut stderr = String::new();
+        self.agent
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(!stderr.contains("isolated-test-token"));
+        assert!(!stderr.contains("separate-fixture-credential"));
     }
 }
 
@@ -565,6 +578,8 @@ async fn cancel_terminal(stage: &str, confirm_release: bool) {
             Some("terminal/create") => json!({"terminalId": "running"}),
             Some("terminal/wait_for_exit") if stage == "terminal/output" => json!({"exitCode":0}),
             Some(method) if method == stage => {
+                let export = portable_export(&mut fixture, 6).await;
+                assert_eq!(export["error"]["message"], "session is busy", "{export}");
                 started = Some(tokio::time::Instant::now());
                 fixture
                     .agent
@@ -598,6 +613,16 @@ async fn cancel_terminal(stage: &str, confirm_release: bool) {
                     })).await;
                     assert_eq!(next["error"]["message"], "operation_result_unknown");
                 }
+                let export = portable_export(&mut fixture, 7).await;
+                assert_eq!(
+                    export["error"]["message"],
+                    if confirm_release {
+                        "workspace changed during an incomplete prompt"
+                    } else {
+                        "operation_result_unknown"
+                    },
+                    "{export}"
+                );
                 break;
             }
             _ => panic!("unexpected callback: {message}"),
@@ -608,4 +633,552 @@ async fn cancel_terminal(stage: &str, confirm_release: bool) {
     assert!(started.unwrap().elapsed() < Duration::from_secs(5));
     model.await.unwrap();
     fixture.close().await;
+}
+
+async fn state_updates(agent: &mut Agent, id: u32, method: &str, params: Value) -> Vec<Value> {
+    let session = params["sessionId"].clone();
+    agent.send(Some(id), method, params).await;
+    let mut updates = Vec::new();
+    loop {
+        let message = agent.next().await;
+        if message.get("method").is_none() {
+            assert_eq!(message["id"], id);
+            assert!(message.get("result").is_some(), "{message}");
+            return updates;
+        }
+        assert_eq!(message["method"], "session/update");
+        assert!(message.get("id").is_none(), "unexpected reverse request");
+        assert_eq!(message["params"]["sessionId"], session);
+        updates.push(message["params"]["update"].clone());
+    }
+}
+
+async fn portable_export(branch: &mut Fixture, id: u32) -> Value {
+    branch
+        .agent
+        .request(
+            id,
+            "_org.openeuler.xiaoo/session/export",
+            json!({"sessionId": branch.session}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn oversized_replay_plan_does_not_commit_the_prompt() {
+    let todos = (0..257)
+        .map(|index| json!({"content": format!("item {index}"), "status": "completed"}))
+        .collect::<Vec<_>>();
+    let (endpoint, model) = scripted_model(
+        IN_MEMORY_TOOLS,
+        vec![("todo_write", json!({"todos": todos}), None)],
+        true,
+    )
+    .await;
+    let mut fixture = Fixture::start(&endpoint, "preauthorized", json!({})).await;
+    let boundary = portable_export(&mut fixture, 3).await;
+    assert!(boundary.get("result").is_some(), "{boundary}");
+    fixture.prompt(4).await;
+    loop {
+        let message = fixture.agent.next().await;
+        if message.get("method").is_none() {
+            assert_eq!(message["id"], 4);
+            assert_eq!(
+                message["error"]["message"], "invalid replay plan",
+                "{message}"
+            );
+            break;
+        }
+        assert_eq!(message["method"], "session/update", "{message}");
+    }
+    assert_eq!(portable_export(&mut fixture, 3).await, boundary);
+    // Validation may cancel before the follow-up completion is requested.
+    model.abort();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn failed_read_turn_restores_the_boundary_and_allows_rereading() {
+    const FILE_BODY: &str = "client file body";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            reply_with_tool(
+                &mut socket,
+                turn,
+                "file_read",
+                json!({"file_path": "sample.txt"}),
+            )
+            .await;
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let result = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rfind(|message| message["role"] == "tool")
+                .unwrap();
+            let output: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(output["type"], "text", "{result}");
+            assert!(
+                output["content"].as_str().unwrap().contains(FILE_BODY),
+                "{result}"
+            );
+            if turn == 0 {
+                socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await.unwrap();
+            } else {
+                reply(&mut socket, "scripted", "done", None).await;
+            }
+        }
+    });
+    let mut fixture = Fixture::start(&endpoint, "preauthorized", capabilities()).await;
+    let boundary = portable_export(&mut fixture, 3).await;
+    assert!(boundary.get("result").is_some(), "{boundary}");
+    for id in [4, 5] {
+        fixture.prompt(id).await;
+        let mut reads = 0;
+        loop {
+            let message = fixture.agent.next().await;
+            let result = match message["method"].as_str() {
+                Some("session/update") => continue,
+                Some("terminal/create") => json!({"terminalId":"stat"}),
+                Some("terminal/wait_for_exit") => json!({"exitCode":0}),
+                Some("terminal/output") => json!({
+                    "output": format!("81a4 {} 1 1970-01-01 00:00:01.000000000 +0000\n", FILE_BODY.len()),
+                    "truncated":false
+                }),
+                Some("terminal/release") => json!({}),
+                Some("fs/read_text_file") => {
+                    reads += 1;
+                    assert_eq!(
+                        fixture.translate(&message["params"]["path"]),
+                        fixture.client.join("sample.txt")
+                    );
+                    json!({"content":FILE_BODY})
+                }
+                None => {
+                    assert_eq!(message["id"], id);
+                    if id == 4 {
+                        assert_eq!(message["error"]["message"], "prompt failed", "{message}");
+                        assert_eq!(portable_export(&mut fixture, 3).await, boundary);
+                    } else {
+                        assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+                    }
+                    break;
+                }
+                _ => panic!("unexpected callback: {message}"),
+            };
+            fixture.answer(&message, result).await;
+        }
+        assert_eq!(reads, 1);
+    }
+    model.await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn failed_search_turn_preserves_the_export_boundary() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        reply_with_tool(
+            &mut socket,
+            0,
+            "grep",
+            json!({"pattern": "sample", "output_mode": "content"}),
+        )
+        .await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let mut fixture = Fixture::start(&endpoint, "preauthorized", capabilities()).await;
+    let boundary = portable_export(&mut fixture, 3).await;
+    assert!(boundary.get("result").is_some(), "{boundary}");
+    fixture.prompt(4).await;
+    let mut commands = Vec::new();
+    loop {
+        let message = fixture.agent.next().await;
+        let params = &message["params"];
+        let result = match message["method"].as_str() {
+            Some("session/update") => continue,
+            Some("terminal/create") => {
+                let command = params["command"].as_str().unwrap();
+                commands.push(command.to_owned());
+                json!({"terminalId": command})
+            }
+            Some("terminal/wait_for_exit") => {
+                let code = match params["terminalId"].as_str() {
+                    Some("bash") => 127,
+                    Some("grep") => 1,
+                    _ => panic!("unexpected command: {message}"),
+                };
+                json!({"exitCode": code})
+            }
+            Some("terminal/output") => json!({"output": "", "truncated": false}),
+            Some("terminal/release") => json!({}),
+            None => {
+                assert_eq!(message["id"], 4);
+                assert_eq!(message["error"]["message"], "prompt failed", "{message}");
+                break;
+            }
+            _ => panic!("unexpected callback: {message}"),
+        };
+        fixture.answer(&message, result).await;
+    }
+    assert_eq!(commands, ["bash", "grep"]);
+    let exported = portable_export(&mut fixture, 5).await;
+    assert_eq!(exported["result"], boundary["result"], "{exported}");
+    model.await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn portable_state_restores_tool_history_in_independent_processes() {
+    const FIRST_FRAGMENT: &str = "A reply long enough to stream separately. separate-";
+    let (endpoint, original_model) = scripted_model(
+        IN_MEMORY_TOOLS,
+        vec![("todo_write", json!({"todos":[{"content":"original task","status":"completed","activeForm":"Finishing"}]}), None)],
+        true,
+    ).await;
+    let logical = tempfile::tempdir().unwrap();
+    let cwd = logical.path();
+    let aliased_cwd = cwd.join("unused/..");
+    let mut original = Fixture::start(&endpoint, "ask", json!({})).await;
+    let original_id = original
+        .agent
+        .request(
+            4,
+            "session/new",
+            json!({"cwd": aliased_cwd, "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .clone();
+    original.session = original_id.clone();
+    let observed = state_updates(
+        &mut original.agent,
+        5,
+        "session/prompt",
+        json!({
+            "sessionId": original_id, "prompt": [{"type":"text", "text":"original prompt"}]
+        }),
+    )
+    .await;
+    assert!(observed
+        .iter()
+        .any(|event| event["sessionUpdate"] == "plan"));
+    let loaded = state_updates(
+        &mut original.agent,
+        12,
+        "session/load",
+        json!({"sessionId": original_id, "cwd": cwd, "mcpServers": []}),
+    )
+    .await;
+    assert_eq!(&loaded[1..], observed);
+    let exported = portable_export(&mut original, 6).await;
+    let saved = &exported["result"]["state"];
+    assert_eq!(saved["format"], "xiaoo-acp-conversation");
+    assert_eq!(saved["version"], 1);
+    assert!(!saved.to_string().contains(original_id.as_str().unwrap()));
+    assert!(!saved.to_string().contains("ACP_TEST_KEY"));
+    assert!(saved["messages"].as_array().unwrap().iter().any(|message| {
+        message["reasoning_content"] == "fixture reasoning"
+            && message["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["type"] == "tool_use")
+    }));
+    original_model.await.unwrap();
+    original.close().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        let mut histories = Vec::new();
+        for user in ["branch-a-only", "branch-b-only", "Check replay."] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let mut messages = request["messages"].as_array().unwrap().clone();
+            let prompt = messages.pop().unwrap();
+            assert_eq!(prompt["role"], "user");
+            assert_eq!(prompt["content"], user);
+            histories.push(messages);
+            if user == "Check replay." {
+                let mut body = String::new();
+                for (content, finish_reason) in [
+                    (FIRST_FRAGMENT, Value::Null),
+                    ("fixture-credential", json!("stop")),
+                ] {
+                    let chunk = json!({
+                        "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "scripted",
+                        "choices": [{"index": 0, "finish_reason": finish_reason,
+                            "delta": {"content": content}}]
+                    });
+                    body.push_str(&format!("data: {chunk}\n\n"));
+                }
+                body.push_str("data: [DONE]\n\n");
+                send_sse(&mut socket, body).await;
+            } else {
+                reply(&mut socket, "scripted", "continued", None).await;
+            }
+        }
+        histories
+    });
+
+    let mut branches = Vec::new();
+    for marker in ["branch-a-only", "branch-b-only"] {
+        let mut branch = Fixture::start(&endpoint, "ask", json!({})).await;
+        let old = branch
+            .agent
+            .request(
+                4,
+                "session/load",
+                json!({"sessionId": original_id, "cwd": cwd, "mcpServers": []}),
+            )
+            .await;
+        assert!(old.get("error").is_some());
+        if branches.is_empty() {
+            let mut unknown = saved.clone();
+            unknown["version"] = json!(999);
+            let rejected = branch
+                .agent
+                .request(
+                    5,
+                    "_org.openeuler.xiaoo/session/import",
+                    json!({
+                        "state": unknown, "cwd": cwd, "mcpServers": []
+                    }),
+                )
+                .await;
+            assert!(rejected.get("error").is_some());
+
+            let mut multi_text = saved.clone();
+            let messages = multi_text["messages"].as_array_mut().unwrap();
+            let user = messages
+                .iter_mut()
+                .find(|message| message["role"] == "user")
+                .unwrap();
+            user["blocks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"text", "text":"second text"}));
+            let mut multi_result = saved.clone();
+            let messages = multi_result["messages"].as_array_mut().unwrap();
+            let tool = messages
+                .iter()
+                .position(|message| message["role"] == "tool")
+                .unwrap();
+            let call = &mut messages[tool - 1]["blocks"].as_array_mut().unwrap();
+            let mut extra_call = call
+                .iter()
+                .find(|block| block["type"] == "tool_use")
+                .unwrap()
+                .clone();
+            extra_call["call_id"] = json!("extra-call");
+            call.push(extra_call);
+            let results = messages[tool]["blocks"].as_array_mut().unwrap();
+            let mut extra_result = results[0].clone();
+            extra_result["call_id"] = json!("extra-call");
+            extra_result["output"] = json!("second result");
+            results.push(extra_result);
+            for unsupported in [multi_text, multi_result] {
+                let rejected = branch
+                    .agent
+                    .request(
+                        13,
+                        "_org.openeuler.xiaoo/session/import",
+                        json!({"state": unsupported, "cwd": cwd, "mcpServers": []}),
+                    )
+                    .await;
+                assert_eq!(
+                    rejected["error"]["message"], "invalid portable context",
+                    "{rejected}"
+                );
+            }
+        }
+        let imported = branch
+            .agent
+            .request(
+                6,
+                "_org.openeuler.xiaoo/session/import",
+                json!({
+                    "state": saved, "cwd": aliased_cwd, "mcpServers": []
+                }),
+            )
+            .await;
+        branch.session = imported["result"]["sessionId"].clone();
+        assert!(branch.session.is_string(), "{imported}");
+        assert_ne!(branch.session, original_id);
+        let replay = state_updates(
+            &mut branch.agent,
+            7,
+            "session/load",
+            json!({
+                "sessionId": branch.session, "cwd": cwd, "mcpServers": []
+            }),
+        )
+        .await;
+        assert_eq!(replay[0]["sessionUpdate"], "user_message_chunk");
+        assert_eq!(replay[0]["content"]["text"], "original prompt");
+        assert_eq!(&replay[1..], observed);
+
+        state_updates(
+            &mut branch.agent,
+            8,
+            "session/prompt",
+            json!({
+                "sessionId": branch.session, "prompt": [{"type":"text", "text":marker}]
+            }),
+        )
+        .await;
+        let continued = portable_export(&mut branch, 9).await["result"]["state"].to_string();
+        assert!(continued.contains(marker));
+        if marker == "branch-b-only" {
+            assert!(!continued.contains("branch-a-only"));
+        }
+        branches.push(branch);
+    }
+    let second = branches.pop().unwrap();
+    let mut first = branches.pop().unwrap();
+    assert_ne!(first.session, second.session);
+
+    let other = first
+        .agent
+        .request(
+            14,
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": [], "_meta": {PROFILE: {"modelProfile": "other"}}}),
+        )
+        .await;
+    assert!(other["result"]["sessionId"].is_string(), "{other}");
+    let closed = first
+        .agent
+        .request(
+            15,
+            "session/close",
+            json!({"sessionId": other["result"]["sessionId"]}),
+        )
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    let fragments = state_updates(
+        &mut first.agent,
+        10,
+        "session/prompt",
+        json!({
+            "sessionId": first.session, "prompt": [{"type":"text", "text":"Check replay."}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        fragments
+            .iter()
+            .filter_map(|event| {
+                (event["sessionUpdate"] == "agent_message_chunk")
+                    .then(|| event["content"]["text"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>(),
+        [FIRST_FRAGMENT, "fixture-credential"]
+    );
+    let replay = first
+        .agent
+        .request(
+            16,
+            "session/load",
+            json!({"sessionId": first.session, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(
+        replay["error"]["message"], "history contains a configured credential",
+        "{replay}"
+    );
+    for (id, history) in [
+        (
+            17,
+            json!([
+                {"type":"user", "text":"original prompt"},
+                {"type":"thought", "text":"separate-"},
+                {"type":"assistant", "text":"unrelated answer"},
+                {"type":"thought", "text":"fixture-credential"}
+            ]),
+        ),
+        (
+            18,
+            json!([
+                {"type":"user", "text":"separate-"},
+                {"type":"user", "text":"fixture-credential"}
+            ]),
+        ),
+    ] {
+        let mut history_only = saved.clone();
+        history_only["history"] = history;
+        let imported = first
+            .agent
+            .request(
+                id,
+                "_org.openeuler.xiaoo/session/import",
+                json!({"state": history_only, "cwd": cwd, "mcpServers": []}),
+            )
+            .await;
+        assert_eq!(
+            imported["error"]["message"], "portable state contains a configured credential",
+            "{imported}"
+        );
+    }
+    let rejected = portable_export(&mut first, 11).await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "conversation contains a configured credential"
+    );
+    first.close().await;
+    second.close().await;
+
+    let histories = model.await.unwrap();
+    assert_eq!(histories[0], histories[1]);
+    let call = histories[0]
+        .iter()
+        .find_map(|message| {
+            message["tool_calls"]
+                .as_array()
+                .and_then(|calls| calls.first())
+        })
+        .unwrap();
+    assert_eq!(call["function"]["name"], "todo_write");
+    assert!(histories[0]
+        .iter()
+        .any(|message| { message["role"] == "user" && message["content"] == "original prompt" }));
+    let result = histories[0]
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert_eq!(result["tool_call_id"], call["id"]);
+    let saved_result = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert_eq!(result["content"], saved_result["blocks"][0]["output"]);
 }

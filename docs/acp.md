@@ -49,6 +49,7 @@ returned `protocolVersion: 1`. Agent capabilities advertise the
 | Method | Behavior |
 | --- | --- |
 | `session/new` | Requires an absolute `cwd` and an empty `mcpServers` array. Use `_meta["org.openeuler.xiaoo/acp"].modelProfile` to select an initial profile. |
+| `session/load` | Replays the history of an idle session on the same connection. Supply its current ID, the same logical `cwd`, and an empty `mcpServers` array. |
 | `session/set_config_option` | Set the `model` option to a configured profile ID while the session is idle. Subsequent turns keep the history and use the selected model. |
 | `session/prompt` | Accepts text and resource links as context. Resource links contribute their name and URI as text. Agent text and reasoning deltas are sent through `session/update` before the final response. One prompt may be active per session. |
 | `session/cancel` | Cancels the current prompt for the given session. A cancelled prompt finishes with `stopReason: "cancelled"`. |
@@ -60,7 +61,7 @@ updates.
 
 Both profiles reject nonempty MCP server lists, including the stdio MCP
 configuration that general ACP v1 agents support. Custom system prompts, extra
-workspace roots, and persistent session loading are unsupported.
+workspace roots, and loading an old ID after process exit are unsupported.
 
 Prompt responses carry `_meta["org.openeuler.xiaoo/usage"]` with `version: 1`,
 `inputTokens`, `outputTokens` and `status`. Counts are the provider-reported
@@ -130,6 +131,54 @@ confirm cleanup or the result of a dispatched mutation, the prompt returns
 `operation_result_unknown` and the session rejects further prompts. The
 client must reconcile its workspace and release resources for the disconnected
 session, including any terminal for which the create response was lost.
+
+## Portable conversation state
+
+The `state` object in `agentCapabilities._meta["org.openeuler.xiaoo/acp"]`
+advertises the current format, write version, and `readVersions`. Save the
+returned state as UTF-8 JSON under client control.
+
+| Method | Parameters and result |
+| --- | --- |
+| `_org.openeuler.xiaoo/session/export` | Accepts `{ "sessionId": "..." }` and returns `{ "state": { ... } }` at a completed turn boundary. The session must be idle. |
+| `_org.openeuler.xiaoo/session/import` | Accepts `{ "state": { ... }, "cwd": "/logical/root", "mcpServers": [] }`. Optional `modelProfile` selects a configured override. Returns a fresh `sessionId` and `configOptions`. The new session is ready for prompts. |
+| `session/load` | Sends ordered `session/update` history before returning `configOptions`. It preserves the session ID. Historical tool events and plans are display data and trigger no callbacks or model requests. |
+
+Version 1 uses `format: "xiaoo-acp-conversation"` and `version: 1`.
+
+| State field | Contents |
+| --- | --- |
+| `modelProfile` | Logical model profile ID approved by the launcher. Both the saved ID and any override must be configured. The launcher resolves the selected provider and credentials anew. |
+| `messages` | Model context in order. Each message has a `role` (`user`, `assistant`, or `tool`), `blocks`, and optional assistant `reasoning_content`. User and assistant messages support at most one `text` block. An assistant message may have multiple `tool_use` blocks. Each tool message carries one `tool_result` block. Tool blocks carry `call_id` and `tool_name`, plus `input` for calls or `output` and `is_error` for results. A tool result must match a preceding call. |
+| `plan` | Current todo entries with `content`, `status` (`pending`, `in_progress`, or `completed`), and optional `id`. |
+| `history` | Ordered display events of type `user`, `assistant`, `thought`, `tool_call`, `tool_status`, or `plan`. Display history survives model context compaction. |
+
+The state limit is 2 MiB of JSON. The replay history has a separate limit of
+512 KiB and 8,192 events. Current and historical plans support up to 256 entries
+each. A prompt with invalid or oversized replay history returns an error. Save
+the state at a complete boundary and start a new session if more history is
+needed. Unsupported versions and unpaired calls are rejected.
+
+Provider settings and credentials, workspace roots, runtime identities,
+handles, permissions, and caches are excluded. Export, import, and history
+replay reject content containing model credentials known to the agent process,
+including credentials split across streamed history chunks. Treat all saved
+state as sensitive conversation content.
+
+To save a recoverable session, freeze workspace writes before export. Keep
+the workspace frozen and send no new prompts from export until the matching
+workspace snapshot is complete. Restore that snapshot into a distinct
+workspace for each import and present the same logical `cwd` to the agent.
+The agent compares logical roots after lexical normalization. The client maps
+that logical root to each restored workspace. History paths
+retain their original spelling. Each import starts with new runtime and todo
+identities and uses the capabilities and permissions of its own connection.
+
+If a cancelled or failed turn had no workspace side effects, export can still
+return the previous completed boundary. If the turn changed the workspace or
+its outcome is unknown, use the last saved state and its matching workspace
+snapshot for a new import. See [Runtime checkpoints](runtime_checkpoint.md)
+for the application-managed checkpoint APIs.
 
 ## Build identity
 
