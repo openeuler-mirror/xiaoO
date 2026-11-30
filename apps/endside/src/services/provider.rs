@@ -94,9 +94,8 @@ pub fn persist_active_provider_selection(
     api_key_env: Option<String>,
     api_base: &str,
 ) -> PersistOutcome {
-    // Hold the config lock across load→mutate→save; the save then goes
-    // through `save_to_locked` (a nested `flock` would self-deadlock),
-    // falling back to `save_to` when the lock is unavailable.
+    // Hold the config lock across load→mutate→save; a nested `flock`
+    // would self-deadlock.
     let config_lock = match xiaoo_shared::config_lock::ConfigFileLock::acquire(&state.config_path) {
         Ok(lock) => Some(lock),
         Err(error) => {
@@ -107,11 +106,11 @@ pub fn persist_active_provider_selection(
             None
         }
     };
-    let mut cfg = if !state.config_path.exists() {
-        Config::default()
+    let (mut cfg, original_content) = if !state.config_path.exists() {
+        (Config::default(), String::new())
     } else {
-        match Config::load_from(&state.config_path) {
-            Ok(cfg) => cfg,
+        match Config::load_from_with_content(&state.config_path) {
+            Ok(loaded) => loaded,
             Err(error) => {
                 // A broken file must not be rewritten from the default.
                 tracing::warn!(
@@ -137,6 +136,7 @@ pub fn persist_active_provider_selection(
         mirror_llm_to_runtime(state, &cfg.llm);
         return PersistOutcome::runtime_only(true);
     }
+    let before_llm = cfg.llm.clone();
     cfg.llm
         .apply_active_selection(provider, model, api_key_env.clone(), api_base);
     if let Err(error) = LlmModelEntry::validate_entries(&cfg.llm.models) {
@@ -145,9 +145,9 @@ pub fn persist_active_provider_selection(
         return PersistOutcome::runtime_only(already_active);
     }
     let save_result = if config_lock.is_some() {
-        cfg.save_to_locked(&state.config_path)
+        cfg.save_selection_to_locked(&state.config_path, &original_content, &before_llm)
     } else {
-        cfg.save_to(&state.config_path)
+        cfg.save_selection_to(&state.config_path, &original_content, &before_llm)
     };
     let persisted = match save_result {
         Ok(content) => {
