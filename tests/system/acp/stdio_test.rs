@@ -75,7 +75,14 @@ impl Agent {
 }
 
 async fn read_request(socket: &mut TcpStream) -> Value {
+    read_request_with_path(socket).await.1
+}
+
+async fn read_request_with_path(socket: &mut TcpStream) -> (String, Value) {
     let mut reader = BufReader::new(socket);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).await.unwrap();
+    let path = request_line.split_whitespace().nth(1).unwrap().to_owned();
     let mut size = None;
     let mut authorization = None;
     loop {
@@ -96,7 +103,7 @@ async fn read_request(socket: &mut TcpStream) -> Value {
     assert_eq!(authorization.as_deref(), Some("Bearer isolated-test-token"));
     let mut body = vec![0; size.expect("HTTP request length")];
     reader.read_exact(&mut body).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    (path, serde_json::from_slice(&body).unwrap())
 }
 
 async fn receive_request(socket: &mut TcpStream) -> Value {
@@ -252,7 +259,7 @@ async fn controlled_text_session_over_stdio() {
     assert_eq!(handshake["agentCapabilities"]["loadSession"], true);
     assert_eq!(
         handshake["agentCapabilities"]["_meta"][PROFILE]["state"]["readVersions"],
-        json!([1])
+        json!([1, 2])
     );
     assert_ne!(
         handshake["agentCapabilities"]["mcpCapabilities"]["http"],

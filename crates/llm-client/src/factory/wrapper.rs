@@ -33,6 +33,7 @@ pub struct LlmProviderWrapper {
     protocol: Option<ProtocolFamily>,
     output_limit: Option<usize>,
     completion_cancel: Option<CancellationToken>,
+    responses: Option<crate::providers::responses::ResponsesState>,
 }
 
 /// Retry-budget profile for a non-streaming completion.
@@ -69,6 +70,7 @@ impl LlmProviderWrapper {
             protocol: None,
             output_limit: None,
             completion_cancel: None,
+            responses: None,
         }
     }
 
@@ -85,6 +87,18 @@ impl LlmProviderWrapper {
         self
     }
 
+    pub(super) fn with_responses_state(
+        mut self,
+        state: Option<crate::providers::responses::ResponsesState>,
+    ) -> Self {
+        self.responses = state;
+        self
+    }
+
+    pub fn responses_state(&self) -> Option<crate::providers::responses::ResponsesState> {
+        self.responses.clone()
+    }
+
     /// Rebind a configured provider to another agent, keeping its trace redaction.
     pub fn for_agent(&self, agent_id: String) -> Self {
         Self {
@@ -95,6 +109,7 @@ impl LlmProviderWrapper {
             protocol: self.protocol,
             output_limit: self.output_limit,
             completion_cancel: self.completion_cancel.clone(),
+            responses: self.responses.clone(),
         }
     }
 

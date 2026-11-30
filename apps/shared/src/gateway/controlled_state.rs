@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use agent_types::llm::{ChatMessage, ContentBlock, MessageRole};
+pub use llm_client::ResponsesContinuation;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tool::CheckpointTodoItem;
@@ -62,6 +63,7 @@ pub enum PortableTodoStatus {
 pub struct PortableContext {
     pub messages: Vec<PortableMessage>,
     pub plan: Vec<PortableTodo>,
+    pub responses: Option<ResponsesContinuation>,
 }
 
 impl PortableContext {
@@ -132,6 +134,15 @@ impl PortableContext {
             self.plan.iter().all(|todo| !todo.content.trim().is_empty()),
             "empty plan entry"
         );
+        if let Some(responses) = &self.responses {
+            let messages: Vec<_> = self
+                .messages
+                .iter()
+                .cloned()
+                .map(ChatMessage::from)
+                .collect();
+            responses.validate(&messages)?;
+        }
         Ok(())
     }
 }

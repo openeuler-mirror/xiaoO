@@ -217,7 +217,7 @@ pub async fn resolve_model_context_length(
 
 pub fn create_model_catalog(config: &ResolvedConfig) -> Result<Box<dyn ModelCatalog>, LlmError> {
     match config.protocol {
-        ProtocolFamily::OpenAiCompatible => {
+        ProtocolFamily::OpenAiCompatible | ProtocolFamily::OpenAiResponses => {
             let api_key = config.api_key.clone().unwrap_or_default();
             Ok(Box::new(OpenAiFamilyModelCatalog::new(
                 api_key,

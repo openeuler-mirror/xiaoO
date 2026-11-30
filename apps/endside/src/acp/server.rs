@@ -34,7 +34,7 @@ use super::{
     delegation::{Delegation, DelegationOutcome},
     state::{
         Conversation, EncodeError, ExportRequest, History, HistoryEvent, ImportRequest,
-        STATE_FORMAT, STATE_VERSION,
+        RESPONSES_STATE_VERSION, STATE_FORMAT, STATE_VERSION,
     },
     Config,
 };
@@ -118,10 +118,15 @@ impl Server {
             .session_capabilities(
                 acp::SessionCapabilities::new().close(acp::SessionCloseCapabilities::new()),
             )
-            .meta(meta(PROFILE_META, json!({
-                "mode": mode, "version": 1,
-                "state": {"format": STATE_FORMAT, "version": STATE_VERSION, "readVersions": [STATE_VERSION]},
-            })));
+            .meta(meta(
+                PROFILE_META,
+                json!({
+                    "mode": mode, "version": 1,
+                    "state": {"format": STATE_FORMAT, "version": STATE_VERSION,
+                        "readVersions": [STATE_VERSION, RESPONSES_STATE_VERSION],
+                        "writeVersions": [STATE_VERSION, RESPONSES_STATE_VERSION]},
+                }),
+            ));
         Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(capabilities)
             .agent_info(acp::Implementation::new("xiaoo", VERSION))
@@ -219,6 +224,7 @@ impl Server {
         let context = PortableContext {
             messages: state.messages,
             plan: state.plan,
+            responses: state.responses,
         };
         context
             .validate()
@@ -285,14 +291,16 @@ impl Server {
                 None,
             )
         };
-        let runtime = runtime
-            .map_err(|_| Error::new(-32000, "session model or runtime could not be initialized"))?;
         if imported.is_some_and(|state| {
             ControlledSession::contains_configured_credential(state, &history.logical_messages())
         }) {
-            let _ = runtime.close().await;
+            if let Ok(runtime) = runtime {
+                let _ = runtime.close().await;
+            }
             return Err(invalid("portable state contains a configured credential"));
         }
+        let runtime = runtime
+            .map_err(|_| Error::new(-32000, "session model or runtime could not be initialized"))?;
         let id = session_id;
         self.sessions.lock().await.insert(
             id.clone(),

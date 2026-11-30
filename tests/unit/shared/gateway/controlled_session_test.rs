@@ -192,6 +192,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
             &profile,
             PortableContext {
                 messages: Vec::new(),
+                responses: None,
                 plan: vec![PortableTodo {
                     id: Some("task".into()),
                     content: "saved todo".into(),

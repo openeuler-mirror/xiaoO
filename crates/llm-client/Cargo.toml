@@ -23,6 +23,8 @@ tracing.workspace = true
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 regex = "1"
 chrono = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
 dirs = "5"
 rand.workspace = true
 

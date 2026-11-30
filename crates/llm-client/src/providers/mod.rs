@@ -2,6 +2,7 @@ pub(crate) mod anthropic;
 mod gemini;
 mod ollama;
 mod openai_family;
+pub(crate) mod responses;
 mod stream_utf8;
 mod zhipu;
 
