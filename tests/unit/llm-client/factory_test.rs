@@ -1397,6 +1397,85 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn native_stream_retries_missing_terminal_frame_only_before_output() {
+        use serde_json::json;
+
+        let prefix = "published prefix";
+        for (delta, expected_text, expected_reasoning, retry) in [
+            (json!({"content":prefix}), prefix, "", false),
+            (json!({"reasoning_content":prefix}), "", prefix, false),
+            (json!({"role":"assistant"}), "complete", "", true),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let chunk = json!({
+                "id":"stream-test", "object":"chat.completion.chunk", "created":0,
+                "model":"test", "choices":[{"index":0,"delta":delta,"finish_reason":null}]
+            });
+            let interrupted = server
+                .mock("POST", "/chat/completions")
+                .with_header("content-type", "text/event-stream")
+                .with_body(format!("data: {chunk}\n\n"))
+                .expect(1)
+                .create_async()
+                .await;
+            let complete = json!({
+                "id":"stream-test", "object":"chat.completion.chunk", "created":0,
+                "model":"test", "choices":[{"index":0,"delta":{"content":"complete"},"finish_reason":"stop"}]
+            });
+            let replay = server
+                .mock("POST", "/chat/completions")
+                .with_header("content-type", "text/event-stream")
+                .with_body(format!("data: {complete}\n\ndata: [DONE]\n\n"))
+                .expect(usize::from(retry))
+                .create_async()
+                .await;
+            let provider = super::create_llm_provider(
+                &super::LlmProviderConfig::new("openai-compatible", "test")
+                    .with_api_key("test")
+                    .with_api_base(format!("{}/chat/completions", server.url())),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(provider.request_policy().is_none());
+
+            let published = Mutex::new((String::new(), String::new()));
+            let resets = AtomicUsize::new(0);
+            let result = provider
+                .complete_stream(&make_request("hi"), &|chunk| {
+                    if chunk.reset {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut published = published.lock().unwrap();
+                    published
+                        .0
+                        .push_str(chunk.delta_text.as_deref().unwrap_or_default());
+                    published
+                        .1
+                        .push_str(chunk.delta_reasoning.as_deref().unwrap_or_default());
+                })
+                .await;
+
+            interrupted.assert_async().await;
+            replay.assert_async().await;
+            if retry {
+                assert_eq!(result.unwrap().message.text.as_deref(), Some("complete"));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LlmError::ParseError(message))
+                        if message == "stream ended without a finish reason or [DONE]"
+                ));
+            }
+            assert_eq!(
+                published.into_inner().unwrap(),
+                (expected_text.to_owned(), expected_reasoning.to_owned())
+            );
+            assert_eq!(resets.load(Ordering::SeqCst), usize::from(retry));
+        }
+    }
+
+    #[tokio::test]
     async fn custom_headers_survive_url_fallback_and_retry_in_both_call_styles() {
         const SECRET: &str = "request-header-value-trace-test";
         for stream in [false, true] {

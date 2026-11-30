@@ -365,8 +365,12 @@ impl OpenAiFamilyProvider {
 
         decoder.finish(&mut buffer);
         if !saw_done && final_finish_reason.is_none() {
-            return Err(LlmError::StreamError {
-                message: "stream ended without a finish reason or [DONE]".into(),
+            let message = "stream ended without a finish reason or [DONE]".into();
+            return Err(if full_text.is_empty() && full_reasoning.is_empty() {
+                LlmError::StreamError { message }
+            } else {
+                // A retry could append a different completion to the emitted prefix.
+                LlmError::ParseError(message)
             });
         }
 
