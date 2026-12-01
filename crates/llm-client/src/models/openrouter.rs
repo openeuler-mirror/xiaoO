@@ -89,9 +89,9 @@ impl OpenRouterCatalog {
     /// 显式指定 URL 与缓存路径（测试注入用；`cache_path = None` 关闭磁盘缓存）。
     pub(crate) fn with_url_and_cache(url: String, cache_path: Option<PathBuf>) -> Self {
         Self {
+            http: super::model_catalog_http_client(&url, FETCH_TIMEOUT),
             url,
             cache_path,
-            http: super::model_catalog_http_client(FETCH_TIMEOUT),
             memory: RwLock::new(None),
         }
     }

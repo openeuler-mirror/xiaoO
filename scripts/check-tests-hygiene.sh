@@ -117,6 +117,7 @@ fi
 
 # ---- 白名单 -------------------------------------------------------------------
 SEAM_WHITELIST=(
+    "crates/llm-client/src/http.rs:loopback_test_client_builder"
     "apps/shared/src/gateway/memory_automation.rs:lock_wait_timeout"
 )
 MULTI_DECL_WHITELIST=(

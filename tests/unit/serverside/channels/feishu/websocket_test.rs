@@ -245,8 +245,13 @@ async fn receives_and_acknowledges_long_connection_event() {
         })
     });
 
-    let service = FeishuWebsocketService::new(websocket_config(base_url, env_name.clone()))
+    let mut service = FeishuWebsocketService::new(websocket_config(base_url, env_name.clone()))
         .expect("service should build");
+    service.http_client = reqwest::Client::builder()
+        .timeout(super::ENDPOINT_REQUEST_TIMEOUT)
+        .no_proxy()
+        .build()
+        .unwrap();
     let worker = tokio::spawn(async move {
         service.run_forever(handler).await;
     });

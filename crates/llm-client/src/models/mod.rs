@@ -303,8 +303,8 @@ fn key_looks_like_context_length(key: &str) -> bool {
 /// HTTP/1.1 由 [`crate::http::with_forced_http1`] 决定，均与 chat provider
 /// 同源：若这里各自用严格的 `reqwest::Client::builder()`，自签名网关下
 /// 会出现 chat 能用、目录拉取却在握手阶段失败——表现为"列表一直是内置列表"。
-pub(crate) fn model_catalog_http_client(timeout: Duration) -> reqwest::Client {
-    crate::http::with_forced_http1(reqwest::Client::builder())
+pub(crate) fn model_catalog_http_client(api_base: &str, timeout: Duration) -> reqwest::Client {
+    crate::http::client_builder(api_base)
         .timeout(timeout)
         .danger_accept_invalid_certs(crate::http::tls_verification_disabled())
         .build()

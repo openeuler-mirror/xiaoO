@@ -60,6 +60,20 @@ pub(crate) fn with_forced_http1(builder: reqwest::ClientBuilder) -> reqwest::Cli
     }
 }
 
+pub(crate) fn client_builder(endpoint: &str) -> reqwest::ClientBuilder {
+    with_forced_http1(loopback_test_client_builder(endpoint))
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn loopback_test_client_builder(_endpoint: &str) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn loopback_test_client_builder(endpoint: &str) -> reqwest::ClientBuilder {
+    tests::loopback_client_builder(endpoint)
+}
+
 /// `reqwest::Client::builder()` 构造失败时的统一出口：先记日志，再带着原因 panic。
 ///
 /// 这里没有降级可做——`reqwest::Client::new()` 内部就是
@@ -80,6 +94,9 @@ pub fn client_build_failed(error: reqwest::Error) -> reqwest::Client {
     panic!("failed to build an HTTP client: {error:?}")
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
+pub use tests::direct_loopback_http;
+
+#[cfg(any(test, feature = "test-support"))]
 #[path = "../../../tests/unit/llm-client/http_test.rs"]
 mod tests;
