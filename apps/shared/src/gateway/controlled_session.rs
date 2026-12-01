@@ -328,8 +328,31 @@ struct ControlledResolver {
     model: RwLock<ResolvedModel>,
     cwd: PathBuf,
     tools: Arc<dyn ToolRegistry>,
-    turn_tools: RwLock<Option<Arc<dyn ToolRegistry>>>,
+    turn_tools: Mutex<Option<Arc<dyn ToolRegistry>>>,
     role: ControlledRole,
+}
+
+struct TurnToolsGuard<'a> {
+    slot: &'a Mutex<Option<Arc<dyn ToolRegistry>>>,
+}
+
+impl Drop for TurnToolsGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+impl ControlledResolver {
+    fn restrict_turn_tools(&self, tools: Vec<String>) -> TurnToolsGuard<'_> {
+        let tools = restrict(self.tools.clone(), Some(&tools.into_iter().collect()));
+        *self
+            .turn_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(tools);
+        TurnToolsGuard {
+            slot: &self.turn_tools,
+        }
+    }
 }
 
 fn no_hooks() -> HookerRegistryConfig {
@@ -349,8 +372,8 @@ impl SessionRuntimeResolver for ControlledResolver {
         let model = self.model.read().await;
         let tools = self
             .turn_tools
-            .read()
-            .await
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
             .clone()
             .unwrap_or_else(|| self.tools.clone());
         let has_tools = tools.spec_count() != 0;
@@ -569,7 +592,7 @@ impl ControlledSession {
             model: RwLock::new(model),
             cwd: cwd.clone(),
             tools: restrict(tools, role.tools.as_ref()),
-            turn_tools: RwLock::new(None),
+            turn_tools: Mutex::new(None),
             role,
         });
         let entry = SessionOpenRequest {
@@ -748,25 +771,22 @@ impl ControlledSession {
         ControlledTurnUsage,
     ) {
         *self.usage.lock().unwrap_or_else(|error| error.into_inner()) = TurnUsage::default();
-        *self.resolver.turn_tools.write().await = Some(restrict(
-            self.resolver.tools.clone(),
-            Some(&tools.into_iter().collect()),
-        ));
         let mut request = self.entry.clone().into_turn_request(text);
         request.reasoning_effort = Some(reasoning);
-        let result = self
-            .service
-            .run_turn_with_interaction(
-                request,
-                Some(events),
-                None,
-                None,
-                Some(cancel.clone()),
-                None,
-            )
-            .await
-            .map(|turn| turn.outcome);
-        *self.resolver.turn_tools.write().await = None;
+        let result = {
+            let _turn_tools = self.resolver.restrict_turn_tools(tools);
+            self.service
+                .run_turn_with_interaction(
+                    request,
+                    Some(events),
+                    None,
+                    None,
+                    Some(cancel.clone()),
+                    None,
+                )
+                .await
+                .map(|turn| turn.outcome)
+        };
         if result
             .as_ref()
             .is_ok_and(|outcome| !matches!(outcome, TurnOutcome::Cancelled))
