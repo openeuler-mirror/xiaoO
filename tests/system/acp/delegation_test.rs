@@ -1419,3 +1419,527 @@ async fn finish_fixture_prompt(fixture: &mut Fixture, id: u32) -> Value {
         assert_eq!(message["method"], "session/update", "{message}");
     }
 }
+
+#[tokio::test]
+async fn turn_tool_policy_narrows_model_dispatch_and_restore() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, pending) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["function"]["name"], "todo_write");
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fixture role.\n"));
+        let args = json!({"todos":[{"content":"finished","status":"completed"}]});
+        reply_with_tool(&mut socket, 0, "todo_write", args.clone()).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let resumed = read_request(&mut socket).await;
+        assert!(resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"));
+        reply(&mut socket, "scripted", "done", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert!(request["tools"].is_null());
+        started.send(()).unwrap();
+        proceed.await.unwrap();
+        reply_with_tool(&mut socket, 1, "todo_write", args).await;
+    });
+    let mut fixture = Fixture::configured(&endpoint, "ask", json!({}), |config| format!(
+        "default_role = \"reader\"\n{config}\n[roles.writer]\nsystem_prompt = \"Fixture role.\"\nmax_turns = 4\ntools = [\"todo_write\"]\n[roles.reader]\ntools = []\n"
+    )).await;
+    let opened = fixture
+        .agent
+        .request(
+            20,
+            "session/new",
+            json!({
+                "cwd":fixture.host, "mcpServers":[], "_meta":{PROFILE:{"roleProfile":"writer"}}
+            }),
+        )
+        .await;
+    assert!(opened["result"]["sessionId"].is_string(), "{opened}");
+    fixture.session = opened["result"]["sessionId"].clone();
+    let list = "_org.openeuler.xiaoo/tools/list";
+    let listed = fixture
+        .agent
+        .request(21, list, json!({"sessionId":fixture.session}))
+        .await;
+    assert_eq!(
+        listed["result"],
+        json!({"tools":[{"name":"todo_write", "source":"builtin"}],
+        "roleProfile":"writer","maxTurns":4,"discoverySources":["builtin"]})
+    );
+    let requested = |names: Value| json!({PROFILE:{"allowedTools":names}});
+    let rpc_prompt = |session: &Value, tools| {
+        json!({
+            "sessionId":session, "prompt":[{"type":"text","text":"Finish a todo."}], "_meta":requested(tools)
+        })
+    };
+    let rejected = fixture
+        .agent
+        .request(
+            22,
+            "session/prompt",
+            rpc_prompt(&fixture.session, json!(["bash"])),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "requested tool is outside the session allowlist"
+    );
+    let preview = fixture
+        .agent
+        .request(
+            23,
+            list,
+            json!({"sessionId":fixture.session, "allowedTools":[]}),
+        )
+        .await;
+    assert_eq!(preview["result"]["tools"], json!([]));
+    fixture.prompt(24).await;
+    assert_eq!(
+        finish_fixture_prompt(&mut fixture, 24).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let saved = portable_export(&mut fixture, 25).await;
+    let state = &saved["result"]["state"];
+    assert!(state.get("roleProfile").is_none() && state.get("allowedTools").is_none());
+    assert!(state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "tool"));
+    fixture
+        .agent
+        .send(
+            Some(26),
+            "session/prompt",
+            rpc_prompt(&fixture.session, json!([])),
+        )
+        .await;
+    tokio::time::timeout(DEADLINE, pending)
+        .await
+        .unwrap()
+        .unwrap();
+    let active = fixture
+        .agent
+        .request(27, list, json!({"sessionId":fixture.session}))
+        .await;
+    assert_eq!(active["result"]["tools"], json!([]));
+    release.send(()).unwrap();
+    assert_eq!(
+        finish_fixture_prompt(&mut fixture, 26).await["error"]["message"],
+        "prompt failed"
+    );
+    assert_eq!(portable_export(&mut fixture, 25).await, saved);
+    fixture.assert_tools(&["todo_write"]).await;
+
+    let import = "_org.openeuler.xiaoo/session/import";
+    let imported = fixture
+        .agent
+        .request(
+            28,
+            import,
+            json!({
+                "state":state,"cwd":fixture.host,"mcpServers":[],"roleProfile":"reader"
+            }),
+        )
+        .await;
+    let id = &imported["result"]["sessionId"];
+    assert!(id.is_string(), "{imported}");
+    let listed = fixture
+        .agent
+        .request(29, list, json!({"sessionId":id}))
+        .await;
+    assert_eq!(listed["result"]["tools"], json!([]));
+    assert_eq!(listed["result"]["roleProfile"], "reader");
+    let legacy = fixture
+        .agent
+        .request(
+            30,
+            import,
+            json!({
+                "state":{"backend_id":"old","llm":{},"loop_state":{},"responses_state":{}},
+                "cwd":fixture.host,"mcpServers":[]
+            }),
+        )
+        .await;
+    assert_eq!(
+        legacy["error"]["message"],
+        "invalid or unsupported portable state"
+    );
+    fixture.close().await;
+    model.await.unwrap();
+}
+
+#[tokio::test]
+async fn elicitation_requires_a_current_valid_answer_to_resume() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for (index, phase) in [
+            "unattended",
+            "accept",
+            "secret",
+            "decline",
+            "timeout",
+            "cancel",
+            "invalid",
+            "oversized",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert_eq!(
+                request["messages"].as_array().unwrap().last().unwrap()["content"],
+                phase
+            );
+            let questions = match phase {
+                "secret" => vec![json!({"kind":"text_input","prompt":"Enter a secret","is_secret":true})],
+                "oversized" => (1..=4)
+                    .map(|n| json!({"kind":"text_input","prompt":format!("{n}: {}", "\"".repeat(3_000))}))
+                    .collect(),
+                _ => vec![json!({"kind":"confirm","prompt":"Continue?"})],
+            };
+            reply_with_tool(
+                &mut socket,
+                index,
+                "ask_user_question",
+                json!({"questions":questions}),
+            )
+            .await;
+            if phase == "accept" {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let output = request["messages"].as_array().unwrap().last().unwrap();
+                assert_eq!(output["role"], "tool");
+                let answer: Value =
+                    serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+                assert_eq!(answer["answers"][0]["answer"], "yes");
+                reply(&mut socket, "scripted", "confirmed", None).await;
+            }
+        }
+    });
+    let form_caps = json!({"elicitation":{"form":{}}});
+    let mut unauthorized = Fixture::start(&endpoint, "ask", form_caps.clone()).await;
+    let mode = |session: &Value| json!({"sessionId":session,"configId":"interaction","value":"interactive"});
+    let select = "session/set_config_option";
+    let rejected = unauthorized
+        .agent
+        .request(19, select, mode(&unauthorized.session))
+        .await;
+    assert_eq!(
+        rejected["error"]["message"],
+        "interactive elicitation is not authorized"
+    );
+    unauthorized.close().await;
+
+    let mut fixture = Fixture::configured(&endpoint, "ask", form_caps, |config| {
+        config.replace(
+            "exclusive_writer = true",
+            "exclusive_writer = true\nallow_interaction = true\nquestion_timeout_ms = 600",
+        )
+    })
+    .await;
+    for (index, phase) in [
+        "unattended",
+        "accept",
+        "secret",
+        "decline",
+        "timeout",
+        "cancel",
+        "invalid",
+        "oversized",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if phase == "accept" {
+            let selected = fixture
+                .agent
+                .request(20, select, mode(&fixture.session))
+                .await;
+            assert!(selected["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| {
+                    option["id"] == "interaction" && option["currentValue"] == "interactive"
+                }));
+        }
+        let id = 30 + index as u32;
+        let before = portable_export(&mut fixture, 21).await;
+        fixture
+            .agent
+            .send(
+                Some(id),
+                "session/prompt",
+                json!({
+                    "sessionId":fixture.session, "prompt":[{"type":"text","text":phase}]
+                }),
+            )
+            .await;
+        let mut question = None;
+        let mut announced = None;
+        let mut completed = false;
+        let terminal = loop {
+            let frame = fixture.agent.next().await;
+            match frame["method"].as_str() {
+                Some("session/update") => {
+                    let update = &frame["params"]["update"];
+                    if update["sessionUpdate"] == "tool_call" {
+                        announced = Some(update["toolCallId"].clone());
+                    }
+                    completed |= update["status"] == "completed";
+                }
+                Some("$/cancel_request") => (),
+                Some("elicitation/create") => {
+                    assert!(question.is_none());
+                    assert!(!matches!(phase, "secret" | "unattended"));
+                    let params = &frame["params"];
+                    assert_eq!(params["sessionId"], fixture.session);
+                    assert_eq!(params["toolCallId"], *announced.as_ref().unwrap());
+                    assert_eq!(params["mode"], "form");
+                    assert_eq!(
+                        params["requestedSchema"]["properties"]["question_1"]["type"],
+                        if phase == "oversized" {
+                            "string"
+                        } else {
+                            "boolean"
+                        }
+                    );
+                    question = Some(frame.clone());
+                    match phase {
+                        "accept" => {
+                            let busy = fixture
+                                .agent
+                                .request(22, select, mode(&fixture.session))
+                                .await;
+                            assert_eq!(busy["error"]["message"], "session is busy");
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{"question_1":true}}),
+                                )
+                                .await;
+                        }
+                        "oversized" => {
+                            let answer = "\"".repeat(4_096);
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{
+                                        "question_1":answer,"question_2":answer,
+                                        "question_3":answer,"question_4":answer,
+                                    }}),
+                                )
+                                .await;
+                        }
+                        "decline" => fixture.answer(&frame, json!({"action":"decline"})).await,
+                        "invalid" => {
+                            fixture
+                                .answer(
+                                    &frame,
+                                    json!({"action":"accept","content":{"question_1":"yes"}}),
+                                )
+                                .await
+                        }
+                        "cancel" => {
+                            fixture
+                                .agent
+                                .send(None, "session/cancel", json!({"sessionId":fixture.session}))
+                                .await
+                        }
+                        "timeout" => (),
+                        _ => unreachable!(),
+                    }
+                }
+                None => {
+                    assert_eq!(frame["id"], id);
+                    break frame;
+                }
+                _ => panic!("unexpected frame: {frame}"),
+            }
+        };
+        assert_eq!(
+            question.is_some(),
+            !matches!(phase, "secret" | "unattended")
+        );
+        if phase == "oversized" {
+            assert!(!fixture.home.join(".xiaoo/truncated_tool_output").exists());
+        }
+        assert_eq!(completed, phase == "accept");
+        if phase == "secret" {
+            assert!(announced.is_none());
+        }
+        match phase {
+            "accept" => assert_eq!(terminal["result"]["stopReason"], "end_turn"),
+            "cancel" => assert_eq!(terminal["result"]["stopReason"], "cancelled"),
+            _ => assert_eq!(terminal["error"]["message"], "interaction_required"),
+        }
+        if phase == "timeout" {
+            fixture
+                .answer(
+                    &question.unwrap(),
+                    json!({"action":"accept","content":{"question_1":true}}),
+                )
+                .await;
+        }
+        if phase != "accept" {
+            assert_eq!(portable_export(&mut fixture, 21).await, before);
+        }
+    }
+    model.await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn model_and_reasoning_are_frozen_per_turn_and_import_resets_reasoning() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, pending) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let model = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "scripted");
+        assert!(request.get("reasoning_effort").is_none());
+        reply(&mut socket, "scripted", "original", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "switched");
+        assert_eq!(request["reasoning_effort"], "xhigh");
+        started.send(()).unwrap();
+        proceed.await.unwrap();
+        reply(&mut socket, "switched", "changed", None).await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "switched");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["role"] == "assistant" && message["content"] == "changed" }));
+        socket
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut fixture = Fixture::configured(&endpoint, "ask", json!({}), |config| {
+        config.replace(
+            "[models.other]\nprovider = \"openai\"\nmodel = \"scripted\"",
+            "[models.other]\nprovider = \"openai\"\nmodel = \"switched\"\nreasoning_efforts = [\"high\", \"max\"]\ndefault_reasoning = \"high\""
+        ).replace("ACP_TEST_OTHER_KEY", "ACP_TEST_KEY")
+    }).await;
+    fixture.prompt(40).await;
+    let reply = finish_fixture_prompt(&mut fixture, 40).await;
+    let turn = "org.openeuler.xiaoo/turn";
+    assert_eq!(
+        reply["result"]["_meta"][turn],
+        json!({"modelProfile":"mock","reasoning":"default"})
+    );
+
+    let select = "session/set_config_option";
+    let option = |session: &Value, id: &str, value: &str| {
+        json!({
+            "sessionId":session,"configId":id,"value":value
+        })
+    };
+    let switched = fixture
+        .agent
+        .request(41, select, option(&fixture.session, "model", "other"))
+        .await;
+    assert_eq!(
+        switched["result"]["configOptions"][1]["currentValue"],
+        "high"
+    );
+    let invalid = fixture
+        .agent
+        .request(42, select, option(&fixture.session, "reasoning", "off"))
+        .await;
+    assert_eq!(
+        invalid["error"]["message"],
+        "reasoning option is unavailable for this model"
+    );
+    let selected = fixture
+        .agent
+        .request(43, select, option(&fixture.session, "reasoning", "max"))
+        .await;
+    assert_eq!(
+        selected["result"]["configOptions"][1]["currentValue"],
+        "max"
+    );
+    fixture.prompt(44).await;
+    tokio::time::timeout(DEADLINE, pending)
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, value) in [("model", "mock"), ("reasoning", "high")] {
+        let busy = fixture
+            .agent
+            .request(45, select, option(&fixture.session, id, value))
+            .await;
+        assert_eq!(busy["error"]["message"], "session is busy");
+    }
+    release.send(()).unwrap();
+    let reply = finish_fixture_prompt(&mut fixture, 44).await;
+    assert_eq!(
+        reply["result"]["_meta"][turn],
+        json!({"modelProfile":"other","reasoning":"max"})
+    );
+    let export = portable_export(&mut fixture, 46).await;
+    let state = &export["result"]["state"];
+    assert_eq!(state["modelProfile"], "other");
+    assert!(state.get("reasoning").is_none());
+
+    let imported = fixture
+        .agent
+        .request(
+            47,
+            "_org.openeuler.xiaoo/session/import",
+            json!({
+                "cwd":fixture.host,"mcpServers":[],"state":state
+            }),
+        )
+        .await;
+    assert_eq!(
+        imported["result"]["configOptions"][1]["currentValue"],
+        "high"
+    );
+    fixture.session = imported["result"]["sessionId"].clone();
+    fixture.prompt(48).await;
+    let failed = finish_fixture_prompt(&mut fixture, 48).await;
+    assert_eq!(failed["error"]["message"], "prompt failed");
+    assert_eq!(
+        failed["error"]["data"]["turn"],
+        json!({"modelProfile":"other","reasoning":"high"})
+    );
+    fixture.close().await;
+    model.await.unwrap();
+}

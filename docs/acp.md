@@ -99,8 +99,16 @@ callback in both modes. The in-memory tools do not request workspace access.
 returns the session's active tool names and sources as
 `{ "tools": [{ "name": "...", "source": "builtin" }] }`.
 Tool progress and todo plans use `session/update`. An actual
-`ask_user_question` call ends the prompt with `interaction_required`.
-Interactive elicitation is unavailable.
+`ask_user_question` call in unattended mode ends the prompt with
+`interaction_required`. For interactive clients, set `allow_interaction = true` in `[delegation]`
+and advertise `clientCapabilities.elicitation.form`. Then select
+`interaction = interactive` through `session/set_config_option` while idle.
+Questions use standard `elicitation/create` form requests tied to the tool
+call. Configure the wait using `question_timeout_ms` (default 20000).
+Secret questions stop before any tool announcement or form request. Declined
+responses, timeouts, invalid answers and encoded results larger than 32 KiB
+also end the prompt with `interaction_required`. Explicit session
+cancellation returns `cancelled`.
 
 The session's absolute `cwd` identifies a logical root in the client's Linux
 workspace. The agent resolves paths lexically and rejects traversal above
@@ -145,6 +153,25 @@ returned state as UTF-8 JSON under client control.
 | `session/load` | Sends ordered `session/update` history before returning `configOptions`. It preserves the session ID. Historical tool events and plans are display data and trigger no callbacks or model requests. |
 
 Version 1 uses `format: "xiaoo-acp-conversation"` and `version: 1`.
+
+The launcher can configure `[roles.<id>]` with `system_prompt`,
+`max_turns`, and `tools`, and selects `default_role` when any roles are
+configured. Select an approved `roleProfile` in the ACP namespace in
+`session/new` metadata or as a top-level import parameter. The role is
+initialized from the current launcher configuration on each import.
+
+For a single prompt, set `allowedTools` under
+`_meta["org.openeuler.xiaoo/acp"]` to a subset of the session allowlist.
+An empty list disables tools for that prompt. The tools-list extension
+reports the effective tools, role and turn limit, and accepts the same
+optional `allowedTools` parameter as an idle preview.
+
+Use `session/set_config_option` to select the model profile or reasoning
+level while the session is idle. Profiles can declare `reasoning_efforts`
+and `default_reasoning`. The prompt reports the selected values in
+`_meta["org.openeuler.xiaoo/turn"]`, or in `error.data.turn` for a failed
+turn. Export records the active model profile. An imported session starts
+with that profile's configured reasoning default.
 
 Set `provider = "openai-responses"` on a model profile to use the Responses
 endpoint. The same provider name is available in regular xiaoO model

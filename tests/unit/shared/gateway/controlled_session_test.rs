@@ -16,6 +16,8 @@ async fn controlled_open_requires_a_bound_backend() {
         api_key_env: None,
         api_key_file: Some(credential.clone()),
         context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
     };
 
     let manager = Arc::new(BackendManager::new_controlled());
@@ -27,6 +29,7 @@ async fn controlled_open_requires_a_bound_backend() {
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
+        ControlledRole::default(),
         PortableContext::default(),
     )
     .await
@@ -60,6 +63,7 @@ async fn controlled_open_requires_a_bound_backend() {
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
+        ControlledRole::default(),
         PortableContext {
             plan: vec![PortableTodo {
                 id: None,
@@ -114,10 +118,10 @@ impl LlmProvider for TimesOutThenReplies {
 
     async fn complete_stream(
         &self,
-        _: &LlmRequest,
+        request: &LlmRequest,
         _: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        unreachable!("the completion retry uses the non-streaming provider")
+        self.complete(request).await
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {
@@ -170,6 +174,120 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
 }
 
 #[tokio::test]
+async fn dropping_prompt_restores_session_tools() {
+    use agent_contracts::tool::ToolRegistryBuilder;
+    use agent_types::common::ids::ToolName;
+    use agent_types::events::{LoopEndSummary, ToolResultEvent};
+    use agent_types::tool::{ToolRegistryConfig, ToolVisibilityConfig};
+    use tokio::sync::Notify;
+    use tool::ToolRegistryBuilderImpl;
+
+    #[derive(Default)]
+    struct TurnStarted(Notify);
+
+    impl LoopEventSink for TurnStarted {
+        fn on_turn_start(&self, _: &AgentId, _: u32) {
+            self.0.notify_one();
+        }
+        fn on_assistant_message(&self, _: &AgentId, _: &str) {}
+        fn on_tool_result(&self, _: &AgentId, _: &ToolResultEvent) {}
+        fn on_loop_end(&self, _: &AgentId, _: &LoopEndSummary) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let credential = cwd.join("key");
+    std::fs::write(&credential, "test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "openai".into(),
+        model: "test-model".into(),
+        api_base: Some("http://127.0.0.1:1/v1/chat/completions".into()),
+        api_key_env: None,
+        api_key_file: Some(credential),
+        context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
+    };
+    let id = "dropped-prompt";
+    let tools = ToolRegistryBuilderImpl::new()
+        .with_sources(vec![Box::new(BuiltinToolSource::new(Default::default()))])
+        .with_config(ToolRegistryConfig {
+            visibility: ToolVisibilityConfig {
+                per_agent_allowed_tools: [(
+                    AgentId("main".into()),
+                    vec![ToolName("todo_write".into())],
+                )]
+                .into(),
+            },
+        })
+        .build()
+        .unwrap();
+    let session = ControlledSession::open_bound(
+        id.into(),
+        cwd.clone(),
+        &profile,
+        Arc::new(TextOnlyBackend {
+            session_id: id.into(),
+            root: BackendPath::from_raw(cwd.to_str().unwrap()),
+        }),
+        Arc::from(tools),
+        ControlledRole::default(),
+        PortableContext::default(),
+    )
+    .await
+    .unwrap();
+    session.resolver.model.write().await.provider = Arc::new(LlmProviderWrapper::new(
+        Arc::new(TimesOutThenReplies {
+            attempts: Default::default(),
+            capabilities: ProviderCapabilities {
+                supports_streaming: true,
+                supports_tool_calls: false,
+                supports_json_mode: false,
+                max_context_window: 4096,
+                model_name: "test-model".into(),
+            },
+        }),
+        None,
+        None,
+    ));
+
+    let cancel = CancellationToken::new();
+    let started = Arc::new(TurnStarted::default());
+    let mut prompt = Box::pin(session.prompt(
+        "hello".into(),
+        Vec::new(),
+        ReasoningEffort::Default,
+        started.clone(),
+        cancel.clone(),
+    ));
+    tokio::select! {
+        _ = started.0.notified() => {}
+        _ = &mut prompt => panic!("the prompt completed before the turn started"),
+    }
+    let input = SessionRuntimeBuildInput::from_open_request(&session.entry);
+    let resolve_tool_names = || async {
+        session
+            .resolver
+            .resolve(&input, None)
+            .await
+            .unwrap()
+            .tool_registry
+            .unwrap()
+            .filter_for(&AgentId("main".into()))
+            .visible_tools()
+            .into_iter()
+            .map(|spec| spec.name().0.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(resolve_tool_names().await.is_empty());
+    drop(prompt);
+    assert_eq!(resolve_tool_names().await, ["todo_write"]);
+
+    cancel.cancel();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn portable_context_uses_fresh_runtime_and_todo_identities() {
     use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
 
@@ -183,6 +301,8 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
     };
     let mut sessions = Vec::new();
     for id in ["restored-a", "restored-b"] {
@@ -190,6 +310,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
             id.into(),
             temp.path().to_owned(),
             &profile,
+            ControlledRole::default(),
             PortableContext {
                 messages: Vec::new(),
                 responses: None,

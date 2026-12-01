@@ -19,7 +19,7 @@ use xiaoo_shared::gateway::controlled_delegation::{
     ExecResult, OperationError,
 };
 
-use super::server::TurnUpdates;
+use super::{elicitation::QuestionForm, server::TurnUpdates};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
@@ -42,6 +42,9 @@ pub(crate) struct DelegationConfig {
     pub permission: Permission,
     #[serde(default)]
     pub exclusive_writer: bool,
+    #[serde(default)]
+    pub allow_interaction: bool,
+    pub question_timeout_ms: Option<u64>,
 }
 
 impl DelegationConfig {
@@ -54,6 +57,7 @@ pub(crate) struct Delegation {
     connection: ConnectionTo<Client>,
     session: acp::SessionId,
     permission: Permission,
+    question_timeout: Duration,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     uncertain: Arc<AtomicBool>,
 }
@@ -64,6 +68,7 @@ struct ActiveTurn {
     tasks: TaskTracker,
     calls: Mutex<HashSet<acp::ToolCallId>>,
     question: AtomicBool,
+    interaction: bool,
     changed_workspace: AtomicBool,
 }
 
@@ -78,11 +83,15 @@ impl Delegation {
         connection: ConnectionTo<Client>,
         session: acp::SessionId,
         permission: Permission,
+        question_timeout_ms: Option<u64>,
     ) -> Self {
         Self {
             connection,
             session,
             permission,
+            question_timeout: question_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(REQUEST_TIMEOUT),
             active: Mutex::new(None),
             uncertain: Arc::default(),
         }
@@ -92,7 +101,7 @@ impl Delegation {
         self.uncertain.load(Ordering::Acquire)
     }
 
-    pub fn start(&self, cancel: CancellationToken, updates: TurnUpdates) {
+    pub fn start(&self, cancel: CancellationToken, updates: TurnUpdates, interaction: bool) {
         let mut active = self
             .active
             .lock()
@@ -104,6 +113,7 @@ impl Delegation {
             tasks: TaskTracker::new(),
             calls: Mutex::default(),
             question: AtomicBool::default(),
+            interaction,
             changed_workspace: AtomicBool::default(),
         }));
     }
@@ -227,13 +237,7 @@ impl ControlledToolClient for Delegation {
             .unwrap_or_else(|error| error.into_inner())
             .insert(id.clone());
 
-        if name == "ask_user_question" {
-            turn.question.store(true, Ordering::Release);
-            turn.cancel.cancel();
-            return Err(cancelled());
-        }
-
-        if name != "todo_write" {
+        if !matches!(name, "todo_write" | "ask_user_question") {
             let allowed = match self.permission {
                 Permission::Deny => false,
                 Permission::Preauthorized => true,
@@ -287,6 +291,44 @@ impl ControlledToolClient for Delegation {
             .map_err(|_| cancelled())?;
         turn.updates.flush().await.map_err(|_| cancelled())?;
         Ok(identifier)
+    }
+
+    async fn answer_question(&self, input: &Value) -> Result<String, OperationError> {
+        let turn = self.turn()?;
+        let unavailable = || {
+            if !turn.cancel.is_cancelled() {
+                turn.question.store(true, Ordering::Release);
+                turn.cancel.cancel();
+            }
+            cancelled()
+        };
+        if !turn.interaction {
+            return Err(unavailable());
+        }
+        let form = QuestionForm::from_tool(input).ok_or_else(unavailable)?;
+        let id = self.start_tool("ask_user_question", input).await?;
+        let scope = acp::ElicitationSessionScope::new(self.session.clone())
+            .tool_call_id(acp::ToolCallId::new(id.clone()));
+        let request = acp::CreateElicitationRequest::new(
+            acp::ElicitationFormMode::new(scope, form.schema.clone()),
+            "The agent needs an answer to continue.",
+        );
+        let response = tokio::select! {
+            biased;
+            _ = turn.cancel.cancelled() => None,
+            result = timeout(self.question_timeout, async {
+                self.connection.send_request(request).block_task().await
+            }) => result.ok().and_then(Result::ok),
+        };
+        let result = response
+            .and_then(|response| form.answer(response))
+            .ok_or_else(unavailable);
+        self.finish_tool(
+            &id,
+            "ask_user_question",
+            result.as_ref().ok().map(|_| input),
+        );
+        result
     }
 
     fn finish_tool(&self, id: &str, name: &str, completed_input: Option<&Value>) {

@@ -12,6 +12,7 @@ use agent_client_protocol::{
     schema::{v1 as acp, ProtocolVersion},
     Agent, ByteStreams, Client, ConnectionTo, Error, Responder,
 };
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::{
     sync::{mpsc, oneshot, Mutex},
@@ -22,12 +23,14 @@ use tokio_util::{
     sync::CancellationToken,
 };
 use xiaoo_api::{
-    chat::AgentId,
+    chat::{AgentId, ReasoningEffort},
     events::{LoopEndSummary, LoopEventSink, ToolResultEvent},
 };
 use xiaoo_shared::gateway::{
-    controlled_delegation::ClientOperationCapabilities, controlled_session::ControlledSession,
-    controlled_state::PortableContext, TurnOutcome,
+    controlled_delegation::ClientOperationCapabilities,
+    controlled_session::{ControlledRole, ControlledSession},
+    controlled_state::PortableContext,
+    TurnOutcome,
 };
 
 use super::{
@@ -43,6 +46,7 @@ use crate::build_identity::{COMMIT, VERSION};
 const PROFILE_META: &str = "org.openeuler.xiaoo/acp";
 const BUILD_META: &str = "org.openeuler.xiaoo/build";
 const USAGE_META: &str = "org.openeuler.xiaoo/usage";
+const TURN_META: &str = "org.openeuler.xiaoo/turn";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPDATE_BUFFER: usize = 256;
 
@@ -53,6 +57,7 @@ const UPDATE_BUFFER: usize = 256;
 #[request(method = "_org.openeuler.xiaoo/tools/list", response = Value)]
 struct ToolsListRequest {
     session_id: acp::SessionId,
+    allowed_tools: Option<Vec<String>>,
 }
 
 struct Server {
@@ -67,10 +72,13 @@ struct Session {
     runtime: ControlledSession,
     delegation: Option<Arc<Delegation>>,
     state: Mutex<SessionState>,
+    role_profile: Option<String>,
 }
 
 struct SessionState {
     profile: String,
+    reasoning: ReasoningEffort,
+    interaction: bool,
     history: History,
     export_blocked: bool,
     active: Option<ActivePrompt>,
@@ -80,10 +88,38 @@ struct SessionState {
 struct ActivePrompt {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    tools: Vec<String>,
 }
 
 fn invalid(message: &str) -> Error {
     Error::new(-32602, message)
+}
+
+fn profile_name<'a>(meta: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, Error> {
+    match meta {
+        None => Ok(None),
+        Some(Value::Object(options)) => options
+            .get(key)
+            .map(|name| {
+                name.as_str()
+                    .ok_or_else(|| invalid("profile must be an identifier"))
+            })
+            .transpose(),
+        _ => Err(invalid("invalid xiaoO session options")),
+    }
+}
+
+fn requested_tools(meta: Option<&Value>) -> Result<Option<Vec<String>>, Error> {
+    match meta {
+        None => Ok(None),
+        Some(Value::Object(options)) => options
+            .get("allowedTools")
+            .map(|value| {
+                Vec::<String>::deserialize(value).map_err(|_| invalid("invalid allowedTools"))
+            })
+            .transpose(),
+        _ => Err(invalid("invalid xiaoO prompt options")),
+    }
 }
 
 impl Server {
@@ -121,7 +157,9 @@ impl Server {
             .meta(meta(
                 PROFILE_META,
                 json!({
-                    "mode": mode, "version": 1,
+                "mode": mode, "version": 1, "turnToolPolicy": true,
+                "elicitationForm": self.interaction_capable(),
+                "roleProfiles": self.config.roles.keys().collect::<Vec<_>>(),
                     "state": {"format": STATE_FORMAT, "version": STATE_VERSION,
                         "readVersions": [STATE_VERSION, RESPONSES_STATE_VERSION],
                         "writeVersions": [STATE_VERSION, RESPONSES_STATE_VERSION]},
@@ -151,17 +189,59 @@ impl Server {
             .ok_or_else(|| invalid("unknown session"))
     }
 
-    fn options(&self, profile: &str) -> Vec<acp::SessionConfigOption> {
+    fn interaction_capable(&self) -> bool {
+        self.config.delegation.enabled()
+            && self.config.delegation.allow_interaction
+            && self
+                .client_capabilities
+                .get()
+                .and_then(|caps| caps.elicitation.as_ref())
+                .is_some_and(|caps| caps.form.is_some())
+    }
+
+    fn options(
+        &self,
+        profile: &str,
+        reasoning: ReasoningEffort,
+        interaction: bool,
+    ) -> Vec<acp::SessionConfigOption> {
         let values = self
             .config
             .models
             .keys()
             .map(|id| acp::SessionConfigSelectOption::new(id.clone(), id.clone()))
             .collect::<Vec<_>>();
-        vec![
-            acp::SessionConfigOption::select("model", "Model", profile.to_string(), values)
-                .category(acp::SessionConfigOptionCategory::Model),
-        ]
+        let mut options =
+            vec![
+                acp::SessionConfigOption::select("model", "Model", profile.to_string(), values)
+                    .category(acp::SessionConfigOptionCategory::Model),
+            ];
+        let efforts = self.config.models[profile]
+            .reasoning_options()
+            .iter()
+            .map(|effort| acp::SessionConfigSelectOption::new(effort.as_str(), effort.as_str()))
+            .collect::<Vec<_>>();
+        options.push(
+            acp::SessionConfigOption::select("reasoning", "Reasoning", reasoning.as_str(), efforts)
+                .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+        );
+        if self.interaction_capable() {
+            let values = vec![
+                acp::SessionConfigSelectOption::new("unattended", "Unattended"),
+                acp::SessionConfigSelectOption::new("interactive", "Interactive"),
+            ];
+            options.push(acp::SessionConfigOption::select(
+                "interaction",
+                "Interaction",
+                if interaction {
+                    "interactive"
+                } else {
+                    "unattended"
+                },
+                values,
+            ));
+        }
+        options
     }
 
     async fn new_session(
@@ -180,18 +260,12 @@ impl Server {
             .meta
             .as_ref()
             .and_then(|meta| meta.get(PROFILE_META));
-        let profile = match selected {
-            Some(Value::Object(options)) => match options.get("modelProfile") {
-                Some(Value::String(profile)) => profile,
-                None => &self.config.default_model,
-                _ => return Err(invalid("modelProfile must be a profile identifier")),
-            },
-            None => &self.config.default_model,
-            _ => return Err(invalid("invalid xiaoO session options")),
-        };
+        let profile = profile_name(selected, "modelProfile")?.unwrap_or(&self.config.default_model);
+        let role = profile_name(selected, "roleProfile")?;
         self.create_session(
             cwd,
             profile,
+            role,
             PortableContext::default(),
             History::default(),
             None,
@@ -234,6 +308,7 @@ impl Server {
         self.create_session(
             cwd,
             profile,
+            request.role_profile.as_deref(),
             context,
             history,
             Some(&request.state),
@@ -246,6 +321,7 @@ impl Server {
         &self,
         cwd: PathBuf,
         profile: &str,
+        role_profile: Option<&str>,
         context: PortableContext,
         history: History,
         imported: Option<&Value>,
@@ -256,6 +332,16 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
+        let role_profile = role_profile.or(self.config.default_role.as_deref());
+        let role = match role_profile {
+            Some(id) => self
+                .config
+                .roles
+                .get(id)
+                .cloned()
+                .ok_or_else(|| invalid("unknown role profile"))?,
+            None => ControlledRole::default(),
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let session_id = acp::SessionId::new(id.clone());
         let (runtime, delegation) = if self.config.delegation.enabled() {
@@ -272,6 +358,7 @@ impl Server {
                 connection,
                 session_id.clone(),
                 self.config.delegation.permission,
+                self.config.delegation.question_timeout_ms,
             ));
             (
                 ControlledSession::open_delegated(
@@ -280,6 +367,7 @@ impl Server {
                     configured,
                     capabilities,
                     delegation.clone(),
+                    role,
                     context,
                 )
                 .await,
@@ -287,7 +375,7 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(id, cwd.clone(), configured, context).await,
+                ControlledSession::open(id, cwd.clone(), configured, role, context).await,
                 None,
             )
         };
@@ -308,8 +396,11 @@ impl Server {
                 cwd,
                 runtime,
                 delegation,
+                role_profile: role_profile.map(str::to_owned),
                 state: Mutex::new(SessionState {
                     profile: profile.to_owned(),
+                    reasoning: configured.default_reasoning,
+                    interaction: false,
                     history,
                     export_blocked: false,
                     active: None,
@@ -317,7 +408,13 @@ impl Server {
                 }),
             }),
         );
-        Ok(acp::NewSessionResponse::new(id).config_options(self.options(profile)))
+        Ok(
+            acp::NewSessionResponse::new(id).config_options(self.options(
+                profile,
+                configured.default_reasoning,
+                false,
+            )),
+        )
     }
 
     async fn export_session(&self, request: ExportRequest) -> Result<Value, Error> {
@@ -402,10 +499,14 @@ impl Server {
                 ))
                 .map_err(|_| Error::new(-32000, "history replay could not be delivered"))?;
         }
-        Ok(acp::LoadSessionResponse::new().config_options(self.options(&state.profile)))
+        Ok(acp::LoadSessionResponse::new().config_options(self.options(
+            &state.profile,
+            state.reasoning,
+            state.interaction,
+        )))
     }
 
-    async fn select_model(
+    async fn set_config_option(
         &self,
         request: acp::SetSessionConfigOptionRequest,
     ) -> Result<acp::SetSessionConfigOptionResponse, Error> {
@@ -415,25 +516,54 @@ impl Server {
         let value = request
             .value
             .as_value_id()
-            .ok_or_else(|| invalid("model must be a profile identifier"))?;
-        if request.config_id.to_string() != "model" {
-            return Err(invalid("unknown session option"));
+            .ok_or_else(|| invalid("config option requires a selection identifier"))?;
+        let value = value.to_string();
+        match request.config_id.to_string().as_str() {
+            "interaction" => {
+                if !self.interaction_capable() {
+                    return Err(invalid("interactive elicitation is not authorized"));
+                }
+                state.interaction = match value.as_str() {
+                    "unattended" => false,
+                    "interactive" => true,
+                    _ => return Err(invalid("unknown interaction mode")),
+                };
+            }
+            "reasoning" => {
+                let effort = value
+                    .parse::<ReasoningEffort>()
+                    .map_err(|_| invalid("unknown reasoning option"))?;
+                if !self.config.models[&state.profile]
+                    .reasoning_options()
+                    .contains(&effort)
+                {
+                    return Err(invalid("reasoning option is unavailable for this model"));
+                }
+                state.reasoning = effort;
+            }
+            "model" => {
+                let configured = self
+                    .config
+                    .models
+                    .get(&value)
+                    .ok_or_else(|| invalid("unknown model profile"))?;
+                session
+                    .runtime
+                    .select_model(configured)
+                    .await
+                    .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
+                if state.profile != value {
+                    state.reasoning = configured.default_reasoning;
+                }
+                state.profile = value;
+            }
+            _ => return Err(invalid("unknown session option")),
         }
-        let profile = value.to_string();
-        let configured = self
-            .config
-            .models
-            .get(&profile)
-            .ok_or_else(|| invalid("unknown model profile"))?;
-        session
-            .runtime
-            .select_model(configured)
-            .await
-            .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
-        state.profile = profile;
-        Ok(acp::SetSessionConfigOptionResponse::new(
-            self.options(&state.profile),
-        ))
+        Ok(acp::SetSessionConfigOptionResponse::new(self.options(
+            &state.profile,
+            state.reasoning,
+            state.interaction,
+        )))
     }
 
     async fn prompt(
@@ -454,6 +584,19 @@ impl Server {
         if let Err(error) = require_idle(&state) {
             return responder.respond_with_error(error);
         }
+        let selected = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(PROFILE_META));
+        let tools = match requested_tools(selected).and_then(|tools| {
+            session
+                .runtime
+                .turn_tool_names(tools.as_deref())
+                .map_err(|_| invalid("requested tool is outside the session allowlist"))
+        }) {
+            Ok(tools) => tools,
+            Err(error) => return responder.respond_with_error(error),
+        };
         if session
             .delegation
             .as_ref()
@@ -476,7 +619,14 @@ impl Server {
         let cancel = self.disconnect.child_token();
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
+        let settings = PromptSettings {
+            tools: tools.clone(),
+            interaction: state.interaction,
+            profile: state.profile.clone(),
+            reasoning: state.reasoning,
+        };
         let task = tokio::spawn(async move {
+            let turn_meta = settings.metadata();
             let mut capture = PromptCapture {
                 history,
                 changed_workspace: false,
@@ -484,6 +634,7 @@ impl Server {
             let mut result = run_prompt(
                 &task_session,
                 text,
+                settings,
                 task_cancel,
                 &request.session_id,
                 &connection,
@@ -500,26 +651,46 @@ impl Server {
                 state.export_blocked |= capture.changed_workspace;
                 if task_session.runtime.rollback(boundary).await.is_err() {
                     state.export_blocked = true;
-                    result = Err(Error::new(-32000, "prompt state could not be rolled back"));
+                    result = Err(Error::new(-32000, "prompt state could not be rolled back")
+                        .data(json!({"turn": turn_meta})));
                 }
             }
             // Serialize terminal response and idle admission for this session.
             let _ = responder.respond_with_result(result);
             state.active = None;
         });
-        state.active = Some(ActivePrompt { cancel, task });
+        state.active = Some(ActivePrompt {
+            cancel,
+            task,
+            tools,
+        });
         Ok(())
     }
 
     async fn tools_list(&self, request: ToolsListRequest) -> Result<Value, Error> {
         let session = self.session(&request.session_id).await?;
-        let tools = session
-            .runtime
-            .tool_names()
+        let state = session.state.lock().await;
+        let names = match &state.active {
+            Some(active) if request.allowed_tools.is_none() => active.tools.clone(),
+            _ => {
+                require_idle(&state)?;
+                session
+                    .runtime
+                    .turn_tool_names(request.allowed_tools.as_deref())
+                    .map_err(|_| invalid("requested tool is outside the session allowlist"))?
+            }
+        };
+        let sources = if names.is_empty() {
+            vec![]
+        } else {
+            vec!["builtin"]
+        };
+        let tools = names
             .into_iter()
             .map(|name| json!({"name": name, "source": "builtin"}))
             .collect::<Vec<_>>();
-        Ok(json!({"tools": tools}))
+        Ok(json!({"tools": tools, "roleProfile": session.role_profile,
+            "maxTurns": session.runtime.max_turns(), "discoverySources": sources}))
     }
 
     async fn cancel(&self, id: &acp::SessionId) -> Result<(), Error> {
@@ -717,9 +888,23 @@ struct PromptCapture {
     changed_workspace: bool,
 }
 
+struct PromptSettings {
+    tools: Vec<String>,
+    interaction: bool,
+    profile: String,
+    reasoning: ReasoningEffort,
+}
+
+impl PromptSettings {
+    fn metadata(&self) -> Value {
+        json!({"modelProfile": self.profile, "reasoning": self.reasoning})
+    }
+}
+
 async fn run_prompt(
     session: &Session,
     text: String,
+    settings: PromptSettings,
     cancel: CancellationToken,
     id: &acp::SessionId,
     connection: &ConnectionTo<Client>,
@@ -736,10 +921,17 @@ async fn run_prompt(
         text: SyncMutex::default(),
         reasoning: SyncMutex::default(),
     });
+    let turn_meta = settings.metadata();
     if let Some(delegation) = &session.delegation {
-        delegation.start(cancel.clone(), updates.clone());
+        delegation.start(cancel.clone(), updates.clone(), settings.interaction);
     }
-    let turn = session.runtime.prompt(text, output, cancel.clone());
+    let turn = session.runtime.prompt(
+        text,
+        settings.tools,
+        settings.reasoning,
+        output,
+        cancel.clone(),
+    );
     tokio::pin!(turn);
 
     let mut history_error = None;
@@ -773,6 +965,7 @@ async fn run_prompt(
         emit(update);
     }
     let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
+    let error_data = || json!({"usage": usage, "turn": turn_meta});
     if let Some(delegation) = &session.delegation {
         let (outcome, changed_workspace) = delegation.settle().await;
         capture.changed_workspace = changed_workspace;
@@ -785,16 +978,15 @@ async fn run_prompt(
             DelegationOutcome::Uncertain => Some("operation_result_unknown"),
         };
         if let Some(message) = message {
-            return Err(Error::new(-32000, message).data(json!({"usage": usage})));
+            return Err(Error::new(-32000, message).data(error_data()));
         }
     }
     if let Some(error) = history_error {
-        return Err(Error::new(-32000, error.to_string()).data(json!({"usage": usage})));
+        return Err(Error::new(-32000, error.to_string()).data(error_data()));
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
         return Err(
-            Error::new(-32000, "prompt output could not be delivered in order")
-                .data(json!({"usage": usage})),
+            Error::new(-32000, "prompt output could not be delivered in order").data(error_data()),
         );
     }
     let reason = match result {
@@ -803,16 +995,18 @@ async fn run_prompt(
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
         Err(_) => {
-            return Err(Error::new(-32000, "prompt failed").data(json!({"usage": usage})));
+            return Err(Error::new(-32000, "prompt failed").data(error_data()));
         }
     };
     if reason != acp::StopReason::Cancelled {
         capture
             .history
             .ensure_complete()
-            .map_err(|error| Error::new(-32000, error.to_string()).data(json!({"usage": usage})))?;
+            .map_err(|error| Error::new(-32000, error.to_string()).data(error_data()))?;
     }
-    Ok(acp::PromptResponse::new(reason).meta(meta(USAGE_META, usage)))
+    let mut metadata = meta(USAGE_META, usage);
+    metadata.insert(TURN_META.into(), turn_meta);
+    Ok(acp::PromptResponse::new(reason).meta(metadata))
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
@@ -848,7 +1042,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             async move |request: acp::SetSessionConfigOptionRequest,
                         responder: Responder<acp::SetSessionConfigOptionResponse>,
                         _| {
-                responder.respond_with_result(select.select_model(request).await)
+                responder.respond_with_result(select.set_config_option(request).await)
             },
             agent_client_protocol::on_receive_request!(),
         )

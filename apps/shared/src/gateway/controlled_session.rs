@@ -21,7 +21,7 @@ use agent_contracts::tool::ToolRegistry;
 use agent_contracts::{LlmProvider, LoopEventSink, ProviderCapabilities};
 use agent_types::context::{FeatureFlags, TokenBudgetConfig};
 use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
-use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
+use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
 use llm_client::{LlmProviderWrapper, ResponsesContinuation, ResponsesState};
@@ -40,7 +40,9 @@ use xiaoo_api::{
 
 use crate::backend::{BackendError, BackendManager};
 
-use super::controlled_delegation::{registry, ClientOperationCapabilities, ControlledToolClient};
+use super::controlled_delegation::{
+    registry, restrict, ClientOperationCapabilities, ControlledToolClient,
+};
 use super::controlled_state::{decode_plan, encode_plan, PortableContext};
 use super::llm_assembly::{build_llm_provider, LlmAssemblyInput};
 use super::{
@@ -61,6 +63,9 @@ pub struct ControlledModelProfile {
     pub api_key_env: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub context_window: Option<u32>,
+    #[serde(default)]
+    pub default_reasoning: ReasoningEffort,
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
 impl ControlledModelProfile {
@@ -80,7 +85,26 @@ impl ControlledModelProfile {
             self.context_window.unwrap_or(32_768) >= 4096,
             "profile context window must be at least 4096"
         );
+        let options = self.reasoning_options();
+        anyhow::ensure!(
+            options.contains(&self.default_reasoning)
+                && options.iter().enumerate().all(|(index, effort)| {
+                    !options[..index].contains(effort)
+                        && llm_client::supports_reasoning_option(
+                            &self.provider,
+                            &self.model,
+                            *effort,
+                        )
+                }),
+            "invalid model reasoning options"
+        );
         Ok(())
+    }
+
+    pub fn reasoning_options(&self) -> &[ReasoningEffort] {
+        self.reasoning_efforts
+            .as_deref()
+            .unwrap_or(&[ReasoningEffort::Default])
     }
 
     async fn read_credential(&self) -> anyhow::Result<String> {
@@ -237,7 +261,7 @@ impl LlmProvider for MeteredProvider {
         let attempt = self.attempt();
         let result = self.inner.complete(request).await;
         attempt.finish(&result);
-        check_tool_names(result)
+        check_tool_names(request, result)
     }
 
     async fn complete_stream(
@@ -248,7 +272,7 @@ impl LlmProvider for MeteredProvider {
         let attempt = self.attempt();
         let result = self.inner.complete_stream(request, on_chunk).await;
         attempt.finish(&result);
-        check_tool_names(result)
+        check_tool_names(request, result)
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {
@@ -256,8 +280,16 @@ impl LlmProvider for MeteredProvider {
     }
 }
 
-fn check_tool_names(result: Result<LlmResponse, LlmError>) -> Result<LlmResponse, LlmError> {
+fn check_tool_names(
+    request: &LlmRequest,
+    result: Result<LlmResponse, LlmError>,
+) -> Result<LlmResponse, LlmError> {
     let response = result?;
+    if request.tools.is_empty() && !response.message.tool_calls.is_empty() {
+        return Err(LlmError::ParseError(
+            "model returned tools when tools were disabled".into(),
+        ));
+    }
     if response
         .message
         .tool_calls
@@ -271,10 +303,56 @@ fn check_tool_names(result: Result<LlmResponse, LlmError>) -> Result<LlmResponse
     Ok(response)
 }
 
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlledRole {
+    pub system_prompt: Option<String>,
+    pub max_turns: Option<u32>,
+    pub tools: Option<HashSet<String>>,
+}
+
+impl ControlledRole {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.max_turns != Some(0), "role max_turns must be positive");
+        anyhow::ensure!(
+            self.system_prompt
+                .as_ref()
+                .is_none_or(|prompt| !prompt.trim().is_empty()),
+            "role system prompt must be nonempty"
+        );
+        Ok(())
+    }
+}
+
 struct ControlledResolver {
     model: RwLock<ResolvedModel>,
     cwd: PathBuf,
     tools: Arc<dyn ToolRegistry>,
+    turn_tools: Mutex<Option<Arc<dyn ToolRegistry>>>,
+    role: ControlledRole,
+}
+
+struct TurnToolsGuard<'a> {
+    slot: &'a Mutex<Option<Arc<dyn ToolRegistry>>>,
+}
+
+impl Drop for TurnToolsGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+impl ControlledResolver {
+    fn restrict_turn_tools(&self, tools: Vec<String>) -> TurnToolsGuard<'_> {
+        let tools = restrict(self.tools.clone(), Some(&tools.into_iter().collect()));
+        *self
+            .turn_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(tools);
+        TurnToolsGuard {
+            slot: &self.turn_tools,
+        }
+    }
 }
 
 fn no_hooks() -> HookerRegistryConfig {
@@ -292,17 +370,23 @@ impl SessionRuntimeResolver for ControlledResolver {
         _existing: Option<&SessionRecord>,
     ) -> Result<ResolvedSessionRuntime, SessionRuntimeResolveError> {
         let model = self.model.read().await;
-        let has_tools = self.tools.spec_count() != 0;
+        let tools = self
+            .turn_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.tools.clone());
+        let has_tools = tools.spec_count() != 0;
         Ok(ResolvedSessionRuntime {
             descriptor: SessionRuntimeDescriptor {
                 agent_id: AgentId("main".to_string()),
                 model: model.name.clone(),
                 llm: None,
-                system_prompt: if has_tools {
+                system_prompt: self.role.system_prompt.clone().unwrap_or_else(|| if has_tools {
                     "You are xiaoO. Use the available client tools to help the user in their workspace."
                 } else {
                     "You are xiaoO in a text conversation. Respond to the user directly."
-                }.to_string(),
+                }.to_string()),
                 feature_flags: FeatureFlags {
                     tool_execution: has_tools,
                     skill_matching: false,
@@ -317,12 +401,12 @@ impl SessionRuntimeResolver for ControlledResolver {
                     hard_limit_ratio: 0.9,
                 },
                 workspace_root: self.cwd.clone(),
-                max_turns: None,
+                max_turns: self.role.max_turns,
                 subagent_roles: Default::default(),
             },
             entry_kind: None,
             llm_provider: model.provider.clone(),
-            tool_registry: Some(self.tools.clone()),
+            tool_registry: Some(tools),
             skill_registry: None,
             bindings: SessionRuntimeBindings::default(),
             compression_pipeline: None,
@@ -361,6 +445,7 @@ impl ControlledSession {
         session_id: String,
         cwd: PathBuf,
         profile: &ControlledModelProfile,
+        role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let cwd = Self::normalize_workspace_root(&cwd)?;
@@ -375,6 +460,7 @@ impl ControlledSession {
             profile,
             backend,
             Arc::new(EmptyToolRegistry::new()),
+            role,
             initial,
         )
         .await
@@ -386,6 +472,7 @@ impl ControlledSession {
         profile: &ControlledModelProfile,
         capabilities: ClientOperationCapabilities,
         client: Arc<dyn ControlledToolClient>,
+        role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let backend = Arc::new(ClientBackend::new(
@@ -402,6 +489,7 @@ impl ControlledSession {
             profile,
             backend,
             registry(&builtins, capabilities, client)?,
+            role,
             initial,
         )
         .await?;
@@ -415,6 +503,7 @@ impl ControlledSession {
         profile: &ControlledModelProfile,
         backend: Arc<dyn OperationBackend>,
         tools: Arc<dyn ToolRegistry>,
+        role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let backend_manager = Arc::new(BackendManager::new_controlled());
@@ -426,6 +515,7 @@ impl ControlledSession {
             backend_manager,
             Arc::new(InMemorySessionStore::default()),
             tools,
+            role,
             initial,
         )
         .await
@@ -462,6 +552,7 @@ impl ControlledSession {
         backend_manager: Arc<BackendManager>,
         store: Arc<InMemorySessionStore>,
         tools: Arc<dyn ToolRegistry>,
+        role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
         let result = Self::assemble(
@@ -471,6 +562,7 @@ impl ControlledSession {
             backend_manager.clone(),
             store.clone(),
             tools,
+            role,
             initial,
         )
         .await;
@@ -488,16 +580,20 @@ impl ControlledSession {
         backend_manager: Arc<BackendManager>,
         store: Arc<InMemorySessionStore>,
         tools: Arc<dyn ToolRegistry>,
+        role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
         initial.validate()?;
+        role.validate()?;
         let usage = Arc::new(Mutex::new(TurnUsage::default()));
         let model = profile.resolve(usage.clone()).await?;
         model.restore_responses(initial.responses)?;
         let resolver = Arc::new(ControlledResolver {
             model: RwLock::new(model),
             cwd: cwd.clone(),
-            tools,
+            tools: restrict(tools, role.tools.as_ref()),
+            turn_tools: Mutex::new(None),
+            role,
         });
         let entry = SessionOpenRequest {
             session_id: session_id.clone(),
@@ -634,6 +730,22 @@ impl ControlledSession {
         names
     }
 
+    pub fn turn_tool_names(&self, requested: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+        let mut tools = self.tool_names();
+        if let Some(requested) = requested {
+            anyhow::ensure!(
+                requested.iter().all(|name| tools.contains(name)),
+                "requested tool is outside the session allowlist"
+            );
+            tools.retain(|name| requested.contains(name));
+        }
+        Ok(tools)
+    }
+
+    pub fn max_turns(&self) -> Option<u32> {
+        self.resolver.role.max_turns
+    }
+
     pub async fn select_model(&self, profile: &ControlledModelProfile) -> anyhow::Result<()> {
         let model = profile.resolve(self.usage.clone()).await?;
         let boundary = self.boundary().await?;
@@ -650,6 +762,8 @@ impl ControlledSession {
     pub async fn prompt(
         &self,
         text: String,
+        tools: Vec<String>,
+        reasoning: ReasoningEffort,
         events: Arc<dyn LoopEventSink>,
         cancel: CancellationToken,
     ) -> (
@@ -657,18 +771,22 @@ impl ControlledSession {
         ControlledTurnUsage,
     ) {
         *self.usage.lock().unwrap_or_else(|error| error.into_inner()) = TurnUsage::default();
-        let result = self
-            .service
-            .run_turn_with_interaction(
-                self.entry.clone().into_turn_request(text),
-                Some(events),
-                None,
-                None,
-                Some(cancel.clone()),
-                None,
-            )
-            .await
-            .map(|turn| turn.outcome);
+        let mut request = self.entry.clone().into_turn_request(text);
+        request.reasoning_effort = Some(reasoning);
+        let result = {
+            let _turn_tools = self.resolver.restrict_turn_tools(tools);
+            self.service
+                .run_turn_with_interaction(
+                    request,
+                    Some(events),
+                    None,
+                    None,
+                    Some(cancel.clone()),
+                    None,
+                )
+                .await
+                .map(|turn| turn.outcome)
+        };
         if result
             .as_ref()
             .is_ok_and(|outcome| !matches!(outcome, TurnOutcome::Cancelled))

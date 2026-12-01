@@ -634,6 +634,16 @@ fn classify_model(model: &str) -> ModelFamily {
     }
 }
 
+pub(super) fn supports_reasoning_option(
+    dialect: ReasoningDialect,
+    model: &str,
+    effort: ReasoningEffort,
+) -> bool {
+    let family = classify_model(model);
+    reasoning_effort_for_model(dialect, family, effort).is_some()
+        || (effort == ReasoningEffort::Off && family == ModelFamily::Glm52)
+}
+
 /// `reasoning_effort` tier → request-body value. Default always omits the
 /// parameter (provider default); High is always `high`; the deviations sit at
 /// the Off end (send explicitly or omit) and the Max end (`xhigh` vs `max`):
