@@ -13,6 +13,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 /// Write the full details of a failed streaming LLM request to error.log
 /// (complete, never truncated). Test-only: production stream-error logging
 /// goes through the structured path (`map_stream_read_error` /

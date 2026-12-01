@@ -61,3 +61,22 @@ fn http1_forced_reads_the_process_env() {
         assert!(!http1_forced(), "未设置必须保持默认协议协商");
     });
 }
+
+/// 回环代理免疫的接线哨兵：pre-main 钩子（tests/loopback_env.rs，经
+/// error_redaction_test.rs 接入本测试二进制）必须已把回环地址合并进
+/// `NO_PROXY`。正常环境下该变量未设置，只有钩子能让本断言通过——接线被
+/// 误删时在无代理环境即报警，不必等到代理环境才暴露。`NO_PROXY=*`
+/// 是等效通配，同样放行。仅 Linux 有钩子，与钩子同一平台门控。
+#[cfg(target_os = "linux")]
+#[test]
+fn loopback_no_proxy_merged_before_main() {
+    let no_proxy = std::env::var("NO_PROXY").unwrap_or_default();
+    let entries: Vec<&str> = no_proxy.split(',').map(str::trim).collect();
+    let wildcard = entries.contains(&"*");
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        assert!(
+            wildcard || entries.contains(&required),
+            "NO_PROXY={no_proxy:?} 缺少回环条目 {required}"
+        );
+    }
+}

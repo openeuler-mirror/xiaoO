@@ -27,6 +27,9 @@ use tokio::sync::{mpsc, Barrier};
 use tokio::time::timeout;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 /// Event payload pushed per SSE tick; three ticks close the stream.
 const TICK_COUNT: usize = 3;
 

@@ -1,6 +1,9 @@
 use super::{classify_args, parse_config_path_from, EntryInvocation};
 use std::ffi::OsString;
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 #[test]
 fn tui_accepts_mcp_config_alongside_toml_config() {
     let parsed = parse_config_path_from([

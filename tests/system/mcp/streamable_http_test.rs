@@ -14,6 +14,9 @@ use mcp::{EffectSection, McpClient, McpError, McpServerConfig, Transport};
 use serde_json::{json, Value};
 use tokio::sync::{Barrier, Mutex, MutexGuard, Notify};
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Serializes tests that mutate process env vars; restores them on drop.
