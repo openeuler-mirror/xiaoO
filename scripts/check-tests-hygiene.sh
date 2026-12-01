@@ -121,8 +121,6 @@ SEAM_WHITELIST=(
     "apps/shared/src/gateway/memory_automation.rs:lock_wait_timeout"
 )
 MULTI_DECL_WHITELIST=(
-    # HTTP fixtures also build with test-support; unit tests build only with cfg(test).
-    "crates/llm-client/src/http.rs"
     # command_spec.rs 拆分后 bubblewrap/dynsandbox 两个主题测试各得一个
     # _test.rs（不合并），源文件因此有 2 个 #[path] 声明。
     "crates/operation_backend/src/backends/local/exec/command_spec.rs"

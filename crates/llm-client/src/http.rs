@@ -71,7 +71,7 @@ fn loopback_test_client_builder(_endpoint: &str) -> reqwest::ClientBuilder {
 
 #[cfg(any(test, feature = "test-support"))]
 fn loopback_test_client_builder(endpoint: &str) -> reqwest::ClientBuilder {
-    loopback_client::loopback_client_builder(endpoint)
+    tests::loopback_client_builder(endpoint)
 }
 
 /// `reqwest::Client::builder()` 构造失败时的统一出口：先记日志，再带着原因 panic。
@@ -95,12 +95,8 @@ pub fn client_build_failed(error: reqwest::Error) -> reqwest::Client {
 }
 
 #[cfg(feature = "test-support")]
-pub use loopback_client::direct_loopback_http;
+pub use tests::direct_loopback_http;
 
 #[cfg(any(test, feature = "test-support"))]
-#[path = "../../../tests/unit/llm-client/loopback_client.rs"]
-mod loopback_client;
-
-#[cfg(test)]
 #[path = "../../../tests/unit/llm-client/http_test.rs"]
 mod tests;
