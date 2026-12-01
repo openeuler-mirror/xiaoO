@@ -114,6 +114,7 @@ impl App {
             && self.state.remote_session_dialog.is_none()
             && self.state.api_key_dialog.is_none()
             && self.state.session_snapshot_dialog.is_none()
+            && self.state.btw_dialog.is_none()
         {
             self.render_interaction_prompt_dialog(frame, frame.area());
             self.render_slash_popup_dialog(frame, frame.area());
@@ -151,6 +152,16 @@ impl App {
         }
         if let Some(dialog) = self.state.api_key_dialog.clone() {
             self.render_api_key_dialog(frame, frame.area(), &dialog);
+        }
+
+        // `/btw` is a modal side question; draw it last so it owns the screen
+        // even if a transient popup opened behind it.
+        if self.state.btw_dialog.is_some() {
+            let spinner = self.loading_animation();
+            let theme = self.state.theme;
+            if let Some(dialog) = self.state.btw_dialog.as_mut() {
+                Self::render_btw_dialog(frame, frame.area(), dialog, theme, &spinner);
+            }
         }
 
         // Copy-to-clipboard toasts (success mirrors opencode's

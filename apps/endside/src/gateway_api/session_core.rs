@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::gateway::{
-    AppBootstrap, AppDependencies, AppTurnRequest, HostedSessionRuntimeConfig,
+    AppBootstrap, AppDependencies, AppTurnRequest, BtwSideRequest, HostedSessionRuntimeConfig,
     HostedSessionRuntimeResolver, McpMemoryAutomation, MemoryAutomationHealth, ReaperPolicy,
     SessionControlPlane, SessionOpenRequest, SessionRecord, SessionRuntimeBindings, SessionStore,
 };
@@ -308,6 +308,48 @@ impl SessionGateway {
                 }
                 Err(error) => {
                     let _ = updates_tx.send(SessionTurnUpdate::Err(error.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Dispatch a `/btw` side question through a fresh control plane.
+    ///
+    /// The service reads the shared session store only; it never runs a turn,
+    /// so this cannot disturb a concurrently running main turn.
+    pub fn spawn_btw(
+        &self,
+        runtime_config: HostedSessionRuntimeConfig,
+        request: BtwSideRequest,
+        updates_tx: tokio::sync::mpsc::UnboundedSender<super::btw::BtwUpdate>,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) {
+        let dependencies =
+            match self.build_control_plane(runtime_config, SessionRuntimeBindings::default()) {
+                Ok(dependencies) => dependencies,
+                Err(error) => {
+                    let _ = updates_tx.send(super::btw::BtwUpdate::Err(error));
+                    return;
+                }
+            };
+        tokio::spawn(async move {
+            let sink: Arc<dyn crate::gateway::BtwEventSink> =
+                Arc::new(super::btw::ChannelBtwSink::new(updates_tx.clone()));
+            let answer = dependencies
+                .session_service
+                .btw(request, Some(sink), Some(cancel_token))
+                .await;
+            match answer {
+                Ok(Some(answer)) => {
+                    let _ = updates_tx.send(super::btw::BtwUpdate::Done {
+                        answer: answer.answer,
+                    });
+                }
+                Ok(None) => {
+                    let _ = updates_tx.send(super::btw::BtwUpdate::Cancelled);
+                }
+                Err(error) => {
+                    let _ = updates_tx.send(super::btw::BtwUpdate::Err(error.to_string()));
                 }
             }
         });

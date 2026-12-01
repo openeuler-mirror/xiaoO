@@ -723,6 +723,7 @@ impl super::AppState {
             slash: SlashState::default(),
             file_mention: FileMentionState::default(),
             interaction_prompt: None,
+            btw_dialog: None,
             render_state: RenderState::default(),
             transcript_selection: None,
             copy_notice: None,

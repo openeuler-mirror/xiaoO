@@ -1,5 +1,6 @@
 mod backend_workspace_context;
 pub mod bootstrap;
+pub mod btw;
 pub mod channel_interaction;
 pub mod controlled_delegation;
 pub mod controlled_session;
@@ -46,6 +47,7 @@ pub mod workspace_prompt;
 pub(crate) use e2b_runtime::finalize_e2b_runtime;
 
 pub use bootstrap::{AppBootstrap, AppBootstrapError, AppDependencies, ReaperPolicy};
+pub use btw::{BtwAnswer, BtwEventSink, BtwSideRequest};
 pub use hosted_runtime_resolver::{
     HostedSessionRuntimeConfig, HostedSessionRuntimeResolver, SubagentRoleConfigEntry,
 };
@@ -68,7 +70,7 @@ pub use session_record::{
 pub(crate) use session_record::{SessionStateOutcome, E2B_REMOTE_SKILLS_ROOT};
 pub(crate) use session_runtime::{AppRuntimeFactory, AppRuntimeFactoryError};
 pub use session_runtime::{
-    ResolvedSessionRuntime, SessionRuntimeBindings, SessionRuntimeBuildInput,
+    ResolvedBtwRuntime, ResolvedSessionRuntime, SessionRuntimeBindings, SessionRuntimeBuildInput,
     SessionRuntimeDescriptor, SessionRuntimeResolveError, SessionRuntimeResolver,
 };
 pub use session_service::{

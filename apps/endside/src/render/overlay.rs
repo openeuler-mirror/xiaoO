@@ -11,6 +11,7 @@ use ratatui::{
 
 use crate::app::App;
 use crate::app_state::{ApiKeyDialogState, InputMode, ModelsDialog, SandboxDialog};
+use crate::btw_dialog::{BtwDialog, BtwStatus};
 use crate::chat::{ChatState, ModelListState};
 use crate::interaction_prompt::{interaction_prompt_outer_height, render_interaction_prompt};
 use crate::provider_dialog::ProviderDialog;
@@ -1668,6 +1669,145 @@ fn display_visual_positions(value: &str, max_width: usize) -> Vec<(usize, usize)
     pos[n] = (row, line_width);
 
     pos
+}
+
+impl App {
+    /// Render the one-shot `/btw` side-question overlay.
+    ///
+    /// Layout mirrors the transcript dialogs: rounded border, the question as
+    /// the header, streamed markdown answer in the body, and a one-line key
+    /// hint at the bottom. The writer updates the dialog's scroll metrics so
+    /// the key handler can clamp `j`/`k` against the last painted viewport.
+    pub(crate) fn render_btw_dialog(
+        frame: &mut Frame,
+        area: Rect,
+        dialog: &mut BtwDialog,
+        theme: Theme,
+        spinner: &str,
+    ) {
+        let width = (area.width * 3 / 4).clamp(48, 100).min(area.width);
+        let height = (area.height / 2).clamp(9, 20).min(area.height);
+        let dialog_area = fit_popup_rect(area, width, height);
+        if dialog_area.is_empty() {
+            return;
+        }
+        render_popup_backdrop(frame, dialog_area, area, theme.background);
+
+        let hint = if dialog.is_editable() {
+            " Enter 提交   esc 关闭 "
+        } else {
+            " copy c   scroll j/k ↑/↓   esc "
+        };
+        let block = Block::default()
+            .title(Span::styled(
+                " /btw ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Line::from(Span::styled(
+                hint,
+                Style::default().fg(theme.muted),
+            )))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border_active))
+            .style(Style::default().fg(theme.foreground).bg(theme.background));
+        frame.render_widget(block, dialog_area);
+
+        let inner = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1)])
+            .margin(1)
+            .split(dialog_area)[0];
+        if inner.is_empty() {
+            return;
+        }
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+        let (header_area, status_area, body_area) = (rows[0], rows[1], rows[2]);
+
+        // Question / editable input line. Editable text reuses the same
+        // display projection as the other dialogs, and the caret is drawn by
+        // the terminal cursor instead of a synthetic block character.
+        let editable = dialog.is_editable();
+        let (question_text, question_style) = if editable {
+            (
+                dialog.input.display_value(false),
+                Style::default().fg(theme.foreground),
+            )
+        } else {
+            (
+                dialog.question.clone(),
+                Style::default().fg(theme.secondary),
+            )
+        };
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(
+                "/btw  ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(sanitize_terminal_text(&question_text), question_style),
+        ]));
+        frame.render_widget(header, header_area);
+        if editable && header_area.width > 0 {
+            let prefix_width = 6u16; // "/btw  "
+            let x = header_area
+                .x
+                .saturating_add(prefix_width)
+                .saturating_add(dialog.input.visual_cursor() as u16);
+            let max_x = header_area
+                .x
+                .saturating_add(header_area.width)
+                .saturating_sub(1);
+            frame.set_cursor_position((x.min(max_x), header_area.y));
+        }
+
+        // Status line: spinner while waiting for the first token, or the error
+        // (a partial answer may already be visible below it).
+        if let BtwStatus::Failed(error) = &dialog.status {
+            let status = Paragraph::new(sanitize_terminal_text(&format!("✗ {error}")))
+                .style(Style::default().fg(theme.error));
+            frame.render_widget(status, status_area);
+        } else if dialog.is_running() && dialog.answer.is_empty() {
+            let status = Paragraph::new(sanitize_terminal_text(spinner))
+                .style(Style::default().fg(theme.muted));
+            frame.render_widget(status, status_area);
+        }
+
+        // Body: markdown answer, cached by (answer length, width).
+        let body_width = body_area.width;
+        if body_width == 0 {
+            return;
+        }
+        if !dialog.answer.is_empty()
+            && (dialog.rendered_answer_len != dialog.answer.len()
+                || dialog.rendered_width != body_width)
+        {
+            let (lines, _) =
+                crate::markdown::render_markdown_with_horiz(&dialog.answer, &theme, body_width, 0);
+            dialog.rendered_lines = lines;
+            dialog.rendered_answer_len = dialog.answer.len();
+            dialog.rendered_width = body_width;
+        }
+        dialog.total_lines = dialog.rendered_lines.len();
+        dialog.visible_height = body_area.height as usize;
+        if dialog.follow_tail {
+            dialog.scroll_offset = dialog.max_scroll_offset();
+        }
+        dialog.scroll_offset = dialog.scroll_offset.min(dialog.max_scroll_offset());
+        let scroll = u16::try_from(dialog.scroll_offset).unwrap_or(u16::MAX);
+        let body = Paragraph::new(dialog.rendered_lines.clone()).scroll((scroll, 0));
+        frame.render_widget(body, body_area);
+    }
 }
 
 #[cfg(test)]

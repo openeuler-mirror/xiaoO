@@ -112,7 +112,7 @@ auto_connect = false
 #### Command Description
 
 The complete slash-command set (canonical names, `Tab`-completable):
-`/connect`, `/cron`, `/delete`, `/dir`, `/load`, `/mcp`, `/models`,
+`/btw`, `/connect`, `/cron`, `/delete`, `/dir`, `/load`, `/mcp`, `/models`,
 `/new`, `/save`, `/remote`, `/sandbox`, `/sessions`, `/skills`
 (`apps/endside/src/input/slash_complete.rs`).
 
@@ -135,12 +135,34 @@ The complete slash-command set (canonical names, `Tab`-completable):
 | `/save [name]` | Save a manual checkpoint (auto-names when omitted) |
 | `/load [name]` | Open the manual/auto snapshot list, or load a named manual snapshot |
 | `/delete` | Delete the selected conversation from the current session |
+| `/btw [question]` | Open a one-shot side-question overlay against the current session context; no argument opens an empty question input (local mode only) |
 
 Sources: all slash-command dispatch (`/remote` including its `status`/`off`/
 `close`/URL argument handling, `/sessions`, `/new`, `/connect`, `/models`,
-`/mcp`, `/skills`, `/sandbox`, `/cron`, `/save`, `/load`, `/delete`) lives in
+`/mcp`, `/skills`, `/sandbox`, `/cron`, `/save`, `/load`, `/delete`, `/btw`) lives in
 `apps/endside/src/input/event_key.rs`; `/dir` (and its `/cd` alias) is resolved in
 `apps/endside/src/services/workspace.rs`.
+
+#### One-shot side questions (`/btw`)
+
+`/btw <question>` asks the model a question against the **already persisted**
+conversation (system prompt + `loop_state.messages`) without starting a turn:
+
+- The answer streams into a centered overlay; `Esc` closes it (cancelling a
+  running request), `c` copies the answer, and `j`/`k`, `↑`/`↓`,
+  `PageUp`/`PageDown` scroll it.
+- Nothing is written back: no transcript message, no session-store mutation,
+  no tool execution, no snapshot/trace.
+- No tools are exposed. The model sees the same system prompt and history as
+  the last completed turn, with the btw instruction appended as the tail user
+  message — the `[system, history]` prefix stays cache-compatible, while the
+  system prompt is never rewritten and old history is never trimmed (a
+  near-limit session returns an error instead).
+- Local mode only: `/remote` sessions report that `/btw` is unavailable, since
+  the daemon owns the conversation snapshot. The feature has no wire protocol
+  in this iteration.
+- Works while a main turn is running; it does not change the main turn's
+  loading state or cancel token.
 
 #### Provider / model list refresh (`/connect`)
 

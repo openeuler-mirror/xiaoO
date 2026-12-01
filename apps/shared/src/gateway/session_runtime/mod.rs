@@ -6,6 +6,6 @@ pub use bindings::SessionRuntimeBindings;
 pub(crate) use factory::AppRuntimeFactory;
 pub(crate) use factory::AppRuntimeFactoryError;
 pub use resolver::{
-    ResolvedSessionRuntime, SessionRuntimeBuildInput, SessionRuntimeDescriptor,
+    ResolvedBtwRuntime, ResolvedSessionRuntime, SessionRuntimeBuildInput, SessionRuntimeDescriptor,
     SessionRuntimeResolveError, SessionRuntimeResolver,
 };

@@ -20,6 +20,24 @@ impl App {
             return self.handle_api_key_dialog_mouse(mouse_event);
         }
 
+        if self.state.btw_dialog.is_some() {
+            // The overlay owns the screen: wheel over it scrolls the answer,
+            // every other mouse event is swallowed instead of leaking into
+            // the transcript/input behind it.
+            if let Some(dialog) = self.state.btw_dialog.as_mut() {
+                match mouse_event.kind {
+                    MouseEventKind::ScrollDown => {
+                        dialog.scroll_by(MOUSE_WHEEL_SCROLL_LINES as isize)
+                    }
+                    MouseEventKind::ScrollUp => {
+                        dialog.scroll_by(-(MOUSE_WHEEL_SCROLL_LINES as isize))
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+
         if self.state.provider_dialog.is_some() || self.state.models_dialog.is_some() {
             return Ok(());
         }

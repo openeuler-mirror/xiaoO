@@ -8,6 +8,7 @@ use xiaoo_shared::config_identity::ConfigFileIdentity;
 use xiaoo_shared::session_diff::SessionDiffTracker;
 
 use crate::backend::GatewayBackendConfig;
+use crate::btw_dialog::BtwDialog;
 use crate::chat::{
     default_provider_list, merge_config_provider, ChatState, Message, TodoMessageState,
 };
@@ -573,6 +574,8 @@ pub struct AppState {
     pub slash: SlashState,
     pub file_mention: FileMentionState,
     pub interaction_prompt: Option<InteractionPromptState>,
+    /// One-shot `/btw` side-question overlay (local mode only).
+    pub btw_dialog: Option<BtwDialog>,
     pub render_state: RenderState,
     /// Active text selection in the transcript area, if any.
     pub transcript_selection: Option<TranscriptSelection>,
@@ -635,6 +638,7 @@ impl AppState {
             slash: SlashState::default(),
             file_mention: FileMentionState::default(),
             interaction_prompt: None,
+            btw_dialog: None,
             render_state: RenderState::default(),
             external_commands: load_external_commands(),
             transcript_selection: None,
@@ -716,6 +720,7 @@ impl AppState {
         self.file_mention = FileMentionState::default();
         self.reasoning_effort = self.agent_config.llm.reasoning_effort;
         self.interaction_prompt = None;
+        self.btw_dialog = None;
         self.render_state = RenderState::default();
         self.transcript_selection = None;
         self.copy_notice = None;

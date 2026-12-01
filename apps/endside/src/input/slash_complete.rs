@@ -13,6 +13,10 @@ pub struct SlashCommandSpec {
 /// Canonical slash commands (ASCII only).
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
+        name: "/btw",
+        summary: "向当前会话上下文发起一次性侧问，不写入主对话（仅本地模式）。",
+    },
+    SlashCommandSpec {
         name: "/connect",
         summary: "打开 provider / model 选择窗口并连接当前后端。",
     },

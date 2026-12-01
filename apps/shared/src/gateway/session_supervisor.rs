@@ -1721,7 +1721,7 @@ fn terminal_from_outcome(
 /// tool_use (which providers reject). After every suspended call of a turn is
 /// resolved this is a no-op; it only fires for a sibling stranded by a stop
 /// short-circuit in the same batch.
-fn drop_unanswered_tool_uses(messages: &mut [agent_types::ChatMessage]) {
+pub(crate) fn drop_unanswered_tool_uses(messages: &mut [agent_types::ChatMessage]) {
     use agent_types::llm::{ContentBlock, MessageRole};
     let answered: std::collections::HashSet<String> = messages
         .iter()
