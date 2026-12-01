@@ -30,7 +30,6 @@ impl Drop for TestEnv {
 async fn test_env() -> TestEnv {
     let _lock = ENV_LOCK.lock().await;
     std::env::set_var("MCP_STREAMABLE_HTTP_TEST_TOKEN", "test-token");
-    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
     TestEnv { _lock }
 }
 
@@ -758,7 +757,7 @@ async fn initialize_captures_session_and_subsequent_calls_send_streamable_header
     let _environment = test_env().await;
     std::env::set_var("MCP_STREAMABLE_HTTP_TEST_TOKEN", "old-token");
     let server = FixtureServer::start(ListResponse::Correct).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     std::env::set_var("MCP_STREAMABLE_HTTP_TEST_TOKEN", "test-token");
 
     let initialized = client.initialize().await.unwrap();
@@ -791,7 +790,7 @@ async fn initialize_captures_session_and_subsequent_calls_send_streamable_header
 async fn close_deletes_the_active_streamable_http_session_once() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::Correct).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     client.close().await.unwrap();
@@ -805,7 +804,7 @@ async fn close_deletes_the_active_streamable_http_session_once() {
 async fn close_waits_for_session_recovery_then_deletes_the_recovered_session() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::RecoveryBlocksConcurrentRequest).await;
-    let client = Arc::new(McpClient::connect(&server.config()).await.unwrap());
+    let client = Arc::new(McpClient::connect_loopback(&server.config()).await.unwrap());
     client.initialize().await.unwrap();
 
     let recovering_request = tokio::spawn({
@@ -841,7 +840,7 @@ async fn close_waits_for_session_recovery_then_deletes_the_recovered_session() {
 async fn rejects_an_unsupported_streamable_http_protocol_version() {
     let _environment = test_env().await;
     let server = FixtureServer::start_with_protocol(ListResponse::Correct, "2024-11-05").await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
 
     let error = client.initialize().await.unwrap_err();
     assert!(matches!(error, McpError::HandshakeFailed(message) if message.contains("2024-11-05")));
@@ -851,7 +850,7 @@ async fn rejects_an_unsupported_streamable_http_protocol_version() {
 async fn retries_a_rate_limited_initialize_once_within_the_request_deadline() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::RateLimitsInitializeOnce).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
 
     assert!(client.initialize().await.is_ok());
     assert_eq!(server.count_method("initialize").await, 2);
@@ -862,7 +861,7 @@ async fn retries_a_rate_limited_initialize_once_within_the_request_deadline() {
 async fn reinitializes_once_when_a_session_request_returns_not_found() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::SessionExpiredThenCorrect).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(client.list_tools().await.is_ok());
@@ -885,7 +884,7 @@ async fn reinitializes_once_when_a_session_request_returns_not_found() {
 async fn session_not_found_recovery_is_bounded_to_one_retry() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::SessionAlwaysExpired).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(matches!(client.list_tools().await, Err(McpError::Http(_))));
@@ -897,7 +896,7 @@ async fn session_not_found_recovery_is_bounded_to_one_retry() {
 async fn get_not_found_recovers_the_session_and_retries_the_original_request_once() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::GetSessionExpiredThenCorrect).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(client.list_tools().await.is_ok());
@@ -919,7 +918,7 @@ async fn get_not_found_session_recovery_keeps_the_original_request_deadline() {
     let server = FixtureServer::start(ListResponse::GetSessionRecoveryExceedsDeadline).await;
     let mut config = server.config();
     config.timeout_ms = 80;
-    let client = McpClient::connect(&config).await.unwrap();
+    let client = McpClient::connect_loopback(&config).await.unwrap();
     client.initialize().await.unwrap();
 
     let started = tokio::time::Instant::now();
@@ -935,7 +934,7 @@ async fn get_not_found_session_recovery_keeps_the_original_request_deadline() {
 async fn stale_concurrent_request_does_not_clear_a_newer_session() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::ConcurrentSessionExpiry).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let (first, second) = tokio::join!(client.list_tools(), client.list_tools());
@@ -949,7 +948,7 @@ async fn stale_concurrent_request_does_not_clear_a_newer_session() {
 async fn requests_started_during_recovery_wait_and_use_the_recovered_session() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::RecoveryBlocksConcurrentRequest).await;
-    let client = Arc::new(McpClient::connect(&server.config()).await.unwrap());
+    let client = Arc::new(McpClient::connect_loopback(&server.config()).await.unwrap());
     client.initialize().await.unwrap();
 
     let first = tokio::spawn({
@@ -1011,7 +1010,7 @@ async fn requests_started_during_recovery_wait_and_use_the_recovered_session() {
 async fn recovery_failure_is_returned_to_waiters_without_a_sessionless_retry() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::ConcurrentRecoveryFailure).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let (first, second) = tokio::join!(client.list_tools(), client.list_tools());
@@ -1039,7 +1038,7 @@ async fn waiting_for_the_recovery_mutex_is_bounded_by_the_original_deadline() {
     let server = FixtureServer::start(ListResponse::RecoveryMutexDeadline).await;
     let mut config = server.config();
     config.timeout_ms = 400;
-    let client = Arc::new(McpClient::connect(&config).await.unwrap());
+    let client = Arc::new(McpClient::connect_loopback(&config).await.unwrap());
     client.initialize().await.unwrap();
 
     let first = tokio::spawn({
@@ -1070,7 +1069,7 @@ async fn waiting_for_the_recovery_mutex_is_bounded_by_the_original_deadline() {
 async fn captures_a_session_id_only_from_a_successful_initialize() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::FailedInitializeSession).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
 
     assert!(matches!(
         client.initialize().await,
@@ -1095,7 +1094,7 @@ async fn rejects_empty_or_non_visible_ascii_session_ids_without_installing_them(
 
     for list_response in [ListResponse::EmptySessionId, ListResponse::InvalidSessionId] {
         let server = FixtureServer::start(list_response).await;
-        let client = McpClient::connect(&server.config()).await.unwrap();
+        let client = McpClient::connect_loopback(&server.config()).await.unwrap();
         let error = client.initialize().await.unwrap_err();
         assert!(
             matches!(error, McpError::Protocol(ref message) if message.contains("MCP-Session-Id")),
@@ -1115,7 +1114,7 @@ async fn rejects_empty_or_non_visible_ascii_session_ids_without_installing_them(
 async fn rejects_a_streamable_response_with_the_wrong_json_rpc_id() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::WrongId).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let error = client.list_tools().await.unwrap_err();
@@ -1134,7 +1133,7 @@ async fn waits_for_the_matching_json_rpc_response_among_non_matching_sse_events(
         ListResponse::ServerRequestThenResponse,
     ] {
         let server = FixtureServer::start(list_response).await;
-        let client = McpClient::connect(&server.config()).await.unwrap();
+        let client = McpClient::connect_loopback(&server.config()).await.unwrap();
         client.initialize().await.unwrap();
 
         assert!(
@@ -1167,7 +1166,7 @@ async fn rejects_sensitive_and_transport_managed_fixed_headers_at_connect() {
         config
             .headers
             .insert(name.to_string(), "override".to_string());
-        let result = McpClient::connect(&config).await;
+        let result = McpClient::connect_loopback(&config).await;
         assert!(
             matches!(result, Err(McpError::Protocol(message)) if message.contains("header")),
             "header {name} unexpectedly accepted"
@@ -1179,7 +1178,7 @@ async fn rejects_sensitive_and_transport_managed_fixed_headers_at_connect() {
 async fn does_not_follow_cross_origin_redirects_with_streamable_http_headers() {
     let _environment = test_env().await;
     let server = RedirectFixture::start().await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let result = client.list_tools().await;
@@ -1197,7 +1196,7 @@ async fn applies_one_timeout_deadline_to_response_headers_and_sse_body() {
     let server = FixtureServer::start(ListResponse::TimeoutHeadersAndBody).await;
     let mut config = server.config();
     config.timeout_ms = 80;
-    let client = McpClient::connect(&config).await.unwrap();
+    let client = McpClient::connect_loopback(&config).await.unwrap();
     client.initialize().await.unwrap();
 
     let started = tokio::time::Instant::now();
@@ -1212,7 +1211,7 @@ async fn cancels_a_timed_out_non_initialize_request_with_its_original_id() {
     let server = FixtureServer::start(ListResponse::NeverCompletes).await;
     let mut config = server.config();
     config.timeout_ms = 80;
-    let client = McpClient::connect(&config).await.unwrap();
+    let client = McpClient::connect_loopback(&config).await.unwrap();
     client.initialize().await.unwrap();
 
     let error = client.list_tools().await.unwrap_err();
@@ -1233,7 +1232,7 @@ async fn never_cancels_a_timed_out_initialize_request() {
     let server = FixtureServer::start(ListResponse::InitializeNeverCompletes).await;
     let mut config = server.config();
     config.timeout_ms = 80;
-    let client = McpClient::connect(&config).await.unwrap();
+    let client = McpClient::connect_loopback(&config).await.unwrap();
 
     assert!(matches!(
         client.initialize().await,
@@ -1246,7 +1245,7 @@ async fn never_cancels_a_timed_out_initialize_request() {
 async fn accepts_case_insensitive_sse_content_type() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::UppercaseSse).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
     assert!(client.list_tools().await.is_ok());
 }
@@ -1255,7 +1254,7 @@ async fn accepts_case_insensitive_sse_content_type() {
 async fn rejects_notification_success_with_a_body() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::BadNotification).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     let error = client.initialize().await.unwrap_err();
     assert!(matches!(error, McpError::Protocol(message) if message.contains("empty body")));
 }
@@ -1264,7 +1263,7 @@ async fn rejects_notification_success_with_a_body() {
 async fn rejects_notification_response_without_accepted_status() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::WrongNotificationStatus).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     let error = client.initialize().await.unwrap_err();
     assert!(matches!(error, McpError::Http(message) if message.contains("200")));
 }
@@ -1273,7 +1272,7 @@ async fn rejects_notification_response_without_accepted_status() {
 async fn reconnects_sse_after_eof_with_last_event_id() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::ResumableSse).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(client.list_tools().await.is_ok());
@@ -1288,7 +1287,7 @@ async fn reconnects_sse_after_eof_with_last_event_id() {
 async fn rejects_a_successful_sse_recovery_get_without_event_stream_content_type() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::WrongRecoveryContentType).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let error = client.list_tools().await.unwrap_err();
@@ -1304,7 +1303,7 @@ async fn rejects_a_successful_sse_recovery_get_without_event_stream_content_type
 async fn empty_sse_event_id_clears_the_reconnect_cursor() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::EmptyEventIdResets).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(matches!(
@@ -1320,7 +1319,7 @@ async fn sse_retry_delay_is_bounded_by_the_original_request_deadline() {
     let server = FixtureServer::start(ListResponse::RetryExceedsDeadline).await;
     let mut config = server.config();
     config.timeout_ms = 80;
-    let client = McpClient::connect(&config).await.unwrap();
+    let client = McpClient::connect_loopback(&config).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(matches!(
@@ -1334,7 +1333,7 @@ async fn sse_retry_delay_is_bounded_by_the_original_request_deadline() {
 async fn premature_sse_eof_without_an_event_id_is_a_disconnect_not_a_cancellation() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::DisconnectWithoutEventId).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(matches!(
@@ -1349,7 +1348,7 @@ async fn premature_sse_eof_without_an_event_id_is_a_disconnect_not_a_cancellatio
 async fn sse_resume_is_bounded_to_one_get_after_premature_eof() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::ResumeStillDisconnects).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     assert!(matches!(
@@ -1364,7 +1363,7 @@ async fn sse_resume_is_bounded_to_one_get_after_premature_eof() {
 async fn concurrent_sse_resumes_track_last_event_id_per_post_response() {
     let _environment = test_env().await;
     let server = FixtureServer::start(ListResponse::ConcurrentResumableSse).await;
-    let client = McpClient::connect(&server.config()).await.unwrap();
+    let client = McpClient::connect_loopback(&server.config()).await.unwrap();
     client.initialize().await.unwrap();
 
     let (first, second) = tokio::join!(client.list_tools(), client.list_tools());

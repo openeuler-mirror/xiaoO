@@ -557,6 +557,7 @@ fn failed_outcome(
 /// is set synchronously so the UI can show "refreshing…" immediately.
 #[tokio::test]
 async fn opening_connect_schedules_fetch_for_active_provider() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let _mock = server
         .mock("GET", "/v1/models")
@@ -597,6 +598,7 @@ async fn opening_connect_schedules_fetch_for_active_provider() {
 /// endpoint without fiddling with environment variables.
 #[tokio::test]
 async fn fetched_official_list_replaces_dialog_models_end_to_end() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -704,6 +706,7 @@ async fn outcome_for_provider_missing_from_catalog_falls_back_to_builtin() {
 /// session rebuild resetting the state to `Builtin` is a separate path).
 #[tokio::test]
 async fn ctrl_r_force_refreshes_past_failure_backoff() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -753,6 +756,7 @@ async fn ctrl_r_force_refreshes_past_failure_backoff() {
 /// they just select a model and fire no request.
 #[tokio::test]
 async fn provider_switch_refetches_only_when_provider_changes() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let _mock = server
         .mock("GET", "/v1/models")
@@ -808,6 +812,7 @@ async fn provider_switch_refetches_only_when_provider_changes() {
 
 #[tokio::test]
 async fn stale_loading_does_not_block_a_new_fetch() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")

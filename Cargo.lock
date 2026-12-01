@@ -2115,6 +2115,7 @@ dependencies = [
  "async-trait",
  "axum",
  "futures-util",
+ "mcp",
  "process-coordination",
  "reqwest",
  "serde",

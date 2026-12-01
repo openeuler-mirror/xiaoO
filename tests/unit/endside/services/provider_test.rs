@@ -896,6 +896,7 @@ fn pin_configured_model_keeps_list_untouched_when_present_or_blank() {
 /// parsing `data[].id`. Hits a local mockito endpoint; no network.
 #[tokio::test]
 async fn fetch_provider_models_parses_openai_style_model_list() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -931,6 +932,7 @@ async fn fetch_provider_models_parses_openai_style_model_list() {
 /// OpenAI-compatible" assumptions.
 #[tokio::test]
 async fn fetch_provider_models_uses_anthropic_protocol_shape() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -960,6 +962,7 @@ async fn fetch_provider_models_uses_anthropic_protocol_shape() {
 
 #[tokio::test]
 async fn fetch_provider_models_reports_http_error() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -990,6 +993,7 @@ async fn fetch_provider_models_reports_http_error() {
 
 #[tokio::test]
 async fn fetch_provider_models_reports_empty_list_as_ok_empty() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")
@@ -1079,6 +1083,7 @@ async fn fetch_provider_models_reports_unsupported_before_missing_api_key() {
 
 #[tokio::test]
 async fn fetched_model_labels_cannot_inject_terminal_control_sequences() {
+    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/v1/models")

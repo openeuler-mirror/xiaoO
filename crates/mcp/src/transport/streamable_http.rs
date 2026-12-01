@@ -157,7 +157,10 @@ impl From<McpError> for RequestAttemptError {
 }
 
 impl StreamableHttpTransport {
-    pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
+    pub async fn connect(
+        config: &McpServerConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, McpError> {
         let url = config.url.clone().ok_or_else(|| {
             McpError::Protocol("streamable_http transport requires `url`".to_string())
         })?;
@@ -171,7 +174,7 @@ impl StreamableHttpTransport {
                 .map_err(|e| McpError::Protocol(format!("invalid HTTP header value: {e}")))?;
             headers.insert(name, value);
         }
-        let http = with_forced_http1(HttpClient::builder())
+        let http = with_forced_http1(builder)
             .connect_timeout(std::time::Duration::from_millis(config.timeout_ms))
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())

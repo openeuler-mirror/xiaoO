@@ -292,7 +292,7 @@ impl ResponsesProvider {
             signing_key: signing_key.finalize().into_bytes().into(),
             entries: Default::default(),
         };
-        let client = crate::http::with_forced_http1(reqwest::Client::builder())
+        let client = crate::http::client_builder(endpoint.as_str())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| route_error())?;

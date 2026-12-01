@@ -6,6 +6,7 @@
 //!
 //! （feature 门控在 `lib.rs` 的 `#[cfg]` mod 声明上，文件内不重复。）
 
+pub use llm_client::http::direct_loopback_http;
 use std::sync::Arc;
 
 use agent_contracts::{LlmProvider, ProviderCapabilities};
