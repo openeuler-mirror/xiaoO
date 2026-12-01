@@ -8,6 +8,7 @@
 |---|---|---|
 | `unit/` | 单元测试，按 crate 镜像 src 结构 | 源文件尾部一行 `#[cfg(test)] #[path = "…"] mod …;` 声明 |
 | `system/` | 系统测试（Cargo 集成测试） | crate 内 `[[test]]` 显式 `path` 指向包外路径 |
+| 根下辅助文件 | 跨二进制共享的测试基建（如 `loopback_env.rs`） | tests 文件内嵌套 `#[path] mod` 引入 |
 
 `plugins/` 目录（含 `plugins/tests/`）不参与本约定，维持原位不动。
 
@@ -55,6 +56,26 @@ path = "../../tests/system/mcp/streamable_http_test.rs"
 
 `cargo test --workspace` 自动发现；fixture（如 mock server 脚本）放
 `tests/system/<pkg>/fixtures/`，脚本类 fixture 命名 `*_test.py` / `*_test.sh`。
+
+## 回环 HTTP 与代理环境
+
+环境设置 `HTTP(S)_PROXY` 且 `NO_PROXY` 未覆盖回环地址时，reqwest 会把发往
+`127.0.0.1` 测试桩的请求交给环境代理，桩收不到请求。含客户端回环 HTTP 的
+测试二进制必须接线 `tests/loopback_env.rs`：它在测试二进制进入 `main` 之前
+把回环地址合并进 `NO_PROXY`（保留既有条目；仅 Linux 生效），对任意启动方式
+（`cargo test` / `tests/run.sh` / CI）一律生效：
+
+```rust
+// 在该二进制任一已编译入链的 tests 文件头部（相对路径按文件深度调整）：
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+```
+
+当前已接线：`llm-client`（unit）、`xiaoo-endside`（unit）、
+`xiaoo-serverside`（unit）、`mcp_streamable_http`、`serverside_http2_serving`、
+`acp_stdio`。往这些二进制新增用例零成本自动覆盖；新增含客户端回环 HTTP 的
+测试二进制须补一行接线，评审时把关。接线哨兵测试在
+`tests/unit/llm-client/http_test.rs`。
 
 ## 运行方式
 

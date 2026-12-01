@@ -11,6 +11,9 @@ use tokio::{
 #[path = "delegation_test.rs"]
 mod delegation;
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const PROFILE: &str = "org.openeuler.xiaoo/acp";
 const USAGE: &str = "org.openeuler.xiaoo/usage";

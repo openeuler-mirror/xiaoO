@@ -2,6 +2,9 @@ use super::{ensure_external_bind_is_authenticated, Cli, CliAction};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+#[path = "../../loopback_env.rs"]
+mod loopback_env;
+
 fn parse_cli(args: &[&str]) -> Cli {
     Cli::parse(args.iter().map(|arg| arg.to_string())).expect("cli should parse")
 }
