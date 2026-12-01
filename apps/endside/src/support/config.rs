@@ -21,6 +21,8 @@ use xiaoo_shared::skills_support::SkillsConfig as ResolvedSkillsConfig;
 pub use xiaoo_shared::skills_support::SkillsSection;
 use xiaoo_shared::text_utils::non_blank_trimmed;
 
+use super::config_doc;
+
 const DEFAULT_AGENT_ID: &str = "main";
 const DEFAULT_LLM_MAX_TOKENS: u32 = 16384;
 
@@ -229,18 +231,6 @@ impl LlmConfig {
         self.models_normalized = true;
     }
 
-    /// Persisting the flat fields next to the array would self-conflict on reload.
-    fn clear_flat_connection_fields(&mut self) {
-        if self.models.is_empty() {
-            return;
-        }
-        self.provider = String::new();
-        self.model = String::new();
-        self.api_key_env = None;
-        self.api_base = String::new();
-        self.request_headers = RequestHeadersConfig::default();
-    }
-
     /// `/connect` rewrite: a flat form is seeded as one entry (unless
     /// the daemon-owned profile keys keep it flat); a matching entry
     /// moves to index 0, otherwise the selection is inserted there.
@@ -334,7 +324,7 @@ fn insert_selection_as_entry_zero(
 }
 
 /// Daemon-owned profile keys declared: such a file must stay flat.
-fn profiles_owned(llm: &LlmConfig) -> bool {
+pub(crate) fn profiles_owned(llm: &LlmConfig) -> bool {
     let (profiles_present, active_profile_present) = FlatLlmConnection::profile_key_flags(
         llm.profiles
             .as_ref()
@@ -542,37 +532,69 @@ pub struct SubagentRoleConfig {
 }
 
 impl Config {
-    pub fn load_from(path: &Path) -> Result<Self> {
-        Ok(Self::load_from_with_content(path)?.0)
-    }
-
     /// Read and parse the config, returning the content from the same
     /// read: the TUI's identity snapshot must hash the bytes that entered
     /// memory (`ConfigFileIdentity::from_loaded_content`).
     pub fn load_from_with_content(path: &Path) -> Result<(Self, String)> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let mut config: Config = toml::from_str(&content).map_err(|error| {
+        let config = Self::parse_config(&content, path)?;
+        Ok((config, content))
+    }
+
+    /// Parse and normalize; `path` is error context only.
+    pub(crate) fn parse_config(content: &str, path: &Path) -> Result<Self> {
+        let mut config: Config = toml::from_str(content).map_err(|error| {
             // The raw message may quote secrets; keep the location only.
             anyhow::anyhow!(
                 "invalid TOML or config fields in {}{}",
                 path.display(),
-                xiaoo_shared::toml_errors::locate_toml_error(&content, &error)
+                xiaoo_shared::toml_errors::locate_toml_error(content, &error)
             )
         })?;
         config
             .llm
             .normalize_models()
             .with_context(|| format!("invalid llm config in {}", path.display()))?;
-        Ok((config, content))
+        Ok(config)
     }
 
-    /// Save under the cross-process config-file lock. Callers already
-    /// holding the lock across a load→mutate→save cycle must use
-    /// [`Self::save_to_locked`] (a nested `flock` would self-deadlock).
-    pub fn save_to(&self, path: &Path) -> Result<String> {
+    /// `/connect` / `/models` surgical save: edit `original` (the raw
+    /// pre-switch text, empty when the file did not exist) so a diff
+    /// shows only the selection change. Callers already holding the
+    /// config-file lock must use [`Self::save_selection_to_locked`].
+    pub fn save_selection_to(
+        &self,
+        path: &Path,
+        original: &str,
+        before: &LlmConfig,
+    ) -> Result<String> {
         Self::ensure_config_parent_dir(path)?;
-        let _lock = match ConfigFileLock::acquire(path) {
+        let _lock = Self::acquire_lock_or_warn(path);
+        self.save_selection_to_locked(path, original, before)
+    }
+
+    /// Surgical save while the caller already holds the lock: the edited
+    /// text is re-parsed and cross-checked before anything is written.
+    pub fn save_selection_to_locked(
+        &self,
+        path: &Path,
+        original: &str,
+        before: &LlmConfig,
+    ) -> Result<String> {
+        Self::ensure_config_parent_dir(path)?;
+        let new_text = config_doc::apply_selection(original, before, &self.llm)?;
+        let reparsed = Self::parse_config(&new_text, path)?;
+        config_doc::verify_selection_equivalence(&reparsed.llm, &self.llm)?;
+        config_doc::verify_untouched_sections(original, &new_text)?;
+        if new_text != original {
+            write_config_atomically(path, &new_text)?;
+        }
+        Ok(new_text)
+    }
+
+    fn acquire_lock_or_warn(path: &Path) -> Option<ConfigFileLock> {
+        match ConfigFileLock::acquire(path) {
             Ok(lock) => Some(lock),
             Err(error) => {
                 tracing::warn!(
@@ -581,20 +603,7 @@ impl Config {
                 );
                 None
             }
-        };
-        self.save_to_locked(path)
-    }
-
-    /// Save while the caller already holds the config-file lock.
-    pub fn save_to_locked(&self, path: &Path) -> Result<String> {
-        Self::ensure_config_parent_dir(path)?;
-        let mut persisted = self.clone();
-        persisted.agent.remove(PLAN_AGENT_ID);
-        persisted.llm.clear_flat_connection_fields();
-        let content = toml::to_string_pretty(&persisted).context("failed to serialize config")?;
-        write_config_atomically(path, &content)?;
-        // Written bytes let the caller refresh the identity snapshot.
-        Ok(content)
+        }
     }
 
     fn ensure_config_parent_dir(path: &Path) -> Result<()> {

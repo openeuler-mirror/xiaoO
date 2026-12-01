@@ -1,6 +1,43 @@
-use super::{require_tui_bootstrap_config, resolve_context_window, Config, TuiConfig};
+use super::{require_tui_bootstrap_config, resolve_context_window, Config, LlmConfig, TuiConfig};
+use anyhow::{Context, Result};
 use std::path::Path;
 use tempfile::tempdir;
+
+impl LlmConfig {
+    /// Flat keys next to the array would self-conflict on reload; legacy
+    /// full-rewrite writer only.
+    fn clear_flat_connection_fields(&mut self) {
+        if self.models.is_empty() {
+            return;
+        }
+        self.provider = String::new();
+        self.model = String::new();
+        self.api_key_env = None;
+        self.api_base = String::new();
+        self.request_headers = Default::default();
+    }
+}
+
+impl Config {
+    /// Tests-only convenience; production uses [`Self::load_from_with_content`].
+    pub fn load_from(path: &Path) -> Result<Self> {
+        Ok(Self::load_from_with_content(path)?.0)
+    }
+
+    /// Legacy full-rewrite save (comments and formatting lost),
+    /// test-retained; the model switch uses [`Self::save_selection_to`].
+    pub fn save_to(&self, path: &Path) -> Result<String> {
+        Self::ensure_config_parent_dir(path)?;
+        let _lock = Self::acquire_lock_or_warn(path);
+        let mut persisted = self.clone();
+        persisted.agent.remove(super::PLAN_AGENT_ID);
+        persisted.llm.clear_flat_connection_fields();
+        let content = toml::to_string_pretty(&persisted).context("failed to serialize config")?;
+        super::write_config_atomically(path, &content)?;
+        // Written bytes let the caller refresh the identity snapshot.
+        Ok(content)
+    }
+}
 
 fn valid_config() -> Config {
     let mut config = Config::default();

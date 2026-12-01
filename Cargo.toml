@@ -54,6 +54,7 @@ arboard = { version = "3", default-features = false }
 base64 = "0.22"
 crossterm = { version = "0.28", features = ["event-stream"] }
 toml = "0.8"
+toml_edit = "0.22"
 parking_lot = "0.12"
 futures = "0.3"
 futures-util = "0.3"

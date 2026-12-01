@@ -132,6 +132,9 @@ model = "deepseek-chat"
 "#,
     )
     .expect("write config");
+    // Seed the secret store so the availability check is host-independent.
+    xiaoo_shared::llm_secrets::save_llm_secret(&path, "DEEPSEEK_API_KEY", "test-key")
+        .expect("save secret");
 
     let report = inspect_config_file(&path, &ConfigInspectOverrides::default());
 
@@ -145,4 +148,5 @@ model = "deepseek-chat"
     assert!(!report.profiles[1].active);
     assert_eq!(report.profiles[1].provider, "deepseek");
     assert_eq!(report.profiles[1].model, "deepseek-chat");
+    assert_eq!(report.profiles[1].api_key_status, "available");
 }
