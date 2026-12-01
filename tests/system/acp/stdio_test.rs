@@ -15,6 +15,7 @@ mod delegation;
 mod loopback_env;
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const NUMERIC_TEST_BEARER: u64 = 743_861_520_947;
 const PROFILE: &str = "org.openeuler.xiaoo/acp";
 const USAGE: &str = "org.openeuler.xiaoo/usage";
 
@@ -166,6 +167,7 @@ fn spawn_agent(config: &Path, cwd: &Path, home: &Path) -> Agent {
         .env("XIAOO_CONFIG", home.join("unexpected-default-config.toml"))
         .env("ACP_TEST_KEY", "isolated-test-token")
         .env("ACP_TEST_OTHER_KEY", "separate-fixture-credential")
+        .env("ACP_TEST_NUMERIC_KEY", NUMERIC_TEST_BEARER.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

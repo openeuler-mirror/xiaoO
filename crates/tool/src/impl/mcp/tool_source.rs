@@ -17,11 +17,22 @@ pub(super) struct McpDiscoveredTool {
 /// resolver does this via `mcp::init_mcp_tools(...).await`.
 pub struct McpToolSource {
     servers: Vec<McpServerWithTools>,
+    confirm_server_errors: bool,
 }
 
 impl McpToolSource {
     pub fn new(servers: Vec<McpServerWithTools>) -> Self {
-        Self { servers }
+        Self {
+            servers,
+            confirm_server_errors: false,
+        }
+    }
+
+    /// Report a JSON-RPC error as a completed tool failure for callers that
+    /// track whether the server confirmed the result.
+    pub fn with_confirmed_server_errors(mut self) -> Self {
+        self.confirm_server_errors = true;
+        self
     }
 
     fn collect(&self) -> Vec<McpDiscoveredTool> {
@@ -45,8 +56,12 @@ impl ToolSource for McpToolSource {
             .into_iter()
             .map(|d| {
                 let spec = McpToolSpec::new(&d);
-                let executor =
-                    McpToolExecutor::new(Arc::clone(&spec), d.client, d.tool.name.clone());
+                let executor = McpToolExecutor::new(
+                    Arc::clone(&spec),
+                    d.client,
+                    d.tool.name.clone(),
+                    self.confirm_server_errors,
+                );
                 DiscoveredTool {
                     spec: spec as Arc<dyn agent_contracts::tool::ToolSpecView>,
                     executor: Arc::new(executor),

@@ -27,6 +27,7 @@ const DEFAULT_INITIALIZE_RATE_LIMIT_RETRY_DELAY: std::time::Duration =
 /// and negotiated state; bearer values are read from the environment for each
 /// request and are never retained.
 pub struct StreamableHttpTransport {
+    direct: bool,
     url: String,
     http: HttpClient,
     timeout_ms: u64,
@@ -158,6 +159,14 @@ impl From<McpError> for RequestAttemptError {
 
 impl StreamableHttpTransport {
     pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
+        Self::connect_with_route(config, false).await
+    }
+
+    pub(crate) async fn connect_direct(config: &McpServerConfig) -> Result<Self, McpError> {
+        Self::connect_with_route(config, true).await
+    }
+
+    async fn connect_with_route(config: &McpServerConfig, direct: bool) -> Result<Self, McpError> {
         let url = config.url.clone().ok_or_else(|| {
             McpError::Protocol("streamable_http transport requires `url`".to_string())
         })?;
@@ -171,14 +180,17 @@ impl StreamableHttpTransport {
                 .map_err(|e| McpError::Protocol(format!("invalid HTTP header value: {e}")))?;
             headers.insert(name, value);
         }
-        let http = with_forced_http1(HttpClient::builder())
+        let builder = with_forced_http1(HttpClient::builder())
             .connect_timeout(std::time::Duration::from_millis(config.timeout_ms))
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if direct { builder.no_proxy() } else { builder };
+        let http = builder
             .build()
             .map_err(|e| McpError::Http(format_error(&e)))?;
 
         Ok(Self {
+            direct,
             url,
             http,
             timeout_ms: config.timeout_ms,
@@ -770,7 +782,9 @@ impl StreamableHttpTransport {
         };
         let parsed = match first_attempt {
             Ok(parsed) => parsed,
-            Err(RequestAttemptError::SessionNotFound { session, .. }) if method != "initialize" => {
+            Err(RequestAttemptError::SessionNotFound { session, .. })
+                if method != "initialize" && !(self.direct && method == "tools/call") =>
+            {
                 self.recover_session(&session, deadline).await?;
                 self.request_once(&body, id, deadline)
                     .await

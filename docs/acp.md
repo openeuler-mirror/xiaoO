@@ -48,8 +48,8 @@ returned `protocolVersion: 1`. Agent capabilities advertise the
 
 | Method | Behavior |
 | --- | --- |
-| `session/new` | Requires an absolute `cwd` and an empty `mcpServers` array. Use `_meta["org.openeuler.xiaoo/acp"].modelProfile` to select an initial profile. |
-| `session/load` | Replays the history of an idle session on the same connection. Supply its current ID, the same logical `cwd`, and an empty `mcpServers` array. |
+| `session/new` | Requires an absolute `cwd`. Supply either an empty `mcpServers` array or approved Streamable HTTP entries. Use `_meta["org.openeuler.xiaoo/acp"].modelProfile` to select an initial profile. |
+| `session/load` | Replays the history of an idle session on the same connection. Supply its current ID, the same logical `cwd`, and the same approved MCP bindings. |
 | `session/set_config_option` | Set the `model` option to a configured profile ID while the session is idle. Subsequent turns keep the history and use the selected model. |
 | `session/prompt` | Accepts text and resource links as context. Resource links contribute their name and URI as text. Agent text and reasoning deltas are sent through `session/update` before the final response. One prompt may be active per session. |
 | `session/cancel` | Cancels the current prompt for the given session. A cancelled prompt finishes with `stopReason: "cancelled"`. |
@@ -59,9 +59,28 @@ If the provider restarts or replaces text already queued for delivery, the
 prompt returns an error. Clients should discard the failed prompt's partial
 updates.
 
-Both profiles reject nonempty MCP server lists, including the stdio MCP
-configuration that general ACP v1 agents support. Custom system prompts, extra
-workspace roots, and loading an old ID after process exit are unsupported.
+Client-supplied system prompts, extra workspace roots, and loading an old ID
+after process exit are unsupported.
+
+### Streamable HTTP MCP
+
+In controlled coding mode, the launcher can configure `[mcp_servers.<id>]`
+with an HTTP(S) `url`, an explicit `tools` list, and an optional
+`bearer_token_env`. Clients select a configured server by its name and URL
+with `type: "http"` and empty `headers`. The launcher supplies the
+authorization reference. Client headers and MCP metadata must be empty.
+The agent validates every binding before connecting. It uses direct requests,
+rejects redirects, and exposes only approved tools as `mcp__<id>__<tool>`.
+A catalog is rejected if an approved tool's description or input schema
+contains a credential known to the launcher.
+
+Each imported session establishes its own approved connections. MCP operations
+follow the turn's tool policy and the same permission mode as delegated tools.
+An unconfirmed MCP call fences the session from further prompts and exports.
+Session close and EOF attempt to release the connection. If remote release
+cannot be confirmed, `session/close` returns an error and retires the local
+session ID. The client coordinates external state needed for recovery
+alongside the workspace snapshot.
 
 Prompt responses carry `_meta["org.openeuler.xiaoo/usage"]` with `version: 1`,
 `inputTokens`, `outputTokens` and `status`. Counts are the provider-reported

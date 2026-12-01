@@ -43,6 +43,7 @@ use crate::backend::{BackendError, BackendManager};
 use super::controlled_delegation::{
     registry, restrict, ClientOperationCapabilities, ControlledToolClient,
 };
+use super::controlled_mcp::ControlledMcpSet;
 use super::controlled_state::{decode_plan, encode_plan, PortableContext};
 use super::llm_assembly::{build_llm_provider, LlmAssemblyInput};
 use super::{
@@ -53,6 +54,13 @@ use super::{
 };
 
 static CONFIGURED_CREDENTIALS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn remember_configured_credential(key: String) {
+    CONFIGURED_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key);
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,10 +125,7 @@ impl ControlledModelProfile {
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
         .ok_or_else(|| anyhow::anyhow!("model credential unavailable"))?;
-        CONFIGURED_CREDENTIALS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key.clone());
+        remember_configured_credential(key.clone());
         Ok(key)
     }
 
@@ -472,6 +477,7 @@ impl ControlledSession {
         profile: &ControlledModelProfile,
         capabilities: ClientOperationCapabilities,
         client: Arc<dyn ControlledToolClient>,
+        mcp: &ControlledMcpSet,
         role: ControlledRole,
         initial: PortableContext,
     ) -> anyhow::Result<Self> {
@@ -488,7 +494,7 @@ impl ControlledSession {
             cwd,
             profile,
             backend,
-            registry(&builtins, capabilities, client)?,
+            registry(&builtins, capabilities, client, mcp)?,
             role,
             initial,
         )
@@ -831,7 +837,9 @@ fn value_contains_credential(value: &serde_json::Value, credentials: &HashSet<St
         serde_json::Value::Object(fields) => fields
             .iter()
             .any(|(key, value)| contains(key) || value_contains_credential(value, credentials)),
-        _ => false,
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
+            contains(&value.to_string())
+        }
     }
 }
 

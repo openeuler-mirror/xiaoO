@@ -51,11 +51,25 @@ impl McpClient {
             Transport::StreamableHttp => Arc::new(StreamableHttpTransport::connect(config).await?),
         };
 
-        Ok(Self {
+        Ok(Self::with_transport(config, transport))
+    }
+
+    pub async fn connect_direct_http(config: &McpServerConfig) -> Result<Self, McpError> {
+        if config.transport != Transport::StreamableHttp {
+            return Err(McpError::Protocol(
+                "direct MCP requires Streamable HTTP".into(),
+            ));
+        }
+        let transport = Arc::new(StreamableHttpTransport::connect_direct(config).await?);
+        Ok(Self::with_transport(config, transport))
+    }
+
+    fn with_transport(config: &McpServerConfig, transport: Arc<dyn McpTransport>) -> Self {
+        Self {
             transport,
             server_name: config.name.clone(),
             next_id: AtomicU64::new(1),
-        })
+        }
     }
 
     pub fn server_name(&self) -> &str {

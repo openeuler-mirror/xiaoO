@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
+use xiaoo_shared::gateway::controlled_mcp::ControlledMcpProfile;
 use xiaoo_shared::gateway::controlled_session::{ControlledModelProfile, ControlledRole};
 
 use crate::build_identity;
@@ -21,6 +22,8 @@ struct Config {
     #[serde(default)]
     roles: BTreeMap<String, ControlledRole>,
     default_role: Option<String>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, ControlledMcpProfile>,
 }
 
 impl Config {
@@ -54,6 +57,14 @@ impl Config {
         for (id, role) in &config.roles {
             ensure!(!id.is_empty(), "role profile identifier must be nonempty");
             role.validate()?;
+        }
+        ensure!(
+            config.mcp_servers.is_empty()
+                || (config.delegation.enabled() && config.mcp_servers.len() <= 8),
+            "HTTP MCP requires delegated tools and at most eight approved servers"
+        );
+        for (id, profile) in &config.mcp_servers {
+            profile.validate(id)?;
         }
         ensure!(
             config
