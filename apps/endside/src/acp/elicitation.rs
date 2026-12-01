@@ -8,7 +8,7 @@ use xiaoo_shared::gateway::{
     controlled_session::ControlledSession,
 };
 
-const ANSWER_BYTES: u32 = 4096;
+const ANSWER_CHARS: u32 = 4096;
 // Keep the complete JSON result below the runtime's file-backed truncation threshold.
 const FORM_OUTPUT_BYTES: usize = 32 * 1024;
 
@@ -76,7 +76,7 @@ impl QuestionForm {
                     answer: ConfirmAnswer::from(value),
                 },
                 (QuestionItem::TextInput { prompt, .. }, Text(value))
-                    if value.len() <= ANSWER_BYTES as usize =>
+                    if value.chars().count() <= ANSWER_CHARS as usize =>
                 {
                     AnswerItem::Text {
                         prompt,
@@ -91,7 +91,7 @@ impl QuestionForm {
                         allow_custom_input,
                     },
                     Text(value),
-                ) if value.len() <= ANSWER_BYTES as usize
+                ) if value.chars().count() <= ANSWER_CHARS as usize
                     && (allow_custom_input || options.contains(&value)) =>
                 {
                     AnswerItem::Choice {
@@ -119,5 +119,9 @@ fn field_name(index: usize) -> String {
 fn text_property(prompt: &str) -> acp::StringPropertySchema {
     acp::StringPropertySchema::new()
         .title(prompt.to_owned())
-        .max_length(ANSWER_BYTES)
+        .max_length(ANSWER_CHARS)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp/elicitation_test.rs"]
+mod tests;
