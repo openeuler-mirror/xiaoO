@@ -248,16 +248,6 @@ fn temp_config_with(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-fn loopback_runtime() -> GatewayRuntime {
-    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
-    runtime.http_client = reqwest::Client::builder()
-        .connect_timeout(crate::gateway_api::http_timeouts::resolve_http_connect_timeout())
-        .no_proxy()
-        .build()
-        .unwrap();
-    runtime
-}
-
 /// Standard 200-OK health mock shared by every connect-path case.
 async fn health_mock(server: &mut mockito::Server, body: impl AsRef<[u8]>) -> mockito::Mock {
     server
@@ -294,7 +284,7 @@ async fn connect_remote_accepts_matching_config() {
 
     let mut state = AppState::new(config_path.clone(), PathBuf::from("."))
         .expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     runtime
         .connect_remote(&mut state, server.url(), None)
         .await
@@ -312,7 +302,7 @@ async fn connect_remote_rejects_config_mismatch() {
 
     let mut state = AppState::new(config_path.clone(), PathBuf::from("."))
         .expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     let error = runtime
         .connect_remote(&mut state, server.url(), None)
         .await
@@ -351,7 +341,7 @@ async fn connect_remote_allows_daemon_without_config_identity() {
 
     let mut state =
         AppState::new(config_path, PathBuf::from(".")).expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     runtime
         .connect_remote(&mut state, server.url(), None)
         .await
@@ -368,7 +358,7 @@ async fn connect_remote_fails_closed_when_local_config_unreadable() {
 
     let mut state = AppState::new(missing.clone(), PathBuf::from("."))
         .expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     let error = runtime
         .connect_remote(&mut state, server.url(), None)
         .await
@@ -401,7 +391,7 @@ async fn connect_remote_rejects_daemon_on_different_host() {
 
     let mut state = AppState::new(config_path.clone(), PathBuf::from("."))
         .expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     let error = runtime
         .connect_remote(&mut state, server.url(), None)
         .await
@@ -453,7 +443,7 @@ async fn connect_remote_accepts_daemon_on_same_host() {
 
     let mut state = AppState::new(config_path.clone(), PathBuf::from("."))
         .expect("test app state should initialize");
-    let mut runtime = loopback_runtime();
+    let mut runtime = GatewayRuntime::new(uuid::Uuid::new_v4().to_string());
     runtime
         .connect_remote(&mut state, server.url(), None)
         .await

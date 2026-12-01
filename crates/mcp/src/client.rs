@@ -32,13 +32,6 @@ impl McpClient {
     /// Connect to the server described by `config` (does not perform the
     /// protocol handshake — call `initialize` next).
     pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
-        Self::connect_with(config, reqwest::Client::builder).await
-    }
-
-    async fn connect_with(
-        config: &McpServerConfig,
-        http_builder: impl FnOnce() -> reqwest::ClientBuilder,
-    ) -> Result<Self, McpError> {
         let transport: Arc<dyn McpTransport> = match config.transport {
             Transport::Stdio => {
                 let command = config.command.clone().ok_or_else(|| {
@@ -55,9 +48,7 @@ impl McpClient {
                 })?;
                 Arc::new(SseTransport::connect(&url, config.timeout_ms).await?)
             }
-            Transport::StreamableHttp => {
-                Arc::new(StreamableHttpTransport::connect(config, http_builder()).await?)
-            }
+            Transport::StreamableHttp => Arc::new(StreamableHttpTransport::connect(config).await?),
         };
 
         Ok(Self {
@@ -216,7 +207,3 @@ fn base64_decoded_len(s: &str) -> usize {
     let padding = s.bytes().filter(|b| *b == b'=').count();
     (len / 4).saturating_mul(3).saturating_sub(padding)
 }
-
-#[cfg(feature = "test-support")]
-#[path = "../../../tests/system/mcp/loopback_client.rs"]
-mod loopback_client;

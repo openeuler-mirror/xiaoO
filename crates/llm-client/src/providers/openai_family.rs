@@ -89,7 +89,7 @@ impl OpenAiFamilyProvider {
     ) -> Self {
         let skip_tls_verify = crate::http::tls_verification_disabled();
         // No total client timeout; request_policy owns every deadline.
-        let mut client = crate::http::client_builder(&config.api_base)
+        let mut client = crate::http::with_forced_http1(reqwest::Client::builder())
             .connect_timeout(crate::request_policy::CONNECT_TIMEOUT)
             .danger_accept_invalid_certs(skip_tls_verify);
         if !default_headers.is_empty() {

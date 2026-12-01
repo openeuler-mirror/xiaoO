@@ -1,20 +1,6 @@
-use super::loopback_client::should_bypass_proxy;
 use super::{
     http1_forced, http1_forced_from, tls_verification_disabled, tls_verification_disabled_from,
 };
-
-#[test]
-fn test_client_bypasses_proxy_only_for_loopback_hosts() {
-    for (endpoint, expected) in [
-        ("http://localhost:8080/v1", true),
-        ("http://127.0.0.1:8080/v1", true),
-        ("http://[::1]:8080/v1", true),
-        ("http://example.com/v1", false),
-        ("http://10.0.0.1:8080/v1", false),
-    ] {
-        assert_eq!(should_bypass_proxy(endpoint), expected, "{endpoint}");
-    }
-}
 
 #[test]
 fn tls_verification_is_disabled_only_by_an_explicit_zero() {

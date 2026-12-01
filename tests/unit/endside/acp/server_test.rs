@@ -9,7 +9,6 @@ use xiaoo_shared::gateway::controlled_delegation::{ClientCommand, ClientOperatio
 
 #[tokio::test]
 async fn failed_prompt_blocks_export_after_a_passthrough_terminal_command() {
-    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let workspace = tempfile::tempdir().unwrap();
     let key = workspace.path().join("model-key");
     std::fs::write(&key, "acp-passthrough-test-credential").unwrap();
