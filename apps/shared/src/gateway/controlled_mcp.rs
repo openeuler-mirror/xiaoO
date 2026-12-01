@@ -151,7 +151,8 @@ impl ControlledMcpSet {
             client,
             tools,
             effect: config.effect,
-        }]);
+        }])
+        .with_confirmed_server_errors();
         for tool in source.discover() {
             let name = tool.spec.name().0.clone();
             let registered = RegisteredMcpTool {

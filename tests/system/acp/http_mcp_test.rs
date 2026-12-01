@@ -385,6 +385,150 @@ async fn http_mcp_executes_only_approved_tools_and_fences_uncertain_calls() {
 }
 
 #[tokio::test]
+async fn http_mcp_confirmed_failures_allow_followup_and_export() {
+    const TOOL: &str = "mcp__approved__ping";
+    const FAILURES: [&str; 2] = ["MCP server rejected the tool call", "fixture tool failure"];
+
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", peer.local_addr().unwrap());
+    let mcp = tokio::spawn(async move {
+        let mut calls = 0;
+        loop {
+            let (mut socket, _) = peer.accept().await.unwrap();
+            let (_, path, _, body) = request(&mut socket).await;
+            assert_eq!(path, "/mcp");
+            let mut frame = json!({"jsonrpc":"2.0","id":body["id"]});
+            match body["method"].as_str().unwrap() {
+                "initialize" => {
+                    frame["result"] = json!({
+                        "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                        "serverInfo":{"name":"fixture","version":"1"}
+                    });
+                }
+                "notifications/initialized" => {
+                    reply_http(&mut socket, "202 Accepted", "", "").await;
+                    continue;
+                }
+                "tools/list" => {
+                    frame["result"] = json!({"tools":[
+                        {"name":"ping","description":"fixture tool","inputSchema":{"type":"object"}}
+                    ]});
+                }
+                "tools/call" => {
+                    assert_eq!(body["params"]["name"], "ping");
+                    match calls {
+                        0 => {
+                            frame["error"] = json!({
+                                "code": -32602, "message": "isolated-test-token"
+                            });
+                        }
+                        1 => {
+                            frame["result"] = json!({
+                                "isError":true,"content":[{"type":"text","text":FAILURES[1]}]
+                            });
+                        }
+                        _ => panic!("unexpected MCP retry"),
+                    }
+                    calls += 1;
+                }
+                method => panic!("unexpected MCP method {method}"),
+            }
+            reply_http(
+                &mut socket,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                &frame.to_string(),
+            )
+            .await;
+            if calls == FAILURES.len() {
+                break;
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for (index, failure) in FAILURES.into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            reply_with_tool(&mut socket, index, TOOL, json!({})).await;
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let tool = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "tool")
+                .unwrap();
+            assert!(tool.to_string().contains(failure), "{tool}");
+            assert!(!tool.to_string().contains("isolated-test-token"), "{tool}");
+            reply(&mut socket, "scripted", "failure handled", None).await;
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            reply(&mut socket, "scripted", "followup answered", None).await;
+        }
+    });
+    let mut fixture = Fixture::configured(&model_url, "preauthorized", json!({}), |cfg| {
+        format!("{cfg}\n[mcp_servers.approved]\nurl = \"{endpoint}\"\ntools = [\"ping\"]\n")
+    })
+    .await;
+    let new = fixture
+        .agent
+        .request(
+            31,
+            "session/new",
+            json!({"cwd":fixture.host,"mcpServers":[http_server("approved", &endpoint)]}),
+        )
+        .await;
+    fixture.session = new["result"]["sessionId"].clone();
+    assert!(fixture.session.is_string(), "{new}");
+
+    for id in [32, 35] {
+        let updates = state_updates(
+            &mut fixture.agent,
+            id,
+            "session/prompt",
+            json!({"sessionId":fixture.session,"prompt":[{"type":"text","text":"Run MCP ping."}],
+                "_meta":{PROFILE:{"allowedTools":[TOOL]}}}),
+        )
+        .await;
+        let announced = updates
+            .iter()
+            .find(|update| update["sessionUpdate"] == "tool_call")
+            .expect("tool call announced");
+        let statuses = updates
+            .iter()
+            .filter(|update| {
+                update["sessionUpdate"] == "tool_call_update"
+                    && update["toolCallId"] == announced["toolCallId"]
+            })
+            .map(|update| update["status"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, ["in_progress", "failed"]);
+
+        // Export immediately after failure to test the same completed boundary.
+        let export = portable_export(&mut fixture, id + 1).await;
+        assert_eq!(export["result"]["state"]["version"], 1, "{export}");
+        fixture.prompt(id + 2).await;
+        let followup = finish_fixture_prompt(&mut fixture, id + 2).await;
+        assert_eq!(followup["result"]["stopReason"], "end_turn", "{followup}");
+    }
+    fixture.close().await;
+    tokio::time::timeout(DEADLINE, model)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(DEADLINE, mcp).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn http_mcp_rejects_credentials_in_approved_tool_specs() {
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", peer.local_addr().unwrap());

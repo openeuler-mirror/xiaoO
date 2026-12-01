@@ -351,7 +351,11 @@ impl ControlledToolClient for Delegation {
             .as_ref()
         {
             if confirmed {
-                turn.mcp_calls.fetch_sub(1, Ordering::AcqRel);
+                let _ =
+                    turn.mcp_calls
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                            pending.checked_sub(1)
+                        });
             } else {
                 self.uncertain.store(true, Ordering::Release);
                 turn.cancel.cancel();

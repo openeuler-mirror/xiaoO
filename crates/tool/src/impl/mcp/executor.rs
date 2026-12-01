@@ -11,14 +11,21 @@ pub struct McpToolExecutor {
     spec: Arc<McpToolSpec>,
     client: Arc<mcp::McpClient>,
     tool_name: String,
+    confirm_server_errors: bool,
 }
 
 impl McpToolExecutor {
-    pub fn new(spec: Arc<McpToolSpec>, client: Arc<mcp::McpClient>, tool_name: String) -> Self {
+    pub fn new(
+        spec: Arc<McpToolSpec>,
+        client: Arc<mcp::McpClient>,
+        tool_name: String,
+        confirm_server_errors: bool,
+    ) -> Self {
         Self {
             spec,
             client,
             tool_name,
+            confirm_server_errors,
         }
     }
 }
@@ -38,31 +45,40 @@ impl ToolExecutor for McpToolExecutor {
         // Passing it down stops this call from waiting for a slow MCP tool
         // after the user cancels, and lets the transport tell the server.
         let cancel = runtime.cancel_token();
-        let result = self
+        let result = match self
             .client
             .call_tool_with_cancel(&self.tool_name, call.input.clone(), cancel.as_ref())
             .await
-            .map_err(|error| {
-                // Cancellation is a turn-level outcome, not a tool failure:
-                // tool_exec drops it from the transcript and the event stream.
-                if matches!(error, mcp::McpError::Cancelled) {
-                    ToolExecutionError::Cancelled {
-                        message: format!(
-                            "mcp tool '{}' on server '{}' cancelled",
-                            self.tool_name,
-                            self.client.server_name(),
-                        ),
-                    }
-                } else {
-                    ToolExecutionError::ExecutionFailed {
-                        message: format!(
-                            "mcp tool '{}' on server '{}' failed: {error}",
-                            self.tool_name,
-                            self.client.server_name(),
-                        ),
-                    }
-                }
-            })?;
+        {
+            Ok(result) => result,
+            Err(mcp::McpError::ServerError { .. }) if self.confirm_server_errors => {
+                return Ok(ToolExecutorOutput::Completed {
+                    raw_outcome: RawToolOutcome::Error {
+                        message: "MCP server rejected the tool call".into(),
+                    },
+                });
+            }
+            // Cancellation is a turn-level outcome, not a tool failure:
+            // tool_exec drops it from the transcript and the event stream.
+            Err(mcp::McpError::Cancelled) => {
+                return Err(ToolExecutionError::Cancelled {
+                    message: format!(
+                        "mcp tool '{}' on server '{}' cancelled",
+                        self.tool_name,
+                        self.client.server_name(),
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(ToolExecutionError::ExecutionFailed {
+                    message: format!(
+                        "mcp tool '{}' on server '{}' failed: {error}",
+                        self.tool_name,
+                        self.client.server_name(),
+                    ),
+                });
+            }
+        };
 
         let output = result.flatten_text();
         let raw_outcome = if result.is_error {

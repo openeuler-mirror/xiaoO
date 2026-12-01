@@ -145,13 +145,15 @@ impl ToolExecutor for ControlledExecutor {
                 }
             })?;
         let mut result = if self.external {
-            self.client
-                .begin_mcp_call()
-                .map_err(|_| ToolExecutionError::Cancelled {
+            if self.client.begin_mcp_call().is_err() {
+                self.client.finish_tool(&id, &call.tool_name, None);
+                return Err(ToolExecutionError::Cancelled {
                     message: "prompt cancelled".into(),
-                })?;
+                });
+            }
             let result = self.inner.invoke(call, runtime).await;
-            self.client.finish_mcp_call(result.is_ok());
+            let confirmed = matches!(result, Ok(ToolExecutorOutput::Completed { .. }));
+            self.client.finish_mcp_call(confirmed);
             sanitize_mcp_result(result)
         } else {
             self.inner.invoke(call, runtime).await
@@ -302,3 +304,7 @@ pub use tool::r#impl::{
     validate_question_input, AnswerItem, AskUserQuestionInput, AskUserQuestionOutput,
     ConfirmAnswer, QuestionItem,
 };
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/shared/gateway/controlled_delegation_test.rs"]
+mod tests;
