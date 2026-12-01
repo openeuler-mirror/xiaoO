@@ -12,7 +12,7 @@ pub(crate) struct OpenAiFamilyModelCatalog {
 impl OpenAiFamilyModelCatalog {
     pub(crate) fn new(api_key: String, api_base: String) -> Self {
         Self {
-            client: super::model_catalog_http_client(&api_base, Duration::from_secs(30)),
+            client: super::model_catalog_http_client(Duration::from_secs(30)),
             api_key,
             api_base,
         }

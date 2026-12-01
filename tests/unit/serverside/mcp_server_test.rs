@@ -896,7 +896,6 @@ async fn mcp_transport_serves_h2c_prior_knowledge() {
 
     let h2c = reqwest::Client::builder()
         .http2_prior_knowledge()
-        .no_proxy()
         .build()
         .expect("h2c client");
 

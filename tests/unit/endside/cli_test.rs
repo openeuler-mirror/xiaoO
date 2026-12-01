@@ -52,7 +52,6 @@ async fn cli_context_window_falls_back_to_provider_capability() {
 
 #[tokio::test]
 async fn cli_token_limits_validate_against_catalog() {
-    let _loopback = xiaoo_shared::testing::direct_loopback_http();
     let mut server = mockito::Server::new_async().await;
     let catalog = server
         .mock("GET", "/v1/models")

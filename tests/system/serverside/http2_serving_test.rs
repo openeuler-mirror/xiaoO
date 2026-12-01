@@ -107,13 +107,8 @@ async fn gated_sse_stream(
 fn h2c_client() -> Client {
     Client::builder()
         .http2_prior_knowledge()
-        .no_proxy()
         .build()
         .expect("h2c prior-knowledge client")
-}
-
-fn http1_client() -> Client {
-    Client::builder().no_proxy().build().expect("HTTP client")
 }
 
 /// Consume an SSE response and return its `data:` payloads in order.
@@ -151,7 +146,7 @@ async fn one_listener_answers_http2_prior_knowledge_and_http1() {
     assert_eq!(health["status"], "ok");
 
     // The same listener keeps answering plain HTTP/1.1 callers unchanged.
-    let response = http1_client()
+    let response = Client::new()
         .get(format!("{base}/health"))
         .send()
         .await
@@ -180,7 +175,7 @@ async fn sse_turn_stream_survives_on_both_protocols() {
         "h2c must deliver the full SSE event sequence"
     );
 
-    let response = http1_client()
+    let response = Client::new()
         .post(format!("{base}/stream"))
         .send()
         .await
