@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 
-use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk, wire_usage_to_usage};
+use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk};
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error, LlmError,
 };
 use crate::providers::stream_utf8::StreamUtf8Decoder;
-use crate::wire_types::{ParsedChunk, WireToolCallDelta, WireToolCallFunctionDelta, WireUsage};
+use crate::wire_types::{ParsedChunk, WireToolCallDelta, WireToolCallFunctionDelta};
 use agent_contracts::{LlmProvider, ProviderCapabilities};
 use agent_types::{
     AssistantMessage, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk,
@@ -297,29 +297,29 @@ impl LlmProvider for AnthropicProvider {
                     .join("");
                 (!thinking.is_empty()).then_some(thinking)
             });
-            let tool_calls = extract_anthropic_tool_calls(&anthropic_response["content"]);
-
             let usage = anthropic_usage(&anthropic_response["usage"]);
-
             let finish_reason = anthropic_response["stop_reason"]
                 .as_str()
                 .unwrap_or("end_turn");
             let stop_reason = anthropic_stop_reason(finish_reason);
 
-            let tool_use_blocks: Vec<ToolUseBlock> = tool_calls
-                .iter()
+            let tool_calls = if matches!(stop_reason, StopReason::MaxTokens) {
+                Vec::new()
+            } else {
+                extract_anthropic_tool_calls(&anthropic_response["content"])
+            };
+            let tool_use_blocks = tool_calls
+                .into_iter()
                 .map(|tc| ToolUseBlock {
-                    call_id: tc.id.clone(),
-                    tool_name: tc.function.name.clone(),
+                    call_id: tc.id,
+                    tool_name: tc.function.name,
                     input: parse_tool_arguments(&tc.function.arguments),
                 })
-                .collect();
+                .collect::<Vec<_>>();
 
             Ok(LlmResponse {
                 message: AssistantMessage {
-                    text: if matches!(stop_reason, StopReason::MaxTokens)
-                        || tool_use_blocks.is_empty()
-                    {
+                    text: if tool_use_blocks.is_empty() {
                         content
                     } else {
                         None
@@ -400,7 +400,6 @@ impl LlmProvider for AnthropicProvider {
             let mut full_text = String::new();
             let mut full_reasoning = String::new();
             let mut full_tool_calls: Vec<crate::wire_types::WireToolCall> = Vec::new();
-            let mut final_usage = None;
             let mut final_stop_reason = StopReason::EndTurn;
 
             let mut decoder = StreamUtf8Decoder::default();
@@ -409,7 +408,7 @@ impl LlmProvider for AnthropicProvider {
             let mut bytes_received: usize = 0;
             // Per-stream event_type state. Scoped locally so concurrent streams
             // on the same shared provider don't race on a shared Mutex.
-            let mut current_event: Option<String> = None;
+            let mut stream = AnthropicStreamState::default();
 
             loop {
                 let chunk_result = match crate::request_policy::next_stream_chunk(
@@ -448,18 +447,12 @@ impl LlmProvider for AnthropicProvider {
                         continue;
                     }
 
-                    if let Some(parsed) =
-                        Self::parse_anthropic_stream_line(&mut current_event, line)?
-                    {
+                    if let Some(parsed) = Self::parse_anthropic_stream_line(&mut stream, line)? {
                         if let Some(ref content) = parsed.content {
                             full_text.push_str(content);
                         }
                         if let Some(ref reasoning) = parsed.reasoning {
                             full_reasoning.push_str(reasoning);
-                        }
-                        if let Some(ref usage) = parsed.usage {
-                            final_usage =
-                                Some(merge_usage(final_usage.take(), wire_usage_to_usage(usage)));
                         }
                         if let Some(ref reason) = parsed.finish_reason {
                             final_stop_reason = anthropic_stop_reason(reason);
@@ -481,14 +474,18 @@ impl LlmProvider for AnthropicProvider {
 
             decoder.finish(&mut buffer);
 
-            let tool_use_blocks: Vec<ToolUseBlock> = full_tool_calls
-                .iter()
-                .map(|tc| ToolUseBlock {
-                    call_id: tc.id.clone(),
-                    tool_name: tc.function.name.clone(),
-                    input: parse_tool_arguments(&tc.function.arguments),
-                })
-                .collect();
+            let tool_use_blocks = if matches!(final_stop_reason, StopReason::MaxTokens) {
+                Vec::new()
+            } else {
+                full_tool_calls
+                    .into_iter()
+                    .map(|tc| ToolUseBlock {
+                        call_id: tc.id,
+                        tool_name: tc.function.name,
+                        input: parse_tool_arguments(&tc.function.arguments),
+                    })
+                    .collect()
+            };
 
             Ok(LlmResponse {
                 message: AssistantMessage {
@@ -503,7 +500,7 @@ impl LlmProvider for AnthropicProvider {
                         Some(full_reasoning)
                     },
                     tool_calls: tool_use_blocks,
-                    usage: final_usage.unwrap_or_default(),
+                    usage: stream.usage.unwrap_or_default(),
                     stop_reason: final_stop_reason,
                 },
                 kv_cache_chunk_hashes: vec![],
@@ -518,18 +515,21 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+#[derive(Default)]
+struct AnthropicStreamState {
+    event: Option<String>,
+    usage: Option<Usage>,
+}
+
 impl AnthropicProvider {
-    /// Parses one SSE line, using `current_event` to remember the last
-    /// `event:` line so subsequent `data:` lines can dispatch on the event
-    /// type. State is caller-supplied (a local in `complete_stream`) so
-    /// concurrent streams on the same shared provider don't race.
+    /// Parses one SSE line with state local to the current request.
     fn parse_anthropic_stream_line(
-        current_event: &mut Option<String>,
+        stream: &mut AnthropicStreamState,
         line: &str,
     ) -> Result<Option<ParsedChunk>, LlmError> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(event_type) = line.strip_prefix("event: ") {
-            *current_event = Some(event_type.to_string());
+            stream.event = Some(event_type.to_string());
             return Ok(Some(ParsedChunk::default()));
         }
 
@@ -543,46 +543,11 @@ impl AnthropicProvider {
             Err(_) => return Ok(Some(ParsedChunk::default())),
         };
 
-        // Clone the event_type out to release the borrow on `current_event`
-        // before the match below.
-        let event_type = current_event.clone();
-
-        match event_type.as_deref() {
+        match stream.event.as_deref() {
             Some("message_start") => {
-                let input_tokens = json["message"]["usage"]["input_tokens"]
-                    .as_u64()
-                    .or_else(|| json["usage"]["input_tokens"].as_u64())
-                    .map(|t| t as u32);
-                let usage_val = json
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .unwrap_or(&json["usage"]);
-                let normalized = anthropic_usage(usage_val);
-                let usage = input_tokens.map(|_| WireUsage {
-                    prompt_tokens: normalized.prompt_tokens as u32,
-                    completion_tokens: normalized.completion_tokens as u32,
-                    total_tokens: normalized.total_tokens as u32,
-                    prompt_tokens_details: Some(
-                        crate::wire_types::response::WirePromptTokensDetails {
-                            cached_tokens: usage_val["cache_read_input_tokens"]
-                                .as_u64()
-                                .unwrap_or(0) as u32,
-                            cache_write_tokens: usage_val["cache_creation_input_tokens"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                as u32,
-                        },
-                    ),
-                    completion_tokens_details: None,
-                });
-                Ok(Some(ParsedChunk {
-                    content: None,
-                    reasoning: None,
-                    finish_reason: None,
-                    usage,
-                    tool_calls: None,
-                    kv_transfer_params: None,
-                }))
+                let usage = json["message"].get("usage").unwrap_or(&json["usage"]);
+                stream.usage = Some(merge_usage(stream.usage.take(), anthropic_usage(usage)));
+                Ok(Some(ParsedChunk::default()))
             }
             Some("content_block_delta") => {
                 let delta_type = json["delta"]["type"].as_str();
@@ -638,22 +603,13 @@ impl AnthropicProvider {
             }
             Some("content_block_stop") => Ok(Some(ParsedChunk::default())),
             Some("message_delta") => {
-                let stop_reason = json["delta"]["stop_reason"].as_str().map(|s| s.to_string());
-                let output_tokens = json["usage"]["output_tokens"].as_u64().map(|t| t as u32);
-                let usage = output_tokens.map(|t| WireUsage {
-                    prompt_tokens: 0,
-                    completion_tokens: t,
-                    total_tokens: t,
-                    prompt_tokens_details: None,
-                    completion_tokens_details: None,
-                });
+                stream.usage = Some(merge_usage(
+                    stream.usage.take(),
+                    anthropic_usage(&json["usage"]),
+                ));
                 Ok(Some(ParsedChunk {
-                    content: None,
-                    reasoning: None,
-                    finish_reason: stop_reason,
-                    usage,
-                    tool_calls: None,
-                    kv_transfer_params: None,
+                    finish_reason: json["delta"]["stop_reason"].as_str().map(str::to_owned),
+                    ..ParsedChunk::default()
                 }))
             }
             Some("message_stop") => Ok(None),
@@ -665,9 +621,10 @@ impl AnthropicProvider {
 fn anthropic_usage(value: &serde_json::Value) -> Usage {
     let cached_tokens = value["cache_read_input_tokens"].as_u64().unwrap_or(0) as usize;
     let cache_write_tokens = value["cache_creation_input_tokens"].as_u64().unwrap_or(0) as usize;
-    let prompt_tokens =
-        value["input_tokens"].as_u64().unwrap_or(0) as usize + cached_tokens + cache_write_tokens;
-    let completion_tokens = value["output_tokens"].as_u64().unwrap_or(0) as usize;
+    let input = value["input_tokens"].as_u64();
+    let output = value["output_tokens"].as_u64();
+    let prompt_tokens = input.unwrap_or(0) as usize + cached_tokens + cache_write_tokens;
+    let completion_tokens = output.unwrap_or(0) as usize;
     Usage {
         prompt_tokens,
         completion_tokens,
@@ -677,6 +634,7 @@ fn anthropic_usage(value: &serde_json::Value) -> Usage {
         total_tokens: prompt_tokens + completion_tokens,
         cached_tokens,
         cache_write_tokens,
+        explicitly_reported: input.is_some() && output.is_some(),
         ..Usage::default()
     }
 }
@@ -689,6 +647,7 @@ fn merge_usage(existing: Option<Usage>, incoming: Usage) -> Usage {
     merged.cache_write_tokens = merged.cache_write_tokens.max(incoming.cache_write_tokens);
     merged.reasoning_tokens = merged.reasoning_tokens.max(incoming.reasoning_tokens);
     merged.total_tokens = merged.prompt_tokens + merged.completion_tokens;
+    merged.explicitly_reported |= incoming.explicitly_reported;
     merged
 }
 

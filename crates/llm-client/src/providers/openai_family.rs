@@ -222,7 +222,11 @@ impl OpenAiFamilyProvider {
         let wire_response: crate::wire_types::WireResponse =
             serde_json::from_str(&resp_body).map_err(map_serde_error)?;
         let mut llm_response = wire_response_to_llm_response(&wire_response);
-        llm_response.message.usage = reported_usage(&wire_response.usage);
+        llm_response.message.usage = wire_response
+            .usage
+            .as_ref()
+            .map(reported_usage)
+            .unwrap_or_default();
         Ok(llm_response)
     }
 
@@ -461,6 +465,7 @@ impl OpenAiFamilyProvider {
                 if [&chunk.delta_text, &chunk.delta_reasoning]
                     .into_iter()
                     .any(|delta| delta.as_ref().is_some_and(|text| !text.is_empty()))
+                    || chunk.delta_tool_call.is_some()
                 {
                     emitted_output.store(true, Ordering::Relaxed);
                 }
