@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "../../../loopback_env.rs"]
+mod loopback_env;
+
 #[tokio::test]
 async fn controlled_open_requires_a_bound_backend() {
     use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
