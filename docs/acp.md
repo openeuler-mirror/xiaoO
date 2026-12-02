@@ -36,7 +36,7 @@ profile ID and never submit model credentials. By default the agent uses a
 | `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
 | `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
 | `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each foreground non-streaming attempt and the full call including retries. Background requests retain their own deadlines. |
-| `limits.history_max_events`, `limits.history_max_bytes` | Unlimited | In-memory session history and history accepted on import. Portable import and export have a separate 2 MiB payload limit. |
+| `limits.history_max_events`, `limits.history_max_bytes` | Portable state budget when both are omitted | Limits on in-memory replay and imported history. The default evicts older events and uses the remaining portable state budget on export. |
 | `limits.retry_count` | 3 | Additional attempts for transient foreground model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
 | `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |
 | `delegation.bash_timeout_ms`, `delegation.grep_timeout_ms` | Unlimited | Default and maximum execution time for Bash and Grep. An individual tool call can specify a shorter timeout. |
@@ -243,10 +243,15 @@ cannot be used on the configured route. Version 1 remains readable.
 | `plan` | Current todo entries with `content`, `status` (`pending`, `in_progress`, or `completed`), and optional `id`. |
 | `history` | Ordered display events of type `user`, `assistant`, `thought`, `tool_call`, `tool_status`, or `plan`. Display history survives model context compaction. |
 
-Portable state import and export accept up to 2 MiB of JSON. The launcher can
-set separate limits on in-memory replay history using `limits.history_max_bytes`
-and `limits.history_max_events`. If an export would exceed the portable state
-limit, save at an earlier complete boundary or start a new session. Current and
+Portable state import and export accept up to 2 MiB of JSON. When both history
+limits are omitted, in-memory replay evicts the oldest events within that
+budget. Export retains the newest history that fits after measuring the rest
+of the serialized state. Eviction keeps tool calls and their updates paired.
+If the rest of the state already exceeds the budget, export fails.
+
+Setting either `limits.history_max_bytes` or `limits.history_max_events` uses
+the configured limits for append and import. Export includes the retained
+history and returns a size error if the full state exceeds 2 MiB. Current and
 historical plans support up to 256 entries each. Unsupported versions and
 unpaired calls are rejected.
 

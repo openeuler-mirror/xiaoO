@@ -879,3 +879,127 @@ async fn slow_client_receives_a_burst_in_order_before_prompt_completion() {
     );
     provider.await.unwrap();
 }
+
+#[tokio::test]
+async fn portable_history_uses_the_state_budget_unless_explicitly_configured() {
+    const KIB: usize = 1024;
+    let recent = "r".repeat(384 * KIB);
+    let generated = "g".repeat(256 * KIB);
+    let seed = json!({
+        "format": "xiaoo-acp-conversation",
+        "version": 1,
+        "modelProfile": "mock",
+        "messages": [],
+        "plan": [],
+        "history": [
+            {"type": "assistant", "text": "o".repeat(256 * KIB)},
+            {"type": "tool_call", "id": "lookup", "title": "Read", "kind": "read"},
+            {"type": "assistant", "text": "m".repeat(1280 * KIB)},
+            {"type": "tool_status", "id": "lookup", "status": "completed"},
+            {"type": "assistant", "text": recent},
+        ],
+    });
+    let seed_bytes = serde_json::to_vec(&seed).unwrap().len();
+    assert!(seed_bytes < 2 * 1024 * KIB);
+    assert!(seed_bytes + generated.len() > 2 * 1024 * KIB);
+
+    for limits in [
+        "",
+        "[limits]\nhistory_max_bytes = 4194304\nhistory_max_events = 8\n",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let config = root.path().join("agent.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "default_model = \"mock\"\n{limits}{}",
+                profile("mock", "test", &endpoint, "ACP_TEST_KEY")
+            ),
+        )
+        .unwrap();
+        let model = tokio::spawn({
+            let generated = generated.clone();
+            async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                receive_request(&mut socket).await;
+                reply(&mut socket, "test", &generated, None).await;
+            }
+        });
+
+        let mut agent = spawn_agent(&config, &cwd, &home);
+        let initialized = agent
+            .request(
+                1,
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            )
+            .await;
+        assert!(initialized.get("result").is_some());
+        let request = |state: &Value| json!({"cwd": cwd, "mcpServers": [], "state": state});
+        let imported = agent
+            .request(2, "_org.openeuler.xiaoo/session/import", request(&seed))
+            .await;
+        let id = imported["result"]["sessionId"]
+            .as_str()
+            .expect("imported seed");
+        agent
+            .send(
+                Some(3),
+                "session/prompt",
+                json!({"sessionId": id, "prompt": [{"type": "text", "text": "continue"}]}),
+            )
+            .await;
+        let (result, text) = agent.response(3).await;
+        assert_eq!(result["result"]["stopReason"], "end_turn");
+        assert_eq!(text, generated);
+        model.await.unwrap();
+
+        let exported = agent
+            .request(
+                4,
+                "_org.openeuler.xiaoo/session/export",
+                json!({"sessionId": id}),
+            )
+            .await;
+        if limits.is_empty() {
+            let state = exported.pointer("/result/state").expect("portable export");
+            assert!(serde_json::to_vec(state).unwrap().len() <= 2 * 1024 * KIB);
+            assert_eq!(
+                state["history"],
+                json!([
+                    {"type": "assistant", "text": recent},
+                    {"type": "user", "text": "continue"},
+                    {"type": "assistant", "text": generated},
+                ])
+            );
+            let restored = agent
+                .request(5, "_org.openeuler.xiaoo/session/import", request(state))
+                .await;
+            let restored_id = restored["result"]["sessionId"]
+                .as_str()
+                .expect("imported export");
+            let round_trip = agent
+                .request(
+                    6,
+                    "_org.openeuler.xiaoo/session/export",
+                    json!({"sessionId": restored_id}),
+                )
+                .await;
+            assert_eq!(round_trip.pointer("/result/state"), Some(state));
+        } else {
+            assert_eq!(
+                exported["error"]["message"],
+                "conversation exceeds portable state limits"
+            );
+        }
+    }
+}

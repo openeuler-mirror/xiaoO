@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::{io, path::PathBuf};
 
 use agent_client_protocol::schema::v1 as acp;
@@ -76,7 +76,7 @@ impl Conversation {
         history
             .ensure_complete()
             .map_err(|_| EncodeError::IncompleteHistory)?;
-        let raw = serde_json::to_value(Self {
+        let mut raw = serde_json::to_value(Self {
             format: STATE_FORMAT.into(),
             version: if context.responses.is_some() {
                 RESPONSES_STATE_VERSION
@@ -86,16 +86,30 @@ impl Conversation {
             model_profile: profile.into(),
             messages: context.messages,
             plan: context.plan,
-            history: history.events.clone(),
+            history: Vec::new(),
             responses: context.responses,
         })
         .map_err(|_| EncodeError::Serialization)?;
+        let first = if history.uses_portable_budget() {
+            let budget = remaining_size(&raw, STATE_BYTES).map_err(|_| EncodeError::SizeLimit)?;
+            history.fitting_suffix(budget).0
+        } else {
+            0
+        };
+        raw["history"] = history
+            .json_from(first)
+            .map_err(|_| EncodeError::Serialization)?;
         check_size(&raw).map_err(|_| EncodeError::SizeLimit)?;
         Ok(raw)
     }
 }
 
 fn check_size(raw: &Value) -> anyhow::Result<()> {
+    remaining_size(raw, STATE_BYTES)?;
+    Ok(())
+}
+
+fn remaining_size(value: &impl Serialize, budget: usize) -> serde_json::Result<usize> {
     struct SizeBudget(usize);
 
     impl io::Write for SizeBudget {
@@ -112,8 +126,9 @@ fn check_size(raw: &Value) -> anyhow::Result<()> {
         }
     }
 
-    serde_json::to_writer(SizeBudget(STATE_BYTES), raw)?;
-    Ok(())
+    let mut remaining = SizeBudget(budget);
+    serde_json::to_writer(&mut remaining, value)?;
+    Ok(remaining.0)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -263,13 +278,21 @@ fn text_chunk(chunk: &acp::ContentChunk) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
+struct HistoryEntry {
+    event: HistoryEvent,
+    bytes: usize,
+    can_cut_after: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct History {
-    events: Vec<HistoryEvent>,
+    events: VecDeque<HistoryEntry>,
     bytes: usize,
     max_bytes: Option<usize>,
     max_events: Option<usize>,
     calls: HashMap<String, bool>,
+    discarding: bool,
 }
 
 impl History {
@@ -296,14 +319,16 @@ impl History {
     }
 
     pub fn push(&mut self, event: HistoryEvent) -> anyhow::Result<()> {
-        let size = if self.max_bytes.is_some() {
-            serde_json::to_vec(&event)?.len() + 1
-        } else {
-            0
-        };
+        // Count each event plus its separator. A nonempty array uses one
+        // fewer separator than events.
+        let size = usize::MAX - remaining_size(&event, usize::MAX)? + 1;
+        let bytes = self
+            .bytes
+            .checked_add(size)
+            .ok_or_else(|| anyhow::anyhow!("session history limit reached"))?;
         anyhow::ensure!(
             self.max_events.is_none_or(|max| self.events.len() < max)
-                && self.max_bytes.is_none_or(|max| self.bytes + size <= max),
+                && self.max_bytes.is_none_or(|max| bytes <= max),
             "session history limit reached",
         );
         match &event {
@@ -340,19 +365,66 @@ impl History {
             ),
             _ => (),
         }
-        self.bytes += size;
-        self.events.push(event);
+        let can_cut_after = self.calls.is_empty();
+        if self.discarding {
+            // Keep validating updates for an evicted tool call until it closes.
+            self.discarding = !can_cut_after;
+            return Ok(());
+        }
+        self.bytes = bytes;
+        self.events.push_back(HistoryEntry {
+            event,
+            bytes: size,
+            can_cut_after,
+        });
+        if self.uses_portable_budget() {
+            let (first, bytes) = self.fitting_suffix(STATE_BYTES - b"[]".len());
+            self.events.drain(..first);
+            self.bytes = bytes;
+            self.discarding = self.events.is_empty() && !can_cut_after;
+        }
         Ok(())
     }
 
+    fn uses_portable_budget(&self) -> bool {
+        self.max_bytes.is_none() && self.max_events.is_none()
+    }
+
+    fn fitting_suffix(&self, budget: usize) -> (usize, usize) {
+        let mut bytes = self.bytes;
+        if bytes.saturating_sub(1) <= budget {
+            return (0, bytes);
+        }
+        for (index, entry) in self.events.iter().enumerate() {
+            bytes -= entry.bytes;
+            if entry.can_cut_after && bytes.saturating_sub(1) <= budget {
+                return (index + 1, bytes);
+            }
+        }
+        (self.events.len(), 0)
+    }
+
+    fn json_from(&self, first: usize) -> serde_json::Result<Value> {
+        serde_json::to_value(
+            self.events
+                .iter()
+                .skip(first)
+                .map(|entry| &entry.event)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     pub fn as_json(&self) -> anyhow::Result<Value> {
-        Ok(serde_json::to_value(&self.events)?)
+        Ok(self.json_from(0)?)
     }
 
     pub fn logical_messages(&self) -> Vec<String> {
         // Adjacent user chunks have no message boundary in replay.
         // Assistant text and reasoning append independently between user runs and tool calls.
         self.events
+            .iter()
+            .map(|entry| &entry.event)
+            .collect::<Vec<_>>()
             .chunk_by(|left, right| {
                 let left_is_user = matches!(left, HistoryEvent::User { .. });
                 let right_is_user = matches!(right, HistoryEvent::User { .. });
@@ -376,7 +448,7 @@ impl History {
     }
 
     pub fn updates(&self) -> impl Iterator<Item = acp::SessionUpdate> + '_ {
-        self.events.iter().map(HistoryEvent::replay)
+        self.events.iter().map(|entry| entry.event.replay())
     }
 }
 
