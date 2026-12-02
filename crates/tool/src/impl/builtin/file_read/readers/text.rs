@@ -1,5 +1,9 @@
 use super::super::output::TextOutput;
 
+/// Line-oriented read of an in-memory buffer, used by the notebook reader where
+/// the text already came from the notebook JSON (capped by
+/// `DEFAULT_MAX_SIZE_BYTES`). Plain files go through `readers::page`, which pages
+/// with byte ranges instead of materialising the file.
 pub fn read_text_from_bytes(
     file_path: &str,
     bytes: &[u8],
@@ -37,5 +41,7 @@ pub fn read_text_from_bytes(
         num_lines,
         start_line,
         total_lines,
+        next: None,
+        oversized: None,
     })
 }

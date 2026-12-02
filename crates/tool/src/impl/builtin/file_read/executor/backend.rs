@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use agent_contracts::backend::capability::filesystem::{
-    ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesRequest, WriteMode,
+    OperationFileSystem, ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesRequest,
+    WriteMode,
 };
 use agent_contracts::backend::capability::path::ResolveBase;
 use agent_contracts::backend::BackendPath;
@@ -176,16 +177,26 @@ impl FileReadExecutor {
         Ok(FileReadOutput::Pdf(pdf_output))
     }
 
-    fn process_text(
+    /// opencode-style text read: page through byte ranges, never materialising the
+    /// file. A page is bounded to 2000 lines / 50 KiB; an oversized line becomes a
+    /// 2000-character excerpt with the page pointing past it.
+    async fn process_text_page(
+        fs: &dyn OperationFileSystem,
+        backend_path: &BackendPath,
         file_path: &str,
-        bytes: &[u8],
         input: &FileReadInput,
         max_tokens: usize,
         client: bool,
     ) -> Result<FileReadOutput, String> {
-        let text_output =
-            readers::text::read_text_from_bytes(file_path, bytes, input.offset, input.limit)
-                .map_err(|e| e.to_string())?;
+        let page =
+            readers::page::read_text_page(fs, backend_path, file_path, input.offset, input.limit)
+                .await
+                .map_err(|e| format!("Failed to read file: {}", e))?;
+
+        if page.binary {
+            return Err(format!("Cannot read binary file: {}", file_path));
+        }
+        let text_output = page.output;
 
         if client {
             // The escaped JSON display budget also bounds the token count.
@@ -193,14 +204,11 @@ impl FileReadExecutor {
         }
         let estimated_tokens = super::tokenizer::estimate_tokens(file_path, &text_output.content);
         if estimated_tokens > max_tokens {
-            if input.limit.is_none() {
-                let windowed = window_text_output(text_output, max_tokens, estimated_tokens);
-                return Ok(FileReadOutput::Text(windowed));
-            }
-            return Err(format!(
-                "File content token count ({}) exceeds maximum ({}). Re-read a smaller slice with a lower `limit` (and `offset` to page).",
-                estimated_tokens, max_tokens
-            ));
+            return Ok(FileReadOutput::Text(window_text_output(
+                text_output,
+                max_tokens,
+                estimated_tokens,
+            )));
         }
 
         Ok(FileReadOutput::Text(text_output))
@@ -230,7 +238,7 @@ impl FileReadExecutor {
         if is_unchanged {
             let note = if is_partial_view {
                 "File is unchanged since your previous identical paged read \
-                    this session; its content is already in your context above. \
+                    this session; that page is already in your context above. \
                     Pass a different `offset`/`limit` to view other lines, or \
                     re-read after the file changes."
             } else {
@@ -322,6 +330,8 @@ fn window_text_output(
     max_tokens: usize,
     estimated_tokens: usize,
 ) -> TextOutput {
+    // `read_text_page` already bounds a page to 2000 lines / 50 KiB; this only adds
+    // the (much larger) token budget as a second ceiling.
     let lines: Vec<&str> = output.content.lines().collect();
     let total_shown = lines.len();
     let fraction = (max_tokens as f64 / estimated_tokens.max(1) as f64).min(1.0) * 0.9;
@@ -335,9 +345,13 @@ fn window_text_output(
         output.start_line, last_line, output.total_lines, next_offset,
     );
     TextOutput {
+        file_path: output.file_path,
         content: format!("{head}{marker}"),
         num_lines: keep as u64,
-        ..output
+        start_line: output.start_line,
+        total_lines: output.total_lines,
+        next: Some(next_offset),
+        oversized: None,
     }
 }
 
@@ -442,6 +456,7 @@ impl ToolExecutor for FileReadExecutor {
                 message: "the client backend supports text files only".into(),
             });
         }
+
         let mtime = system_time_to_timestamp(stat.modified_at);
 
         // Short-circuit: return the cached "FileUnchanged" notice before
@@ -464,32 +479,50 @@ impl ToolExecutor for FileReadExecutor {
             }
         }
 
-        let bytes = timed(
-            "file_read read_bytes",
-            DEFAULT_FS_TIMEOUT_MS,
-            backend.files().read_bytes(ReadBytesRequest {
-                path: resolved.clone(),
-            }),
-        )
-        .await
-        .map_err(|e| ToolExecutionError::ExecutionFailed {
-            message: format!("Failed to read file: {}", e),
-        })?;
+        let is_special = Self::is_notebook_extension(&ext)
+            || Self::is_image_extension(&ext)
+            || Self::is_pdf_extension(&ext);
 
-        let result = if Self::is_notebook_extension(&ext) {
-            Self::process_notebook(
-                &resolved_str,
-                &bytes,
-                DEFAULT_MAX_SIZE_BYTES,
-                DEFAULT_MAX_TOKENS,
+        // Text files are paged through byte ranges (opencode-style), so they are
+        // never materialised; only notebook/image/PDF still need the whole buffer.
+        let (result, bytes) = if is_special {
+            let bytes = timed(
+                "file_read read_bytes",
+                DEFAULT_FS_TIMEOUT_MS,
+                backend.files().read_bytes(ReadBytesRequest {
+                    path: resolved.clone(),
+                }),
             )
-        } else if Self::is_image_extension(&ext) {
-            Self::process_image(&resolved_str, &ext, &bytes, DEFAULT_MAX_TOKENS)
-        } else if Self::is_pdf_extension(&ext) {
-            self.process_pdf(&resolved_str, &ext, &bytes, &input, &*backend)
-                .await
+            .await
+            .map_err(|e| ToolExecutionError::ExecutionFailed {
+                message: format!("Failed to read file: {}", e),
+            })?;
+
+            let result = if Self::is_notebook_extension(&ext) {
+                Self::process_notebook(
+                    &resolved_str,
+                    &bytes,
+                    DEFAULT_MAX_SIZE_BYTES,
+                    DEFAULT_MAX_TOKENS,
+                )
+            } else if Self::is_image_extension(&ext) {
+                Self::process_image(&resolved_str, &ext, &bytes, DEFAULT_MAX_TOKENS)
+            } else {
+                self.process_pdf(&resolved_str, &ext, &bytes, &input, &*backend)
+                    .await
+            };
+            (result, bytes)
         } else {
-            Self::process_text(&resolved_str, &bytes, &input, DEFAULT_MAX_TOKENS, client)
+            let result = Self::process_text_page(
+                backend.files(),
+                &resolved,
+                &resolved_str,
+                &input,
+                DEFAULT_MAX_TOKENS,
+                client,
+            )
+            .await;
+            (result, Vec::new())
         };
 
         match result {
@@ -499,6 +532,13 @@ impl ToolExecutor for FileReadExecutor {
                         spawn_touch_file(lsp, Path::new(&resolved_str));
                     }
                 }
+                // A default read (no `offset`/`limit`) still delivers a single
+                // page of a long file. Recording that as a full read made the
+                // dedup note claim the whole file was already in context.
+                let paged = matches!(
+                    &output,
+                    FileReadOutput::Text(text) if text.next.is_some() || text.oversized.is_some()
+                );
                 let delivery = serialize_read(output, client, &bytes)?;
                 if Self::dedup_applies(&ext) {
                     let mut store = self.get_dedup_store().await;
@@ -506,7 +546,7 @@ impl ToolExecutor for FileReadExecutor {
                         timestamp: mtime,
                         offset: input.offset,
                         limit: input.limit,
-                        is_partial_view: input.is_partial_view(),
+                        is_partial_view: input.is_partial_view() || paged,
                     };
                     if let Some((start_line, num_lines)) = delivery.preview {
                         state.offset = Some(start_line);
@@ -531,3 +571,7 @@ impl ToolExecutor for FileReadExecutor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../../tests/unit/tool/impl/builtin/file_read/executor/backend_paging_test.rs"]
+mod paging_tests;

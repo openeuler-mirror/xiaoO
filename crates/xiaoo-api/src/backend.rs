@@ -24,8 +24,8 @@ pub use agent_contracts::backend::capability::exec::{ExecRequest, ExecResult};
 pub use agent_contracts::backend::capability::export::ExportFileRequest;
 #[doc(inline)]
 pub use agent_contracts::backend::capability::filesystem::{
-    ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesOutcome, WriteBytesRequest,
-    WriteMode,
+    ReadBytesRequest, ReadRangeRequest, TempPathKind, TempPathRequest, WriteBytesOutcome,
+    WriteBytesRequest, WriteMode,
 };
 #[doc(inline)]
 pub use agent_contracts::backend::capability::path::{ResolveBase, ResolvePathRequest};

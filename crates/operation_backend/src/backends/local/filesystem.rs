@@ -6,8 +6,8 @@ use crate::backends::local::spawn_wrapper::{spawn_wrapper_from_extra, SpawnWrapp
 use agent_contracts::backend::{
     capability::{
         filesystem::{
-            ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesOutcome, WriteBytesRequest,
-            WriteMode,
+            ReadBytesRequest, ReadRangeRequest, TempPathKind, TempPathRequest, WriteBytesOutcome,
+            WriteBytesRequest, WriteMode,
         },
         OperationFileSystem,
     },
@@ -114,6 +114,31 @@ impl OperationFileSystem for LocalFileSystem {
         .await
         .map_err(|join_error| OperationError::Transport {
             message: format!("read_bytes blocking task panicked: {join_error}"),
+        })?
+    }
+
+    /// Seek + bounded read: paging a 10 GiB log must not allocate 10 GiB.
+    async fn read_range(&self, request: ReadRangeRequest) -> Result<Vec<u8>, OperationError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let host_path = self._state.backend_path_to_host(&request.path)?;
+        let state = Arc::clone(&self._state);
+        tokio::task::spawn_blocking(move || {
+            state.policy.check_read(host_path.as_path(), "file_read")?;
+            state.ensure_file(host_path.as_path())?;
+            let mut file = std::fs::File::open(host_path.as_path())
+                .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
+            file.seek(SeekFrom::Start(request.offset))
+                .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
+            let mut buffer = Vec::with_capacity(request.length.min(4 * 1024 * 1024) as usize);
+            file.take(request.length)
+                .read_to_end(&mut buffer)
+                .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
+            Ok(buffer)
+        })
+        .await
+        .map_err(|join_error| OperationError::Transport {
+            message: format!("read_range blocking task panicked: {join_error}"),
         })?
     }
 
