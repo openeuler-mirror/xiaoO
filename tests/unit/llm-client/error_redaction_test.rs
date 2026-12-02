@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 #[path = "../../loopback_env.rs"]
 mod loopback_env;
 
+// trace_env：pre-main 安装全接纳的全局兜底 tracing sink，防止并发用例在无
+// guard 线程上首次触发宏调用点时把 Interest 缓存毒化为 never（trace 断言
+// 用例概率性丢事件）。接线与回归哨兵见 tests/README.md。
+#[path = "../../trace_env.rs"]
+mod trace_env;
+
 /// Write the full details of a failed streaming LLM request to error.log
 /// (complete, never truncated). Test-only: production stream-error logging
 /// goes through the structured path (`map_stream_read_error` /

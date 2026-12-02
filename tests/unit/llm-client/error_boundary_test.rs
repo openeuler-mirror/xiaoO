@@ -243,6 +243,48 @@ impl tracing::Subscriber for TraceCapture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// trace 捕获的 callsite Interest 竞态回归（trace_env 接线哨兵）。
+///
+/// tracing 每个宏调用点的 `Interest` 缓存在进程内首次执行该调用点时计算，
+/// 且按"首次执行所在线程"当时的 dispatcher 取值：首次执行发生在无
+/// `set_default` guard 的线程上时，查找落到全局默认（`NoSubscriber`）→
+/// 缓存 `never` → 此后该事件在所有线程被静默丢弃，直到下一次
+/// `set_default` 触发全量重建。默认 worker 数为 CPU 核数的并行下，某并行
+/// 用例恰好在 trace 断言用例的捕获窗口内首次触发同一调用点，trace 断言即
+/// 概率性失败（业务结果正常、捕获缺事件）。
+///
+/// `tests/trace_env.rs`（经 error_redaction_test.rs 接入本测试二进制）在
+/// main 之前安装全接纳、零输出的全局兜底 sink，使任何线程的首次注册恒为
+/// `always`。本用例把线上竞态固化成确定性序列：victim 安装捕获后，让无
+/// guard 的 poisoner 线程在本用例专属调用点上完成进程内首次执行，再由
+/// victim 触发同一调用点并断言捕获成功——接线被误删时首次注册回到
+/// `NoSubscriber`，本用例必失败。仅 Linux 有钩子，与钩子同一平台门控。
+#[cfg(target_os = "linux")]
+#[test]
+fn trace_capture_survives_guardless_first_use_during_capture_window() {
+    fn emit_probe() {
+        tracing::error!("KEEP-CASE-trace_env_wiring sentinel event");
+    }
+    let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let victim = std::thread::spawn(move || {
+        let capture = TraceCapture(Arc::new(Mutex::new(String::new())));
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        start_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        emit_probe();
+        let trace = capture.0.lock().unwrap().clone();
+        trace.contains("KEEP-CASE-trace_env_wiring")
+    });
+    start_rx.recv().unwrap();
+    emit_probe();
+    done_tx.send(()).unwrap();
+    assert!(
+        victim.join().unwrap(),
+        "trace 缺事件：全局兜底 sink 未生效（tests/trace_env.rs 接线缺失？）"
+    );
+}
+
 #[tokio::test]
 async fn tracing_fallback_urls() {
     let _lock = HOME_LOCK.lock().await;
