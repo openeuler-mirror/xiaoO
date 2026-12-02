@@ -250,3 +250,145 @@ async fn file_edit_forwards_extra_on_both_write_paths() {
         "edited new\n"
     );
 }
+
+#[tokio::test]
+async fn rejects_edit_on_non_utf8_file_without_corrupting_bytes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_path = temp.path().join("legacy.txt");
+    // A valid ASCII edit target plus an invalid UTF-8 byte elsewhere in the
+    // file: from_utf8_lossy would rewrite that byte as U+FFFD.
+    std::fs::write(&file_path, b"let a = 1;\n// \xFF\xFE\n").expect("write legacy file");
+
+    let backend = operation_backend::local_backend(temp.path().to_path_buf(), None, None, None)
+        .expect("local backend");
+    let runtime = BackendTestRuntime::new(backend);
+    let tools = BuiltinToolSource::new(ToolRuntimeServices::default()).discover();
+    let edit_executor = tools
+        .iter()
+        .find(|tool| tool.spec.name().0 == "file_edit")
+        .expect("file_edit tool");
+
+    let output = edit_executor
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "legacy.txt",
+                    "old_string": "let a = 1;",
+                    "new_string": "let a = 2;"
+                }),
+            ),
+            &runtime,
+        )
+        .await;
+    let err = output.expect_err("file_edit must reject a non-UTF-8 file");
+    assert!(
+        format!("{err:?}").contains("not valid UTF-8"),
+        "expected UTF-8 rejection, got: {err:?}"
+    );
+
+    // The rejected edit must leave every original byte untouched.
+    let bytes = std::fs::read(&file_path).expect("read legacy file");
+    assert!(
+        bytes.windows(2).any(|pair| pair == [0xFF, 0xFE]),
+        "original non-UTF-8 bytes must be preserved"
+    );
+}
+
+/// `old_string: ""` on an existing non-empty file is rejected by the
+/// FILE_EXISTS validation before any write. That stays true for legacy
+/// non-UTF-8 files: the request must report `error_code=3`, not a UTF-8 error,
+/// and must leave every byte untouched.
+#[tokio::test]
+async fn empty_old_string_on_existing_non_utf8_file_reports_file_exists() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_path = temp.path().join("legacy.txt");
+    std::fs::write(&file_path, b"let a = 1;\n// \xFF\xFE\n").expect("write legacy file");
+
+    let backend = operation_backend::local_backend(temp.path().to_path_buf(), None, None, None)
+        .expect("local backend");
+    let runtime = BackendTestRuntime::new(backend);
+    let tools = BuiltinToolSource::new(ToolRuntimeServices::default()).discover();
+    let edit_executor = tools
+        .iter()
+        .find(|tool| tool.spec.name().0 == "file_edit")
+        .expect("file_edit tool");
+
+    let output = edit_executor
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "legacy.txt",
+                    "old_string": "",
+                    "new_string": "rewritten\n"
+                }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("file_edit execution");
+
+    match output {
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Error { message },
+        } => assert!(
+            message.contains("[error_code=3]"),
+            "expected FILE_EXISTS (error_code=3), got: {message}"
+        ),
+        _ => panic!("expected a validation error for a non-empty existing file"),
+    }
+
+    let bytes = std::fs::read(&file_path).expect("read legacy file");
+    assert!(
+        bytes.windows(2).any(|pair| pair == [0xFF, 0xFE]),
+        "the rejected whole-file write must not touch the original bytes"
+    );
+}
+
+/// Sibling guard for the `stat.size_bytes` emptiness check: an existing empty
+/// file is still writable through the whole-file path.
+#[tokio::test]
+async fn empty_old_string_overwrites_existing_empty_file() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_path = temp.path().join("empty.txt");
+    std::fs::write(&file_path, b"").expect("write empty file");
+
+    let backend = operation_backend::local_backend(temp.path().to_path_buf(), None, None, None)
+        .expect("local backend");
+    let runtime = BackendTestRuntime::new(backend);
+    let tools = BuiltinToolSource::new(ToolRuntimeServices::default()).discover();
+    let edit_executor = tools
+        .iter()
+        .find(|tool| tool.spec.name().0 == "file_edit")
+        .expect("file_edit tool");
+
+    let output = edit_executor
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "empty.txt",
+                    "old_string": "",
+                    "new_string": "filled\n"
+                }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("file_edit execution");
+
+    assert!(matches!(
+        output,
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. }
+        }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read filled file"),
+        "filled\n"
+    );
+}

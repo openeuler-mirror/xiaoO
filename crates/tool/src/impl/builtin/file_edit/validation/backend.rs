@@ -150,9 +150,13 @@ pub fn validate_input_backend(
             }
         }
     } else if stat.exists {
-        let file_empty = match content {
-            Some(c) => c.is_empty(),
-            None => true,
+        // Empty `old_string` means "write the whole file". A legacy non-UTF-8
+        // file cannot be decoded to `&str`, so judge emptiness from the
+        // backend-reported size instead of defaulting to "empty", which would
+        // let the write clobber an existing non-empty file.
+        let file_empty = match stat.size_bytes {
+            Some(size) => size == 0,
+            None => content.map(str::is_empty).unwrap_or(true),
         };
 
         if !file_empty {

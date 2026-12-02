@@ -135,7 +135,22 @@ impl ToolExecutor for FileEditExecutor {
             .map_err(|e| ToolExecutionError::ExecutionFailed {
                 message: format!("Failed to read file: {}", e),
             })?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+            // Refuse to edit non-UTF-8 files only where the old text is
+            // reused: a from_utf8_lossy round trip would replace every invalid
+            // byte outside the edited region with U+FFFD (silent corruption).
+            // The whole-file write path (`old_string` empty) never reads the old
+            // content; an existing non-empty file is already rejected there by
+            // the FILE_EXISTS validation, so keep that error instead of
+            // reporting an encoding failure for it.
+            if input.old_string.is_empty() {
+                String::from_utf8(bytes).ok()
+            } else {
+                let text =
+                    String::from_utf8(bytes).map_err(|_| ToolExecutionError::ExecutionFailed {
+                        message: format!("File is not valid UTF-8: {}", resolved_str),
+                    })?;
+                Some(text)
+            }
         } else {
             None
         };
