@@ -676,21 +676,21 @@ impl LlmProviderWrapper {
         request: &LlmRequest,
         budget: RetryBudget,
     ) -> Result<LlmResponse, LlmError> {
-        if let Some(policy) = self.request_policy {
-            return crate::request_policy::run_with_budget(
-                |_| self.inner.complete(request),
-                policy.attempt_timeout,
-                policy.overall_timeout,
-                policy.retry_count,
-                policy.retry_count,
-                || true,
-            )
-            .await;
-        }
         match budget {
-            RetryBudget::Foreground => {
-                crate::request_policy::run(|_| self.inner.complete(request)).await
-            }
+            RetryBudget::Foreground => match self.request_policy {
+                Some(policy) => {
+                    crate::request_policy::run_with_budget(
+                        |_| self.inner.complete(request),
+                        policy.attempt_timeout,
+                        policy.overall_timeout,
+                        policy.retry_count,
+                        policy.retry_count,
+                        || true,
+                    )
+                    .await
+                }
+                None => crate::request_policy::run(|_| self.inner.complete(request)).await,
+            },
             RetryBudget::Background => {
                 crate::request_policy::run_background(|_| self.inner.complete(request)).await
             }

@@ -193,6 +193,9 @@ where
         let remaining = overall_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            if attempt == 0 {
+                return Err(LlmError::Timeout);
+            }
             return Err(LlmError::RetryExhausted {
                 attempts: attempt,
                 message: "request budget exhausted before the next attempt".to_string(),
@@ -232,6 +235,9 @@ where
             max_retries
         };
         if attempt >= effective_max_retries {
+            if attempt == 0 {
+                return Err(error);
+            }
             return Err(LlmError::RetryExhausted {
                 attempts: attempt.saturating_add(1),
                 message: error.to_string(),
@@ -242,6 +248,9 @@ where
         // failure now instead of stalling the caller for nothing.
         if let Some(deadline) = overall_deadline {
             if backoff >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                if attempt == 0 {
+                    return Err(error);
+                }
                 return Err(LlmError::RetryExhausted {
                     attempts: attempt + 1,
                     message: error.to_string(),

@@ -1069,6 +1069,111 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn zero_retries_preserve_the_http_error_and_allow_hook_recovery() {
+        let mut server = mockito::Server::new_async().await;
+        let limited = server
+            .mock("POST", "/chat/completions")
+            .with_status(429)
+            .with_header("retry-after", "1")
+            .with_body("busy")
+            .expect(2)
+            .create_async()
+            .await;
+        let provider = Arc::new(
+            crate::OpenAiCompatibleProvider::new(crate::OpenAiCompatibleProviderConfig::new(
+                format!("{}/chat/completions", server.url()),
+                "test-key",
+                default_caps(),
+            ))
+            .unwrap(),
+        );
+        let policy = crate::RequestPolicy {
+            max_tokens: None,
+            background_max_tokens: None,
+            attempt_timeout: None,
+            overall_timeout: None,
+            retry_count: 0,
+        };
+        let request = make_request("hi");
+        let error = wrapper_without_runtime(provider.clone())
+            .with_request_policy(policy)
+            .complete(&request)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            LlmError::RateLimited {
+                response_status: Some(429),
+                ..
+            }
+        ));
+        let recovered = wrapper_with_hooks(
+            provider,
+            vec![RecoverErrorHooker::boxed("agent", "fallback")],
+            "agent",
+        )
+        .with_request_policy(policy)
+        .complete(&request)
+        .await
+        .unwrap();
+        assert_eq!(recovered.message.text.as_deref(), Some("fallback"));
+        limited.assert_async().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_completion_keeps_its_deadline_with_foreground_policy() {
+        use std::time::Duration;
+
+        struct StalledCompletion(ProviderCapabilities);
+
+        #[async_trait]
+        impl LlmProvider for StalledCompletion {
+            async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+                std::future::pending().await
+            }
+
+            async fn complete_stream(
+                &self,
+                _: &LlmRequest,
+                _: &(dyn Fn(StreamChunk) + Send + Sync),
+            ) -> Result<LlmResponse, LlmError> {
+                unreachable!("expected non-streaming completion")
+            }
+
+            fn capabilities(&self) -> &ProviderCapabilities {
+                &self.0
+            }
+        }
+
+        let foreground = Duration::from_secs(1);
+        let provider = wrapper_without_runtime(Arc::new(StalledCompletion(default_caps())))
+            .with_request_policy(crate::RequestPolicy {
+                max_tokens: None,
+                background_max_tokens: None,
+                attempt_timeout: Some(foreground),
+                overall_timeout: None,
+                retry_count: 0,
+            });
+        let request = make_request("hi");
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            provider.complete(&request).await,
+            Err(LlmError::Timeout)
+        ));
+        assert_eq!(start.elapsed(), foreground);
+
+        let start = tokio::time::Instant::now();
+        let result = provider
+            .complete_with_budget(&request, crate::RetryBudget::Background)
+            .await;
+        assert!(matches!(result, Err(LlmError::RetryExhausted { .. })));
+        assert_eq!(
+            start.elapsed(),
+            crate::request_policy::BACKGROUND_REQUEST_OVERALL_BUDGET
+        );
+    }
+
+    #[tokio::test]
     async fn rate_limited_complete_retries_once_and_succeeds() {
         let mock = SequencedMockLlmProvider::new(vec![
             Err(LlmError::RateLimited {

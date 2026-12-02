@@ -224,7 +224,7 @@ async fn controlled_non_streaming_deadlines_are_optional() {
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(400),
-            wrapper.complete_with_budget(&request, llm_client::RetryBudget::Background),
+            wrapper.complete(&request),
         )
         .await;
         if configured {

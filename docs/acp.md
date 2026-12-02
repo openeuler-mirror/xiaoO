@@ -35,9 +35,9 @@ profile ID and never submit model credentials. By default the agent uses a
 | `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. |
 | `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
 | `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
-| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each non-streaming attempt and the full call including retries, for foreground and summary requests. |
+| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each foreground non-streaming attempt and the full call including retries. Background requests retain their own deadlines. |
 | `limits.history_max_events`, `limits.history_max_bytes` | Unlimited | In-memory session history and history accepted on import. Portable import and export have a separate 2 MiB payload limit. |
-| `limits.retry_count` | 3 | Additional attempts for transient model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
+| `limits.retry_count` | 3 | Additional attempts for transient foreground model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
 | `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |
 | `delegation.bash_timeout_ms`, `delegation.grep_timeout_ms` | Unlimited | Default and maximum execution time for Bash and Grep. An individual tool call can specify a shorter timeout. |
 | `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
