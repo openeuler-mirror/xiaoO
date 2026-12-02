@@ -8,7 +8,7 @@
 |---|---|---|
 | `unit/` | 单元测试，按 crate 镜像 src 结构 | 源文件尾部一行 `#[cfg(test)] #[path = "…"] mod …;` 声明 |
 | `system/` | 系统测试（Cargo 集成测试） | crate 内 `[[test]]` 显式 `path` 指向包外路径 |
-| 根下辅助文件 | 跨二进制共享的测试基建（如 `loopback_env.rs`） | tests 文件内嵌套 `#[path] mod` 引入 |
+| 根下辅助文件 | 跨二进制共享的测试基建（如 `loopback_env.rs` / `trace_env.rs`） | tests 文件内嵌套 `#[path] mod` 引入 |
 
 `plugins/` 目录（含 `plugins/tests/`）不参与本约定，维持原位不动。
 
@@ -76,6 +76,33 @@ mod loopback_env;
 `acp_stdio`。往这些二进制新增用例零成本自动覆盖；新增含客户端回环 HTTP 的
 测试二进制须补一行接线，评审时把关。接线哨兵测试在
 `tests/unit/llm-client/http_test.rs`。
+
+## trace 捕获与 callsite Interest 竞态
+
+tracing 每个宏调用点的 `Interest` 缓存在进程内首次执行时计算，且按"首次执行
+所在线程"当时的 dispatcher 取值：发生在无 `set_default` guard 的线程上时落到
+全局默认 `NoSubscriber` → 缓存 `never` → 此后该事件在所有线程被静默丢弃，
+直到下一次 `set_default` 全量重建。默认 worker 数为 CPU 核数的并行下，某并行
+用例恰好在 trace 断言用例的捕获窗口内首次触发同一调用点，trace 断言即概率性
+失败（业务结果正常、捕获缺事件；高核数机器概率更高）。
+
+含"`set_default`/`with_default` 安装订阅者并断言捕获内容"用例的测试二进制
+必须接线 `tests/trace_env.rs`：它在进入 `main` 之前安装一个全接纳、零输出的
+全局兜底 sink，使任何线程的首次注册恒为 `always`（`set_default` 的线程局部
+捕获优先级不变；仅 Linux 生效），对任意启动方式一律生效：
+
+```rust
+// 在该二进制任一已编译入链的 tests 文件头部（相对路径按文件深度调整）：
+#[path = "../../trace_env.rs"]
+mod trace_env;
+```
+
+当前已接线：`llm-client`（unit）、`xiaoo-endside`（unit，`with_default`
+捕获断言）。往已接线二进制新增 trace 断言用例零成本自动覆盖；新增含 trace
+断言的测试二进制须补一行接线，评审时把关。回归哨兵测试在
+`tests/unit/llm-client/error_boundary_test.rs`
+（`trace_capture_survives_guardless_first_use_during_capture_window`，把线上
+竞态固化为确定性序列，接线被误删时必失败）。
 
 ## 运行方式
 

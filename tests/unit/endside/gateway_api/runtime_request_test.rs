@@ -16,6 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use xiaoo_api::chat::DEFAULT_SYSTEM_TOKEN_RESERVE;
 
+// trace_env：pre-main 安装全接纳的全局兜底 tracing sink，防止并发用例在无
+// guard 线程上首次触发宏调用点时把 Interest 缓存毒化为 never（trace 断言
+// 用例概率性丢事件）。接线与回归哨兵见 tests/README.md。
+#[path = "../../../trace_env.rs"]
+mod trace_env;
+
 /// The window cache is process-global; test-specific prefixes plus a
 /// monotonic counter keep concurrent test cases from sharing entries.
 fn unique_cache_key(label: &str) -> String {
