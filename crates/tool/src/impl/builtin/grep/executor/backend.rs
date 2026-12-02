@@ -572,7 +572,8 @@ impl GrepExecutor {
         // spends the *remaining* budget, and is skipped entirely once `rg`
         // exhausted it (e.g. a timed-out `rg` would just time out `grep` too,
         // slower, for no benefit).
-        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline =
+            timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         // `collector_capped` — cap semantics and the `FilesWithMatches`
         // truncation-detection use are documented on `run_rg`'s return
         // value; the `run_grep` fallback reports the same flag.

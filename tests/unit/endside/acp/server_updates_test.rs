@@ -3,34 +3,26 @@ use super::*;
 #[path = "server_test.rs"]
 mod terminal;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn full_update_queue_waits_for_capacity_without_cancelling() {
-    let (sender, mut receiver) = mpsc::channel(UPDATE_BUFFER);
+#[tokio::test]
+async fn current_thread_drains_updates_past_the_former_queue_capacity() {
+    let (sender, mut receiver) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let updates = TurnUpdates {
         sender,
         cancel: cancel.clone(),
         delivery_failed: Arc::default(),
     };
-    let (full, wait_for_full) = oneshot::channel();
-
-    let producer = tokio::spawn(async move {
-        let send = |index: usize| {
-            updates.emit(acp::SessionUpdate::AgentMessageChunk(
+    // Hold the receiver until the synchronous producer exceeds the former capacity.
+    let count = 257;
+    for index in 0..count {
+        updates
+            .emit(acp::SessionUpdate::AgentMessageChunk(
                 acp::ContentChunk::new(index.to_string().into()),
             ))
-        };
-        for index in 0..UPDATE_BUFFER {
-            send(index).unwrap();
-        }
-        full.send(()).unwrap();
-        send(UPDATE_BUFFER).unwrap();
-    });
-
-    wait_for_full.await.unwrap();
-    assert_eq!(receiver.len(), UPDATE_BUFFER);
-    assert!(!producer.is_finished());
-    for index in 0..=UPDATE_BUFFER {
+            .unwrap();
+    }
+    assert_eq!(receiver.len(), count);
+    for index in 0..count {
         let Some(QueuedUpdate::Notification(update)) = receiver.recv().await else {
             panic!("output update {index} missing");
         };
@@ -39,43 +31,32 @@ async fn full_update_queue_waits_for_capacity_without_cancelling() {
             Some(HistoryEvent::Assistant { text }) if text == index.to_string()
         ));
     }
-    producer.await.unwrap();
     assert!(!cancel.is_cancelled());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn cancellation_wakes_a_full_queue_with_the_receiver_open() {
-    let (sender, receiver) = mpsc::channel(UPDATE_BUFFER);
+#[tokio::test]
+async fn current_thread_cancellation_wakes_flush_without_losing_queued_updates() {
+    let (sender, receiver) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let updates = TurnUpdates {
         sender,
         cancel: cancel.clone(),
         delivery_failed: Arc::default(),
     };
-    let (full, ready) = oneshot::channel();
-    let producer = tokio::spawn({
-        let updates = updates.clone();
-        async move {
-            let message =
-                || acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("text".into()));
-            for _ in 0..UPDATE_BUFFER {
-                updates.emit(message()).unwrap();
-            }
-            full.send(()).unwrap();
-            updates.emit(message())
-        }
-    });
-
-    ready.await.unwrap();
-    assert_eq!(receiver.len(), UPDATE_BUFFER);
-    assert!(!producer.is_finished());
+    let count = 257;
+    for _ in 0..count {
+        updates
+            .emit(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("text".into()),
+            ))
+            .unwrap();
+    }
+    let flush = updates.flush();
+    tokio::pin!(flush);
+    assert!(futures_util::poll!(&mut flush).is_pending());
     cancel.cancel();
-    assert!(tokio::time::timeout(Duration::from_secs(2), producer)
-        .await
-        .expect("cancel must wake the producer")
-        .unwrap()
-        .is_err());
-    assert_eq!(receiver.len(), UPDATE_BUFFER);
+    assert!(flush.await.is_err());
+    assert_eq!(receiver.len(), count + 1);
     assert!(!updates.delivery_failed.load(Ordering::Acquire));
 }
 
@@ -111,7 +92,7 @@ async fn producer_panic_drains_updates_and_preserves_the_confirmed_write() {
         acp::SessionId::new("test-session"),
         &Default::default(),
     ));
-    let (sender, receiver) = mpsc::channel(UPDATE_BUFFER);
+    let (sender, receiver) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let updates = TurnUpdates {
         sender,

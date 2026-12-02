@@ -319,7 +319,17 @@ async fn controlled_tools_execute_in_the_client_workspace() {
     ];
     let count = steps.len();
     let (endpoint, model) = scripted_model(ALL_TOOLS, steps, true).await;
-    let mut fixture = Fixture::start(&endpoint, "ask", capabilities()).await;
+    // TOML integers are signed; exercise the largest loadable deadline.
+    let mut fixture = Fixture::configured(&endpoint, "ask", capabilities(), |config| {
+        let max = i64::MAX;
+        config.replace(
+            "exclusive_writer = true",
+            &format!(
+                "exclusive_writer = true\npermission_timeout_ms = {max}\noperation_timeout_ms = {max}\nbash_timeout_ms = {max}\ngrep_timeout_ms = {max}"
+            ),
+        )
+    })
+    .await;
     fixture.assert_tools(ALL_TOOLS).await;
     let large = fixture.client.join("large.txt");
     fs::File::create(&large)

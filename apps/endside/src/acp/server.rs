@@ -50,7 +50,6 @@ const BUILD_META: &str = "org.openeuler.xiaoo/build";
 const USAGE_META: &str = "org.openeuler.xiaoo/usage";
 const TURN_META: &str = "org.openeuler.xiaoo/turn";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const UPDATE_BUFFER: usize = 256;
 
 #[derive(
     Clone, Debug, serde::Deserialize, serde::Serialize, agent_client_protocol::JsonRpcRequest,
@@ -868,7 +867,7 @@ enum QueuedUpdate {
 
 #[derive(Clone)]
 pub(crate) struct TurnUpdates {
-    sender: mpsc::Sender<QueuedUpdate>,
+    sender: mpsc::UnboundedSender<QueuedUpdate>,
     cancel: CancellationToken,
     delivery_failed: Arc<AtomicBool>,
 }
@@ -880,29 +879,9 @@ impl TurnUpdates {
     }
 
     pub fn emit(&self, update: acp::SessionUpdate) -> Result<(), ()> {
-        match self.sender.try_send(QueuedUpdate::Notification(update)) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(update)) => {
-                // The event sink is synchronous. Its producer runs separately
-                // from the drain, so waiting for capacity cannot stall the drain.
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        tokio::select! {
-                            biased;
-                            _ = self.cancel.cancelled() => Err(()),
-                            result = self.sender.send(update) => result.map_err(|_| self.fail()),
-                        }
-                    })
-                })
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(self.fail()),
-        }
-    }
-
-    pub async fn emit_settlement(&self, update: acp::SessionUpdate) -> Result<(), ()> {
+        // Loop event sinks and tool completion callbacks are synchronous.
         self.sender
             .send(QueuedUpdate::Notification(update))
-            .await
             .map_err(|_| self.fail())
     }
 
@@ -912,7 +891,7 @@ impl TurnUpdates {
             biased;
             _ = self.cancel.cancelled() => Err(()),
             result = async {
-                self.sender.send(QueuedUpdate::Flush(flushed)).await.map_err(|_| ())?;
+                self.sender.send(QueuedUpdate::Flush(flushed)).map_err(|_| ())?;
                 done.await.map_err(|_| ())
             } => result,
         }
@@ -1009,7 +988,7 @@ async fn run_prompt(
     connection: &ConnectionTo<Client>,
     capture: &mut PromptCapture,
 ) -> Result<acp::PromptResponse, Error> {
-    let (sender, receiver) = mpsc::channel(UPDATE_BUFFER);
+    let (sender, receiver) = mpsc::unbounded_channel();
     let updates = TurnUpdates {
         sender,
         cancel: cancel.clone(),
@@ -1138,7 +1117,7 @@ async fn run_prompt(
 }
 
 async fn drain_prompt_updates<T>(
-    mut receiver: mpsc::Receiver<QueuedUpdate>,
+    mut receiver: mpsc::UnboundedReceiver<QueuedUpdate>,
     mut emit: impl FnMut(QueuedUpdate),
     producer: impl Future<Output = T>,
     delegation: Option<&Delegation>,

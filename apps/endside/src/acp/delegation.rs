@@ -112,8 +112,7 @@ impl Delegation {
         for id in calls {
             let _ = turn
                 .updates
-                .emit_settlement(tool_status(id, acp::ToolCallStatus::Failed))
-                .await;
+                .emit(tool_status(id, acp::ToolCallStatus::Failed));
         }
         let outcome = if self.is_uncertain() {
             DelegationOutcome::Uncertain
@@ -399,7 +398,7 @@ impl ClientOperations for Delegation {
             biased;
             _ = turn.cancel.cancelled() => Err(cancelled()),
             result = async {
-                timeout_at(
+                wait_until(
                     callback_deadline(deadline(self.config.operation_timeout())),
                     self.connection.send_request(request).block_task(),
                 ).await
@@ -425,7 +424,7 @@ impl ClientOperations for Delegation {
                 let result = tokio::select! {
                     biased;
                     _ = worker.cancel.cancelled() => timeout(CONFIRM_TIMEOUT, &mut response).await,
-                    result = timeout_at(deadline, &mut response) => result,
+                    result = wait_until(deadline, &mut response) => result,
                 };
                 match result {
                     Ok(Ok(_)) => {
@@ -458,12 +457,14 @@ impl ClientOperations for Delegation {
 }
 
 fn deadline(timeout: Option<Duration>) -> Option<Instant> {
-    timeout.map(|timeout| Instant::now() + timeout)
+    timeout.and_then(|timeout| Instant::now().checked_add(timeout))
 }
 
-fn callback_deadline(operation_deadline: Option<Instant>) -> Instant {
-    let callback_deadline = Instant::now() + REQUEST_TIMEOUT;
-    operation_deadline.map_or(callback_deadline, |end| end.min(callback_deadline))
+fn callback_deadline(operation_deadline: Option<Instant>) -> Option<Instant> {
+    match (operation_deadline, deadline(Some(REQUEST_TIMEOUT))) {
+        (Some(operation), Some(callback)) => Some(operation.min(callback)),
+        (operation, callback) => operation.or(callback),
+    }
 }
 
 async fn wait_until<F: Future>(end: Option<Instant>, future: F) -> Result<F::Output, Elapsed> {
@@ -502,7 +503,7 @@ impl TerminalController {
         let created = tokio::select! {
             biased;
             _ = self.turn.cancel.cancelled() => timeout(CONFIRM_TIMEOUT, &mut create).await,
-            result = timeout_at(create_deadline, &mut create) => result,
+            result = wait_until(create_deadline, &mut create) => result,
         };
         let id = match created {
             Ok(Ok(response)) => response.terminal_id,
@@ -584,7 +585,7 @@ impl TerminalController {
             biased;
             _ = self.turn.cancel.cancelled() => return Err(cancelled()),
             result = async {
-                timeout_at(callback_deadline(deadline),
+                wait_until(callback_deadline(deadline),
                     self.connection.send_request(request).block_task()).await
             } => result,
         };
@@ -605,3 +606,7 @@ impl TerminalController {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp/delegation_test.rs"]
+mod tests;
