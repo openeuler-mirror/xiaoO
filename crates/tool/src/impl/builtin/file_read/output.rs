@@ -19,6 +19,23 @@ pub struct TextOutput {
     pub num_lines: u64,
     pub start_line: u64,
     pub total_lines: u64,
+    /// Line to continue from; absent once the page reaches end of file
+    /// (opencode's `next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
+    /// Set when the page carries only an oversized line's excerpt
+    /// (opencode's `oversized`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized: Option<OversizedLine>,
+}
+
+/// A line larger than one page; `bytes` is its real size, `content` in
+/// [`TextOutput`] holds the first `EXCERPT_CHARS` characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OversizedLine {
+    pub line: u64,
+    pub bytes: u64,
 }
 
 /// Image dimensions (optional).

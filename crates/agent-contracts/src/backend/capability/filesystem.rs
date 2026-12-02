@@ -7,6 +7,19 @@ pub struct ReadBytesRequest {
     pub path: BackendPath,
 }
 
+/// Request to read a byte range of a file.
+///
+/// Mirrors opencode's read tool (`files.read(input, { offset, length })`): callers
+/// page through a file without ever materialising it in memory.
+#[derive(Debug, Clone)]
+pub struct ReadRangeRequest {
+    pub path: BackendPath,
+    /// Byte offset to start reading from.
+    pub offset: u64,
+    /// Maximum number of bytes to return.
+    pub length: u64,
+}
+
 /// Request to write file contents.
 #[derive(Debug, Clone)]
 pub struct WriteBytesRequest {
@@ -58,6 +71,24 @@ pub trait OperationFileSystem: Send + Sync {
 
     /// Read file contents.
     async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError>;
+
+    /// Read up to `length` bytes starting at `offset`.
+    ///
+    /// The default implementation falls back to a whole-file [`Self::read_bytes`]
+    /// and slices the result; backends that can seek (the local one) override it
+    /// so that paging never loads the whole file.
+    async fn read_range(&self, request: ReadRangeRequest) -> Result<Vec<u8>, OperationError> {
+        let offset = usize::try_from(request.offset).unwrap_or(usize::MAX);
+        let length = usize::try_from(request.length).unwrap_or(usize::MAX);
+        let bytes = self
+            .read_bytes(ReadBytesRequest { path: request.path })
+            .await?;
+        if offset >= bytes.len() {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(length).min(bytes.len());
+        Ok(bytes[offset..end].to_vec())
+    }
 
     /// Write file contents.
     async fn write_bytes(
