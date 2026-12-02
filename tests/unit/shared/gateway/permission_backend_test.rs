@@ -98,6 +98,46 @@ fn bubblewrap_candidates_parse_read_write_and_quoted_paths() {
 }
 
 #[test]
+fn write_programs_are_recognized_in_localized_stderr() {
+    // The locale-independent fallback only sees the program name and the
+    // path in stderr. A write command missing from this list makes the probe
+    // ask for read access first, then ask again for write after the retry
+    // still fails.
+    for program in ["mv", "cp", "dd", "install", "shred", "patch", "rsync"] {
+        let line = format!("{program}: /data/out.txt: 权限不够\n");
+        let command = format!("{program} input.txt /data/out.txt");
+        assert_eq!(
+            infer_bubblewrap_path_capability(&line, &command, "/data/out.txt"),
+            SandboxPermissionCapability::Write,
+            "program {program} should imply a write probe"
+        );
+    }
+}
+
+#[test]
+fn missing_read_path_does_not_probe_parent_write_permission() {
+    // `cat /protected/missing` is a read that cannot succeed because the path
+    // does not exist; probing the parent for write access would prompt for a
+    // semantically wrong capability. Read candidates with no host path are
+    // skipped entirely.
+    assert!(probe_capabilities(SandboxPermissionCapability::Read, false).is_empty());
+    assert_eq!(
+        probe_capabilities(SandboxPermissionCapability::Read, true),
+        &[
+            SandboxPermissionCapability::Read,
+            SandboxPermissionCapability::Write,
+        ]
+    );
+    assert_eq!(
+        probe_capabilities(SandboxPermissionCapability::Write, false),
+        &[
+            SandboxPermissionCapability::Write,
+            SandboxPermissionCapability::Read,
+        ]
+    );
+}
+
+#[test]
 fn runtime_bubblewrap_denial_requires_permission_control_confirmation() {
     let control = TestPermissionControl {
         expected_path: "/data/secret.txt",
@@ -196,6 +236,301 @@ async fn bubblewrap_exec_prompts_and_retries_for_existing_hidden_read_path() {
     assert_eq!(String::from_utf8_lossy(result.stdout.as_slice()), "secret");
 }
 
+/// Regression: localized libc wording must not hide a sandbox denial.
+///
+/// The English fast path only matches "No such file or directory"; with
+/// `LANG=zh_CN.UTF-8` the sandboxed command reports "没有那个文件或目录" and the
+/// permission retry used to be skipped. The probe-based fallback has to detect
+/// the same denial from the path alone, without any locale installed in CI.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bubblewrap_denial_is_detected_from_localized_stderr() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let temp_root = workspace.join("tmp");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(temp_root.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(secret.as_path(), b"secret").unwrap();
+
+    let backend = match operation_backend::local_backend_with_isolation(
+        workspace.clone(),
+        None,
+        Some(temp_root),
+        Some("/bin/bash".to_string()),
+        Some(serde_json::json!({
+            "kind": "linux_bubblewrap",
+            "readable_roots": [workspace],
+            "writable_roots": [workspace]
+        })),
+    ) {
+        Ok(backend) => backend,
+        Err(agent_contracts::backend::OperationBackendBuildError::Unsupported { .. }) => return,
+        Err(error) => panic!("backend should build: {error}"),
+    };
+
+    let request = ExecRequest {
+        command: format!("cat {}", shell_quote(secret.as_path())),
+        args: vec![],
+        shell: Some("/bin/bash".to_string()),
+        cwd: Some(BackendPath::from_raw(workspace.display().to_string())),
+        timeout_ms: Some(5000),
+        ..Default::default()
+    };
+    let result = ExecResult {
+        stdout: vec![],
+        stderr: format!("cat: {}: 没有那个文件或目录\n", secret.display()).into_bytes(),
+        exit_code: Some(1),
+        timed_out: false,
+        ..Default::default()
+    };
+
+    let denial = runtime_exec_denial(&backend, Some("linux_bubblewrap"), &request, &result)
+        .await
+        .expect("localized denial should still be detected");
+    assert_eq!(denial.capability, SandboxPermissionCapability::Read);
+    assert!(
+        denial.path.ends_with("secret.txt"),
+        "denial path: {}",
+        denial.path
+    );
+}
+
+/// Regression: argv-form requests (`shell == None`) must still get a working
+/// probe. Before the fix the probe inherited `None`, so `build_command_spec`
+/// treated the whole `test -r '...'` string as a program name; bwrap then
+/// failed with `execvp ...: No such file or directory` and exit code 1, which
+/// the probe misread as "path unreachable" even when the path was readable.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_probe_runs_with_default_shell_for_argv_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let temp_root = workspace.join("tmp");
+    std::fs::create_dir_all(temp_root.as_path()).unwrap();
+    let visible = workspace.join("visible.txt");
+    std::fs::write(visible.as_path(), b"visible").unwrap();
+
+    let backend = match operation_backend::local_backend_with_isolation(
+        workspace.clone(),
+        None,
+        Some(temp_root),
+        Some("/bin/bash".to_string()),
+        Some(serde_json::json!({
+            "kind": "linux_bubblewrap",
+            "readable_roots": [workspace],
+            "writable_roots": [workspace]
+        })),
+    ) {
+        Ok(backend) => backend,
+        Err(agent_contracts::backend::OperationBackendBuildError::Unsupported { .. }) => return,
+        Err(error) => panic!("backend should build: {error}"),
+    };
+
+    let request = ExecRequest {
+        command: format!("cat {}", shell_quote(visible.as_path())),
+        args: vec![],
+        // argv-form execution: no shell in the original request.
+        shell: None,
+        cwd: Some(BackendPath::from_raw(workspace.display().to_string())),
+        timeout_ms: Some(5000),
+        ..Default::default()
+    };
+
+    assert!(
+        sandbox_reaches_path(
+            &backend,
+            &request,
+            visible.to_str().unwrap(),
+            SandboxPermissionCapability::Read,
+        )
+        .await,
+        "probe must run through the backend's default shell, not treat the test command as a program name"
+    );
+}
+
+/// Regression: a path that only shows up in an unrelated failure's output must
+/// not be mistaken for a sandbox denial.
+///
+/// The fallback used to treat any absolute stderr path that exists on the
+/// host, is policy-protected and is unreachable in the sandbox as a denial.
+/// Here `false` fails without touching `secret.txt`, so no permission prompt
+/// may be raised even though all of those conditions hold.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bubblewrap_denial_ignores_paths_not_referenced_by_command() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let temp_root = workspace.join("tmp");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(temp_root.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(secret.as_path(), b"secret").unwrap();
+
+    let backend = match operation_backend::local_backend_with_isolation(
+        workspace.clone(),
+        None,
+        Some(temp_root),
+        Some("/bin/bash".to_string()),
+        Some(serde_json::json!({
+            "kind": "linux_bubblewrap",
+            "readable_roots": [workspace],
+            "writable_roots": [workspace]
+        })),
+    ) {
+        Ok(backend) => backend,
+        Err(agent_contracts::backend::OperationBackendBuildError::Unsupported { .. }) => return,
+        Err(error) => panic!("backend should build: {error}"),
+    };
+
+    let request = ExecRequest {
+        command: "false".to_string(),
+        args: vec![],
+        shell: Some("/bin/bash".to_string()),
+        cwd: Some(BackendPath::from_raw(workspace.display().to_string())),
+        timeout_ms: Some(5000),
+        ..Default::default()
+    };
+    let result = ExecResult {
+        stdout: vec![],
+        stderr: format!("error: could not read {}\n", secret.display()).into_bytes(),
+        exit_code: Some(1),
+        timed_out: false,
+        ..Default::default()
+    };
+
+    assert!(
+        runtime_exec_denial(&backend, Some("linux_bubblewrap"), &request, &result)
+            .await
+            .is_none(),
+        "a path merely printed by an unrelated failure must not prompt"
+    );
+}
+
+/// Regression: a localized write denial must be reported as a write request.
+/// Probing read first would pop the wrong prompt (and ask twice).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bubblewrap_denial_reports_write_for_localized_write_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let temp_root = workspace.join("tmp");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(temp_root.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let target = outside.join("out.txt");
+    std::fs::write(target.as_path(), b"old").unwrap();
+
+    let backend = match operation_backend::local_backend_with_isolation(
+        workspace.clone(),
+        None,
+        Some(temp_root),
+        Some("/bin/bash".to_string()),
+        Some(serde_json::json!({
+            "kind": "linux_bubblewrap",
+            "readable_roots": [workspace],
+            "writable_roots": [workspace]
+        })),
+    ) {
+        Ok(backend) => backend,
+        Err(agent_contracts::backend::OperationBackendBuildError::Unsupported { .. }) => return,
+        Err(error) => panic!("backend should build: {error}"),
+    };
+
+    let request = ExecRequest {
+        command: format!("tee {}", shell_quote(target.as_path())),
+        args: vec![],
+        shell: Some("/bin/bash".to_string()),
+        cwd: Some(BackendPath::from_raw(workspace.display().to_string())),
+        timeout_ms: Some(5000),
+        ..Default::default()
+    };
+    let result = ExecResult {
+        stdout: vec![],
+        stderr: format!("tee: {}: 权限不够\n", target.display()).into_bytes(),
+        exit_code: Some(1),
+        timed_out: false,
+        ..Default::default()
+    };
+
+    let denial = runtime_exec_denial(&backend, Some("linux_bubblewrap"), &request, &result)
+        .await
+        .expect("localized write denial should be detected");
+    assert_eq!(denial.capability, SandboxPermissionCapability::Write);
+    assert!(
+        denial.path.ends_with("out.txt"),
+        "denial path: {}",
+        denial.path
+    );
+}
+
+/// Regression: a host DAC denial (EACCES) must not be reported as a sandbox
+/// denial. `cat /etc/shadow` as a normal user cannot be fixed by a bind-mount
+/// grant; probing it would prompt for read and then write access for nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn probed_denial_skips_host_dac_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(workspace.as_path()).unwrap();
+    let secret = root.path().join("host-denied.txt");
+    std::fs::write(secret.as_path(), b"secret").unwrap();
+    std::fs::set_permissions(secret.as_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let path = secret.to_str().unwrap().to_string();
+    if host_can_access(path.as_str(), SandboxPermissionCapability::Read) {
+        // Running as root (or an ACL grants access): a host-side DAC denial
+        // cannot be reproduced, so there is nothing to assert.
+        return;
+    }
+
+    let backend = operation_backend::local_backend(
+        workspace.clone(),
+        None,
+        None,
+        Some("/bin/bash".to_string()),
+    )
+    .expect("local backend");
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: path.clone(),
+    };
+    let control = TestPermissionControl {
+        expected_path: Box::leak(path.clone().into_boxed_str()),
+        expected_capability: SandboxPermissionCapability::Read,
+        denial: Some(denial),
+    };
+    let request = ExecRequest {
+        command: format!("cat {}", quote_shell_arg(path.as_str())),
+        args: vec![],
+        shell: Some("/bin/bash".to_string()),
+        cwd: Some(BackendPath::from_raw(workspace.display().to_string())),
+        timeout_ms: Some(5000),
+        ..Default::default()
+    };
+
+    assert!(
+        probed_denial(
+            &backend,
+            &request,
+            &control,
+            path.as_str(),
+            path.as_str(),
+            SandboxPermissionCapability::Read,
+        )
+        .await
+        .is_none(),
+        "a host DAC failure must not be reported as a sandbox denial"
+    );
+}
+
 #[test]
 fn detects_silent_exec_denial() {
     let result = ExecResult {
@@ -237,10 +572,40 @@ fn permission_prompt_uses_bubblewrap_display_name() {
         path: "/workspace/src/lib.rs".to_string(),
     };
 
-    let prompt = permission_prompt(&denial, None);
+    let prompt = permission_prompt(&denial, None, None);
 
     assert!(prompt.starts_with("Linux Bubblewrap blocked"));
     assert!(!prompt.contains("macOS Seatbelt"));
+}
+
+#[test]
+fn permission_prompt_explains_second_capability_on_same_path() {
+    let read_denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: "/workspace/out.txt".to_string(),
+    };
+    let write_denial = SandboxPolicyDenial {
+        capability: SandboxPermissionCapability::Write,
+        ..read_denial.clone()
+    };
+
+    let prompt = permission_prompt(&write_denial, None, Some(&read_denial));
+    assert!(
+        prompt.contains(
+            "read access to this path was already granted; this request adds write access"
+        ),
+        "prompt should explain the second capability, got: {prompt}"
+    );
+
+    let other_path = SandboxPolicyDenial {
+        path: "/workspace/other.txt".to_string(),
+        ..read_denial
+    };
+    let prompt = permission_prompt(&write_denial, None, Some(&other_path));
+    assert!(!prompt.contains("already granted"));
 }
 
 #[test]
@@ -331,6 +696,5 @@ impl InteractionHandle for AllowSessionInteraction {
 
 #[cfg(target_os = "linux")]
 fn shell_quote(path: &Path) -> String {
-    let value = path.to_string_lossy();
-    format!("'{}'", value.replace('\'', "'\\''"))
+    quote_shell_arg(path.to_string_lossy().as_ref())
 }

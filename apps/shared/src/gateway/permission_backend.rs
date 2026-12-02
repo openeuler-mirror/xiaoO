@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use agent_contracts::backend::capability::exec::{
     ExecRequest, ExecResult, LineSink, OperationExec,
@@ -257,7 +258,8 @@ impl OperationExec for PermissionAwareExec {
         .await?;
         let mut retries = 0;
         loop {
-            let denial = runtime_exec_denial(&self.inner, self.exec_isolation, &request, &result);
+            let denial =
+                runtime_exec_denial(&self.inner, self.exec_isolation, &request, &result).await;
             let Some(denial) = denial else {
                 break;
             };
@@ -372,7 +374,8 @@ where
                     return Err(OperationError::SandboxPolicyDenied { denial });
                 }
                 if let Err(error) =
-                    grant_after_permission(backend, interaction, &denial, None, &mut cleanup).await
+                    grant_after_permission(backend, interaction, &denial, None, None, &mut cleanup)
+                        .await
                 {
                     cleanup.revoke_all();
                     return Err(error);
@@ -401,10 +404,23 @@ where
     let mut cleanup = PermissionGrantCleanup::default();
     let mut retries = 0;
     let mut current_denial = denial;
+    let mut granted_denials: Vec<SandboxPolicyDenial> = Vec::new();
     loop {
-        if let Err(error) =
-            grant_after_permission(backend, interaction, &current_denial, context, &mut cleanup)
-                .await
+        // Remember every denial granted in this retry loop, not just the
+        // previous one: a command may touch several paths and only then come
+        // back to the first one for write access.
+        let previous_denial = granted_denials
+            .iter()
+            .find(|previous| previous.path == current_denial.path);
+        if let Err(error) = grant_after_permission(
+            backend,
+            interaction,
+            &current_denial,
+            context,
+            previous_denial,
+            &mut cleanup,
+        )
+        .await
         {
             cleanup.revoke_all();
             return Err(error);
@@ -419,6 +435,7 @@ where
                     cleanup.revoke_all();
                     return Err(OperationError::SandboxPolicyDenied { denial });
                 }
+                granted_denials.push(current_denial);
                 current_denial = denial;
                 retries += 1;
             }
@@ -435,6 +452,7 @@ async fn grant_after_permission(
     interaction: &Arc<dyn InteractionHandle>,
     denial: &SandboxPolicyDenial,
     context: Option<&PermissionRequestContext>,
+    previous_denial: Option<&SandboxPolicyDenial>,
     cleanup: &mut PermissionGrantCleanup,
 ) -> Result<(), OperationError> {
     let scope = if context_matches_auto_approval(context, denial) {
@@ -442,18 +460,20 @@ async fn grant_after_permission(
     } else {
         match tool::current_sandbox_permission_scope() {
             Some(scope) => scope,
-            None => match request_permission(interaction, denial, context).await? {
-                PermissionDecision::Grant(scope) => {
-                    let _ = tool::approve_current_sandbox_permission(scope);
-                    scope
-                }
-                PermissionDecision::AllowSimilarBashForSession => {
-                    if let Some(PermissionRequestContext::Bash { command, rules }) = context {
-                        rules.add(command, denial);
+            None => {
+                match request_permission(interaction, denial, context, previous_denial).await? {
+                    PermissionDecision::Grant(scope) => {
+                        let _ = tool::approve_current_sandbox_permission(scope);
+                        scope
                     }
-                    SandboxPermissionScope::Once
+                    PermissionDecision::AllowSimilarBashForSession => {
+                        if let Some(PermissionRequestContext::Bash { command, rules }) = context {
+                            rules.add(command, denial);
+                        }
+                        SandboxPermissionScope::Once
+                    }
                 }
-            },
+            }
         }
     };
     let grant_scope = if denial.capability == SandboxPermissionCapability::ExecRuntime {
@@ -565,10 +585,11 @@ async fn request_permission(
     interaction: &Arc<dyn InteractionHandle>,
     denial: &SandboxPolicyDenial,
     context: Option<&PermissionRequestContext>,
+    previous_denial: Option<&SandboxPolicyDenial>,
 ) -> Result<PermissionDecision, OperationError> {
     let response = interaction
         .ask(&InteractionRequest::Choice {
-            prompt: permission_prompt(denial, context),
+            prompt: permission_prompt(denial, context, previous_denial),
             options: permission_options(denial, context),
             allow_custom_input: false,
             source: None,
@@ -600,19 +621,33 @@ async fn request_permission(
 fn permission_prompt(
     denial: &SandboxPolicyDenial,
     context: Option<&PermissionRequestContext>,
+    previous_denial: Option<&SandboxPolicyDenial>,
 ) -> String {
     let tool_name = tool::current_tool_name().unwrap_or_else(|| denial.operation.clone());
     let isolation = isolation_display_name(denial.isolation.as_str());
-    if let Some(PermissionRequestContext::Bash { command, .. }) = context {
-        return format!(
+    let mut prompt = if let Some(PermissionRequestContext::Bash { command, .. }) = context {
+        format!(
             "{isolation} blocked {tool_name}\n\nCommand:\n{command}\n\nBlocked operation: {} {}\n{}",
             denial.capability, denial.operation, denial.path
-        );
+        )
+    } else {
+        format!(
+            "{isolation} blocked {tool_name}\n\nAllow this tool call to continue with additional sandbox permissions?\nBlocked operation: {} {}\n{}",
+            denial.capability, denial.operation, denial.path
+        )
+    };
+    // A command can need read access first and write access after the read
+    // grant; say why the same path is being asked about again instead of
+    // showing two unrelated-looking prompts.
+    if let Some(previous) = previous_denial {
+        if previous.path == denial.path && previous.capability != denial.capability {
+            prompt.push_str(&format!(
+                "\n\nNote: {} access to this path was already granted; this request adds {} access.",
+                previous.capability, denial.capability
+            ));
+        }
     }
-    format!(
-        "{isolation} blocked {tool_name}\n\nAllow this tool call to continue with additional sandbox permissions?\nBlocked operation: {} {}\n{}",
-        denial.capability, denial.operation, denial.path
-    )
+    prompt
 }
 
 fn permission_options(
@@ -710,7 +745,7 @@ fn isolation_display_name(isolation: &str) -> &'static str {
     }
 }
 
-fn runtime_exec_denial(
+async fn runtime_exec_denial(
     backend: &Arc<dyn OperationBackend>,
     exec_isolation: Option<&str>,
     request: &ExecRequest,
@@ -721,11 +756,16 @@ fn runtime_exec_denial(
             is_silent_seatbelt_exec_denial(result)
                 .then(|| silent_runtime_denial(backend.backend_id()))
         }),
-        Some("linux_bubblewrap") => runtime_bubblewrap_denial(
-            backend.permission_control(),
-            request.command.as_str(),
-            result,
-        ),
+        Some("linux_bubblewrap") => {
+            if let Some(denial) = runtime_bubblewrap_denial(
+                backend.permission_control(),
+                request.command.as_str(),
+                result,
+            ) {
+                return Some(denial);
+            }
+            runtime_bubblewrap_denial_probed(backend, request, result).await
+        }
         Some("linux_dynsandbox") => runtime_linux_dynsandbox_denial(
             backend.permission_control(),
             request.command.as_str(),
@@ -764,6 +804,12 @@ fn runtime_linux_dynsandbox_denial(
 ) -> Option<SandboxPolicyDenial> {
     // dyn-sandbox mount-class denials reuse bwrap-style post-hoc parsing;
     // landlock denials are handled in-process via AUTH_REQ streaming.
+    //
+    // The locale-independent probe is intentionally bubblewrap-only. Under
+    // dyn-sandbox every exec carries the AUTH stdin channel, so probing with
+    // `test ...` would raise a second AUTH_REQ for the probe command itself
+    // (and, after a DENY, ask for the original path yet again). Landlock
+    // denials never depend on stderr text, so the probe is not needed here.
     runtime_bubblewrap_denial(control, command, result)
 }
 
@@ -786,6 +832,242 @@ fn runtime_bubblewrap_denial(
         }
     }
     None
+}
+
+/// Locale-independent fallback for bubblewrap denials.
+///
+/// [`runtime_bubblewrap_denial`] matches the English libc/bwrap wording
+/// ("No such file or directory", "Read-only file system"). On a localized
+/// system (e.g. `LANG=zh_CN.UTF-8`) the sandboxed process reports
+/// "没有那个文件或目录", the text match misses, and the permission retry
+/// never runs: a denied read surfaces as a plain command failure.
+///
+/// This fallback ignores the message wording. It collects the absolute paths
+/// the failed command printed on stderr (paths stay ASCII inside localized
+/// messages), keeps only those the command itself references and that exist on
+/// the host and that the sandbox policy says require permission, and then
+/// probes the path *inside* the sandbox with `test -r` / `test -w`. A denial is
+/// reported only when the sandbox really cannot reach the path, so an
+/// unrelated failure that merely prints a path does not trigger a permission
+/// prompt.
+const MAX_DENIAL_PROBE_PATHS: usize = 8;
+const DENIAL_PROBE_TIMEOUT_MS: u64 = 2_000;
+/// Total wall-clock budget for the fallback probes. A failed command must not
+/// pay an unbounded series of sandbox spawns (up to 8 paths x 2 capabilities).
+const DENIAL_PROBE_BUDGET_MS: u64 = 3_000;
+
+const READ_THEN_WRITE: &[SandboxPermissionCapability] = &[
+    SandboxPermissionCapability::Read,
+    SandboxPermissionCapability::Write,
+];
+const WRITE_THEN_READ: &[SandboxPermissionCapability] = &[
+    SandboxPermissionCapability::Write,
+    SandboxPermissionCapability::Read,
+];
+
+/// Capabilities worth probing for one path candidate.
+///
+/// A read command that names a path missing on the host cannot have been
+/// blocked by a sandbox write denial; probing the parent directory would pop a
+/// semantically wrong "allow write" prompt for e.g. `cat /protected/missing`.
+fn probe_capabilities(
+    capability: SandboxPermissionCapability,
+    exists: bool,
+) -> &'static [SandboxPermissionCapability] {
+    match (capability, exists) {
+        (SandboxPermissionCapability::Read, false) => &[],
+        (SandboxPermissionCapability::Read, true) => READ_THEN_WRITE,
+        (SandboxPermissionCapability::Write, _) => WRITE_THEN_READ,
+        _ => &[],
+    }
+}
+
+async fn runtime_bubblewrap_denial_probed(
+    backend: &Arc<dyn OperationBackend>,
+    request: &ExecRequest,
+    result: &ExecResult,
+) -> Option<SandboxPolicyDenial> {
+    if result.exit_code == Some(0) || result.timed_out {
+        return None;
+    }
+    let control = backend.permission_control()?;
+    let stderr = String::from_utf8_lossy(result.stderr.as_slice());
+    let command = request.command.as_str();
+    let mut candidates: Vec<RuntimePathCandidate> = Vec::new();
+    for line in stderr.lines() {
+        for path in absolute_paths_from_text(line) {
+            // A path that merely shows up in an unrelated failure's output
+            // (e.g. `git commit` reporting a config file it could not read)
+            // must not trigger a permission prompt. Only probe what the
+            // command itself references.
+            if !command_mentions_path(command, path.as_str()) {
+                continue;
+            }
+            let capability = infer_bubblewrap_path_capability(line, command, path.as_str());
+            if candidates.iter().any(|candidate: &RuntimePathCandidate| {
+                candidate.path == path && candidate.capability == capability
+            }) {
+                continue;
+            }
+            candidates.push(RuntimePathCandidate { path, capability });
+        }
+    }
+    candidates.truncate(MAX_DENIAL_PROBE_PATHS);
+    let probe_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(DENIAL_PROBE_BUDGET_MS);
+
+    for candidate in candidates {
+        let path = candidate.path.as_str();
+        let exists = Path::new(path).exists();
+        // Probe the capability the command implies first, so a write-only
+        // command (redirect, tee, touch, ...) does not pop a read prompt.
+        for &capability in probe_capabilities(candidate.capability, exists) {
+            let probe_path = match capability {
+                SandboxPermissionCapability::Read if exists => Some(path),
+                SandboxPermissionCapability::Read => None,
+                SandboxPermissionCapability::Write if exists => Some(path),
+                // Writing may create a new entry, so probe the parent
+                // directory when the target itself does not exist yet.
+                SandboxPermissionCapability::Write => Path::new(path)
+                    .parent()
+                    .filter(|parent| parent.exists())
+                    .and_then(|parent| parent.to_str()),
+                _ => None,
+            };
+            let Some(probe_path) = probe_path else {
+                continue;
+            };
+            if tokio::time::Instant::now() >= probe_deadline {
+                // Out of budget: report no denial rather than risk a long
+                // tail of sandbox spawns on the command-failure path.
+                return None;
+            }
+            if let Some(denial) =
+                probed_denial(backend, request, control, path, probe_path, capability).await
+            {
+                return Some(denial);
+            }
+        }
+    }
+    None
+}
+
+/// Host-side precheck for the probe fallback.
+///
+/// A path that the host itself cannot access was not blocked by the sandbox
+/// boundary: granting access only bind-mounts the path and the DAC check keeps
+/// failing, so the user would get one or two useless prompts. `faccessat`
+/// checks the effective uid/gid, matching the sandboxed child.
+#[cfg(unix)]
+fn host_can_access(path: &str, capability: SandboxPermissionCapability) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mode = match capability {
+        SandboxPermissionCapability::Read => libc::R_OK,
+        SandboxPermissionCapability::Write => libc::W_OK,
+        _ => return true,
+    };
+    let Ok(path) = CString::new(Path::new(path).as_os_str().as_bytes()) else {
+        return true;
+    };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) };
+    // `access(2)` is the portable fallback: this process is not setuid, so
+    // real and effective ids are the same.
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::access(path.as_ptr(), mode) };
+    if rc == 0 {
+        return true;
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    // Only a permission error proves the host itself denies access. Missing
+    // paths and other errors are handled conservatively (keep probing).
+    !matches!(errno, Some(libc::EACCES) | Some(libc::EPERM))
+}
+
+#[cfg(not(unix))]
+fn host_can_access(_path: &str, _capability: SandboxPermissionCapability) -> bool {
+    true
+}
+
+/// Returns the denial for `path` when the policy requires permission for
+/// `capability` and the sandbox cannot reach `probe_path` either.
+async fn probed_denial(
+    backend: &Arc<dyn OperationBackend>,
+    request: &ExecRequest,
+    control: &dyn OperationPermissionControl,
+    path: &str,
+    probe_path: &str,
+    capability: SandboxPermissionCapability,
+) -> Option<SandboxPolicyDenial> {
+    let candidate = BackendPath::from_raw(path.to_string());
+    let Ok(Some(denial)) = control.sandbox_denial_for_path(&candidate, capability, "bash") else {
+        return None;
+    };
+    // If the host cannot access the path either, a sandbox grant cannot make
+    // the command succeed; this is a host DAC failure, not a sandbox denial.
+    if !host_can_access(probe_path, capability) {
+        return None;
+    }
+    if sandbox_reaches_path(backend, request, probe_path, capability).await {
+        return None;
+    }
+    Some(denial)
+}
+
+async fn sandbox_reaches_path(
+    backend: &Arc<dyn OperationBackend>,
+    request: &ExecRequest,
+    path: &str,
+    capability: SandboxPermissionCapability,
+) -> bool {
+    let flag = match capability {
+        // `-r` (not `-e`) checks the access the command actually needs: a
+        // path can be visible in the sandbox yet still unreadable.
+        SandboxPermissionCapability::Read => "-r",
+        SandboxPermissionCapability::Write => "-w",
+        _ => return true,
+    };
+    let probe = ExecRequest {
+        command: format!("test {flag} {}", quote_shell_arg(path)),
+        args: Vec::new(),
+        // `request.shell` may be `None` for argv-form requests, in which case
+        // the whole probe string would be treated as the program name and the
+        // probe could never run. Use the backend's configured shell, with a
+        // POSIX fallback, so the probe is shell-parsed in every case.
+        shell: Some(
+            backend
+                .exec()
+                .default_shell()
+                .unwrap_or("/bin/sh")
+                .to_string(),
+        ),
+        cwd: request.cwd.clone(),
+        timeout_ms: Some(DENIAL_PROBE_TIMEOUT_MS),
+        ..Default::default()
+    };
+    let outcome = backend.exec().exec(probe).await;
+    // `test -r/-w` returns 1 for "not reachable". Any other status means the
+    // probe itself could not run (missing shell, quoting error, ...); treat
+    // that as "unknown" and never claim a denial from it.
+    match outcome {
+        Ok(result) => match result.exit_code {
+            Some(0) => true,
+            Some(1) => false,
+            _ => true,
+        },
+        Err(_) => true,
+    }
+}
+
+fn quote_shell_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Whether the command text references `path` literally (quoted or not).
+fn command_mentions_path(command: &str, path: &str) -> bool {
+    command.contains(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,7 +1142,22 @@ fn stderr_write_program_targets_path(line: &str, path: &str) -> bool {
         .unwrap_or_default();
     matches!(
         command_name,
-        "chmod" | "chown" | "ln" | "mkdir" | "rm" | "rmdir" | "tee" | "touch" | "truncate"
+        "chmod"
+            | "chown"
+            | "cp"
+            | "dd"
+            | "install"
+            | "ln"
+            | "mkdir"
+            | "mv"
+            | "patch"
+            | "rm"
+            | "rmdir"
+            | "rsync"
+            | "shred"
+            | "tee"
+            | "touch"
+            | "truncate"
     )
 }
 
