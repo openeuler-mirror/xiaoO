@@ -4,7 +4,9 @@
 //! of the transcript, and lives only while the user is asking/reviewing a
 //! side question.
 
+use ratatui::layout::Rect;
 use ratatui::text::Line;
+use ratatui::widgets::ScrollbarState;
 
 use crate::input::Input;
 
@@ -36,6 +38,13 @@ pub struct BtwDialog {
     pub total_lines: usize,
     /// Answer viewport height (written by the renderer).
     pub visible_height: usize,
+    /// Scrollbar track state, synced from the last painted viewport.
+    pub scrollbar_state: ScrollbarState,
+    /// Scrollbar hit area (outer x/width, body y/height) — written by the
+    /// renderer every frame, `None` while the answer fits the body.
+    pub scrollbar_area: Option<Rect>,
+    /// True while the scrollbar thumb is being dragged.
+    pub scrollbar_dragging: bool,
     /// Cached markdown render of `answer` (invalidated by length/width).
     pub rendered_lines: Vec<Line<'static>>,
     pub rendered_answer_len: usize,
@@ -71,6 +80,9 @@ impl BtwDialog {
             follow_tail: true,
             total_lines: 0,
             visible_height: 0,
+            scrollbar_state: ScrollbarState::default(),
+            scrollbar_area: None,
+            scrollbar_dragging: false,
             rendered_lines: Vec::new(),
             rendered_answer_len: 0,
             rendered_width: 0,
@@ -100,6 +112,7 @@ impl BtwDialog {
         self.answer.clear();
         self.scroll_offset = 0;
         self.follow_tail = true;
+        self.scrollbar_dragging = false;
         self.invalidate_render();
         Some(question)
     }
@@ -157,6 +170,73 @@ impl BtwDialog {
     pub fn scroll_to_bottom(&mut self) {
         self.follow_tail = true;
         self.scroll_offset = self.max_scroll_offset();
+    }
+
+    /// Adopt a pointer-derived offset (scrollbar track click or thumb drag),
+    /// clamped into range; reaching the bottom re-pins the streaming tail.
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        let max = self.max_scroll_offset();
+        self.scroll_offset = offset.min(max);
+        self.follow_tail = self.scroll_offset >= max;
+        self.sync_scrollbar_state();
+    }
+
+    /// One page of the answer body: the visible height minus one row, so a
+    /// single line of context survives the jump (standard pager behaviour).
+    /// Never zero, so paging still works before the first paint.
+    pub fn page_step(&self) -> usize {
+        self.visible_height.saturating_sub(1).max(1)
+    }
+
+    /// Scroll up one page. Paging away from the tail stops tail-following, so
+    /// a still-streaming answer no longer drags the view down; when there is
+    /// nothing to scroll (the answer fits) the tail stays pinned, matching
+    /// `scroll_by`.
+    pub fn scroll_page_up(&mut self) {
+        let max = self.max_scroll_offset();
+        self.scroll_offset = self.scroll_offset.saturating_sub(self.page_step());
+        self.follow_tail = self.scroll_offset >= max;
+    }
+
+    /// Scroll down one page; reaching the bottom re-pins the streaming tail.
+    pub fn scroll_page_down(&mut self) {
+        let max = self.max_scroll_offset();
+        self.scroll_offset = self.scroll_offset.saturating_add(self.page_step()).min(max);
+        self.follow_tail = self.scroll_offset >= max;
+    }
+
+    /// `Home`: jump to the first answer line and stop tail-following.
+    pub fn scroll_to_top(&mut self) {
+        self.follow_tail = false;
+        self.scroll_offset = 0;
+    }
+
+    /// Adopt the metrics measured by the renderer (the answer is word-wrapped,
+    /// so the row count depends on the current body width), pin the tail when
+    /// it is still following, clamp the offset into range and refresh the
+    /// scrollbar. The renderer is the single writer of `total_lines` /
+    /// `visible_height`.
+    pub fn sync_viewport(&mut self, total_lines: usize, visible_height: usize) {
+        self.total_lines = total_lines;
+        self.visible_height = visible_height;
+        let max = self.max_scroll_offset();
+        if self.follow_tail {
+            self.scroll_offset = max;
+        }
+        self.scroll_offset = self.scroll_offset.min(max);
+        self.sync_scrollbar_state();
+    }
+
+    /// Rebuild the scrollbar track from the last painted viewport, mirroring
+    /// `PlanPanelState::sync_scrollbar_state`.
+    pub fn sync_scrollbar_state(&mut self) {
+        let max_scroll = self.max_scroll_offset();
+        let scrollbar_content_length = max_scroll.saturating_add(1);
+        self.scrollbar_state = self
+            .scrollbar_state
+            .content_length(scrollbar_content_length)
+            .viewport_content_length(self.visible_height)
+            .position(self.scroll_offset.min(max_scroll));
     }
 
     pub fn copy_text(&self) -> Option<String> {
