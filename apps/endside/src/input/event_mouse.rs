@@ -21,20 +21,11 @@ impl App {
         }
 
         if self.state.btw_dialog.is_some() {
-            // The overlay owns the screen: wheel over it scrolls the answer,
-            // every other mouse event is swallowed instead of leaking into
-            // the transcript/input behind it.
-            if let Some(dialog) = self.state.btw_dialog.as_mut() {
-                match mouse_event.kind {
-                    MouseEventKind::ScrollDown => {
-                        dialog.scroll_by(MOUSE_WHEEL_SCROLL_LINES as isize)
-                    }
-                    MouseEventKind::ScrollUp => {
-                        dialog.scroll_by(-(MOUSE_WHEEL_SCROLL_LINES as isize))
-                    }
-                    _ => {}
-                }
-            }
+            // The overlay owns the screen: the wheel scrolls the answer and the
+            // scrollbar track can be pressed/dragged; every other mouse event
+            // is swallowed instead of leaking into the transcript/input behind
+            // it.
+            self.handle_btw_mouse(mouse_event);
             return Ok(());
         }
 
@@ -76,6 +67,67 @@ impl App {
         self.handle_transcript_mouse(mouse_event);
         self.handle_input_mouse(mouse_event);
         Ok(())
+    }
+
+    /// Mouse handling for the modal `/btw` overlay: wheel scrolling plus
+    /// scrollbar track press / thumb drag / release. The overlay owns the
+    /// pointer, so every event ends here.
+    fn handle_btw_mouse(&mut self, mouse_event: MouseEvent) {
+        let Some(dialog) = self.state.btw_dialog.as_mut() else {
+            return;
+        };
+
+        // Continue/release an in-progress thumb drag regardless of where the
+        // pointer is, mirroring the plan panel scrollbar drag.
+        match mouse_event.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
+                if dialog.scrollbar_dragging =>
+            {
+                Self::btw_seek_from_pointer(dialog, mouse_event.row);
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) if dialog.scrollbar_dragging => {
+                dialog.scrollbar_dragging = false;
+                return;
+            }
+            _ => {}
+        }
+
+        match mouse_event.kind {
+            MouseEventKind::ScrollUp => dialog.scroll_by(-(MOUSE_WHEEL_SCROLL_LINES as isize)),
+            MouseEventKind::ScrollDown => dialog.scroll_by(MOUSE_WHEEL_SCROLL_LINES as isize),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(area) = dialog.scrollbar_area else {
+                    return;
+                };
+                // The thumb is painted over the right border column; the grab
+                // zone is the rightmost two columns, like the plan panel.
+                let in_track = mouse_in_rect(mouse_event.column, mouse_event.row, area)
+                    && mouse_event.column >= area.x + area.width.saturating_sub(2);
+                if !in_track || dialog.max_scroll_offset() == 0 {
+                    return;
+                }
+                dialog.scrollbar_dragging = true;
+                Self::btw_seek_from_pointer(dialog, mouse_event.row);
+            }
+            _ => {}
+        }
+    }
+
+    /// Map a pointer row inside the `/btw` scrollbar track to a scroll offset,
+    /// clamped to the track so a pointer dragged outside the dialog still
+    /// tracks the thumb.
+    fn btw_seek_from_pointer(dialog: &mut crate::btw_dialog::BtwDialog, row: u16) {
+        let Some(area) = dialog.scrollbar_area else {
+            return;
+        };
+        let track_height = area.height as usize;
+        let max_scroll = dialog.max_scroll_offset();
+        if track_height == 0 || max_scroll == 0 {
+            return;
+        }
+        let rel_y = (row.saturating_sub(area.y) as usize).min(track_height - 1);
+        dialog.set_scroll_offset(scroll_offset_from_drag(rel_y, track_height, max_scroll));
     }
 
     /// Mouse drag-select on the input box. Terminals that intercept

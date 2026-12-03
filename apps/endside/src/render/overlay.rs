@@ -4,7 +4,8 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
+        Scrollbar, ScrollbarOrientation, Wrap,
     },
     Frame,
 };
@@ -1676,8 +1677,11 @@ impl App {
     ///
     /// Layout mirrors the transcript dialogs: rounded border, the question as
     /// the header, streamed markdown answer in the body, and a one-line key
-    /// hint at the bottom. The writer updates the dialog's scroll metrics so
-    /// the key handler can clamp `j`/`k` against the last painted viewport.
+    /// hint at the bottom. The answer body is fixed-height and pages by one
+    /// screen; the writer adopts the measured row count / viewport height back
+    /// into the dialog so the key handler can page and clamp against the last
+    /// painted viewport, and draws a border-column scrollbar plus a
+    /// `first-last/total` window in the title when the answer overflows.
     pub(crate) fn render_btw_dialog(
         frame: &mut Frame,
         area: Rect,
@@ -1688,32 +1692,14 @@ impl App {
         let width = (area.width * 3 / 4).clamp(48, 100).min(area.width);
         let height = (area.height / 2).clamp(9, 20).min(area.height);
         let dialog_area = fit_popup_rect(area, width, height);
+        // Every early return below leaves no scrollbar to hit-test, so the
+        // pointer area is cleared up front and only restored when the track is
+        // actually painted.
+        dialog.scrollbar_area = None;
         if dialog_area.is_empty() {
             return;
         }
         render_popup_backdrop(frame, dialog_area, area, theme.background);
-
-        let hint = if dialog.is_editable() {
-            " Enter 提交   esc 关闭 "
-        } else {
-            " copy c   scroll j/k ↑/↓   esc "
-        };
-        let block = Block::default()
-            .title(Span::styled(
-                " /btw ",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .title_bottom(Line::from(Span::styled(
-                hint,
-                Style::default().fg(theme.muted),
-            )))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border_active))
-            .style(Style::default().fg(theme.foreground).bg(theme.background));
-        frame.render_widget(block, dialog_area);
 
         let inner = Layout::default()
             .direction(Direction::Vertical)
@@ -1732,6 +1718,61 @@ impl App {
             ])
             .split(inner);
         let (header_area, status_area, body_area) = (rows[0], rows[1], rows[2]);
+
+        // Body: markdown answer, cached by (answer length, width). The
+        // markdown renderer emits one `Line` per *logical* line, so a paragraph
+        // longer than the body would be clipped; wrap every line into visual
+        // rows here. The cached list is then exactly what the body paints, and
+        // the pager counts and pages real screen rows.
+        let body_width = body_area.width;
+        if body_width > 0
+            && !dialog.answer.is_empty()
+            && (dialog.rendered_answer_len != dialog.answer.len()
+                || dialog.rendered_width != body_width)
+        {
+            let (lines, _) =
+                crate::markdown::render_markdown_with_horiz(&dialog.answer, &theme, body_width, 0);
+            dialog.rendered_lines = lines
+                .iter()
+                .flat_map(|line| crate::render::wrap_line_to_visual_lines(line, body_width))
+                .collect();
+            dialog.rendered_answer_len = dialog.answer.len();
+            dialog.rendered_width = body_width;
+        }
+        let total_lines = dialog.rendered_lines.len();
+        dialog.sync_viewport(total_lines, body_area.height as usize);
+        let max_scroll = dialog.max_scroll_offset();
+        let position = (max_scroll > 0).then(|| {
+            let first = dialog.scroll_offset + 1;
+            let last = (dialog.scroll_offset + dialog.visible_height).min(dialog.total_lines);
+            format!(" {first}-{last}/{} ", dialog.total_lines)
+        });
+
+        let hint = if dialog.is_editable() {
+            " Enter 提交   esc 关闭 "
+        } else {
+            " copy c   j/k ↑/↓ PgUp/PgDn Home/End  esc "
+        };
+        let mut title = vec![Span::styled(
+            " /btw ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(position) = position {
+            title.push(Span::styled(position, Style::default().fg(theme.muted)));
+        }
+        let block = Block::default()
+            .title(Line::from(title))
+            .title_bottom(Line::from(Span::styled(
+                hint,
+                Style::default().fg(theme.muted),
+            )))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border_active))
+            .style(Style::default().fg(theme.foreground).bg(theme.background));
+        frame.render_widget(block, dialog_area);
 
         // Question / editable input line. Editable text reuses the same
         // display projection as the other dialogs, and the caret is drawn by
@@ -1783,30 +1824,38 @@ impl App {
             frame.render_widget(status, status_area);
         }
 
-        // Body: markdown answer, cached by (answer length, width).
-        let body_width = body_area.width;
+        // Body: only the rows of the measured window are painted (the cache is
+        // already visual rows), so no whole-answer clone and no scroll offset
+        // conversion is needed.
         if body_width == 0 {
             return;
         }
-        if !dialog.answer.is_empty()
-            && (dialog.rendered_answer_len != dialog.answer.len()
-                || dialog.rendered_width != body_width)
-        {
-            let (lines, _) =
-                crate::markdown::render_markdown_with_horiz(&dialog.answer, &theme, body_width, 0);
-            dialog.rendered_lines = lines;
-            dialog.rendered_answer_len = dialog.answer.len();
-            dialog.rendered_width = body_width;
-        }
-        dialog.total_lines = dialog.rendered_lines.len();
-        dialog.visible_height = body_area.height as usize;
-        if dialog.follow_tail {
-            dialog.scroll_offset = dialog.max_scroll_offset();
-        }
-        dialog.scroll_offset = dialog.scroll_offset.min(dialog.max_scroll_offset());
-        let scroll = u16::try_from(dialog.scroll_offset).unwrap_or(u16::MAX);
-        let body = Paragraph::new(dialog.rendered_lines.clone()).scroll((scroll, 0));
+        let start = dialog.scroll_offset.min(dialog.rendered_lines.len());
+        let end = start
+            .saturating_add(dialog.visible_height)
+            .min(dialog.rendered_lines.len());
+        let body = Paragraph::new(dialog.rendered_lines[start..end].to_vec());
         frame.render_widget(body, body_area);
+
+        // Scrollbar on the right border column — the same convention as the
+        // plan panel: the thumb sits on the border, so the body keeps its full
+        // width. Only drawn when the answer actually overflows the body, and
+        // the painted rect doubles as the mouse hit area for thumb dragging.
+        if max_scroll > 0 && body_area.height > 0 {
+            let scrollbar_area = Rect {
+                x: dialog_area.x,
+                y: body_area.y,
+                width: dialog_area.width,
+                height: body_area.height,
+            };
+            dialog.scrollbar_area = Some(scrollbar_area);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_style(Style::default().fg(theme.border))
+                .thumb_style(Style::default().fg(theme.accent));
+            frame.render_stateful_widget(scrollbar, scrollbar_area, &mut dialog.scrollbar_state);
+        }
     }
 }
 

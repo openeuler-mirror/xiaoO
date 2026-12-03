@@ -148,9 +148,21 @@ Sources: all slash-command dispatch (`/remote` including its `status`/`off`/
 `/btw <question>` asks the model a question against the **already persisted**
 conversation (system prompt + `loop_state.messages`) without starting a turn:
 
-- The answer streams into a centered overlay; `Esc` closes it (cancelling a
-  running request), `c` copies the answer, and `j`/`k`, `↑`/`↓`,
-  `PageUp`/`PageDown` scroll it.
+- The answer streams into a centered overlay with a fixed height; `Esc` closes
+  it (cancelling a running request) and `c` copies the answer.
+- The answer body pages like a pager: `PageUp`/`PageDown` move one screen
+  (the body height minus one row, so a line of context survives the jump),
+  `Home` jumps to the first line, `End`/`g` returns to the streaming tail,
+  `j`/`k` and `↑`/`↓` scroll a single line, and the mouse wheel scrolls three
+  lines.
+- While the answer streams the view stays pinned to the tail; scrolling up
+  stops that pinning so new tokens no longer drag the view, and returning to
+  the bottom re-pins it. A terminal resize re-clamps the offset.
+- When the answer overflows the body, a scrollbar is drawn on the dialog's
+  right border and the title shows the visible window as
+  `first-last/total` (e.g. ` /btw  17-32/240 `); neither appears while the
+  whole answer fits. Clicking the track seeks proportionally and dragging the
+  thumb keeps seeking while the button is held.
 - Nothing is written back: no transcript message, no session-store mutation,
   no tool execution, no snapshot/trace.
 - No tools are exposed. The model sees the same system prompt and history as

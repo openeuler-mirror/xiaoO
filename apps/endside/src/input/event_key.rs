@@ -266,7 +266,10 @@ impl App {
 
     /// Keyboard handling for the `/btw` overlay. The overlay is one-shot:
     /// `Esc` closes (cancelling a running request), `Enter` submits while
-    /// editing, and `c` / scroll keys act on the answer afterwards.
+    /// editing, and `c` / scroll keys act on the answer afterwards. The answer
+    /// body pages by one visible screen (`PageUp`/`PageDown`), jumps to the
+    /// first line (`Home`) or back to the streaming tail (`End`/`g`), and
+    /// scrolls line-by-line with `j`/`k`/`↑`/`↓`.
     async fn handle_btw_key(&mut self, key: KeyEvent) -> Result<()> {
         let Some(mut dialog) = self.state.btw_dialog.take() else {
             return Ok(());
@@ -307,8 +310,9 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => dialog.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => dialog.scroll_by(-1),
-            KeyCode::PageDown => dialog.scroll_by(10),
-            KeyCode::PageUp => dialog.scroll_by(-10),
+            KeyCode::PageDown => dialog.scroll_page_down(),
+            KeyCode::PageUp => dialog.scroll_page_up(),
+            KeyCode::Home => dialog.scroll_to_top(),
             KeyCode::Char('g') | KeyCode::End => dialog.scroll_to_bottom(),
             _ => {}
         }
