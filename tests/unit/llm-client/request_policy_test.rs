@@ -49,6 +49,7 @@ fn rate_limited_backoff_honors_retry_after_hint() {
         &LlmError::RateLimited {
             retry_after_ms: 60_000,
             message: "busy".into(),
+            response_status: None,
         },
         0,
     );
@@ -63,6 +64,7 @@ fn rate_limited_backoff_caps_huge_retry_after_hint() {
         &LlmError::RateLimited {
             retry_after_ms: 600_000,
             message: "busy".into(),
+            response_status: None,
         },
         0,
     );
@@ -186,6 +188,7 @@ async fn stream_rate_limited_retries_draw_their_own_allowance() {
             Err(LlmError::RateLimited {
                 retry_after_ms: 60_000,
                 message: "busy".into(),
+                response_status: None,
             })
         }
     })
@@ -214,6 +217,7 @@ async fn stream_recovers_after_rate_limit_window() {
                 Err(LlmError::RateLimited {
                     retry_after_ms: 60_000,
                     message: "busy".into(),
+                    response_status: None,
                 })
             } else {
                 Ok(attempt)
@@ -237,6 +241,7 @@ async fn non_stream_rate_limited_waits_stay_inside_overall_budget() {
         Err(LlmError::RateLimited {
             retry_after_ms: 60_000,
             message: "busy".into(),
+            response_status: None,
         })
     })
     .await;

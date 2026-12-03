@@ -118,8 +118,16 @@ async fn process_llm_tool_calls(
 ) -> Result<Vec<ToolUseBlock>, AgentError> {
     let (mut valid_calls, mut invalid_calls) = normalized_tool_calls(ctx);
     // Normalization has already supplied missing IDs, so a single invalid call
-    // can always receive a paired error result. Retry at most once.
-    if valid_calls.is_empty() && invalid_calls.len() == 1 {
+    // can always receive a paired error result.
+    let retries = ctx
+        .snapshot
+        .llm_provider
+        .request_policy()
+        .map_or(1, |p| p.retry_count);
+    for _ in 0..retries {
+        if !valid_calls.is_empty() || invalid_calls.len() != 1 {
+            break;
+        }
         let invalid = &invalid_calls[0];
         tracing::warn!(call_id = %invalid.call_id, "LLM returned an invalid tool call; retrying");
         ctx.state

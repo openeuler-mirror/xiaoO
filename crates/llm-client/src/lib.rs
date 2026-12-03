@@ -28,7 +28,7 @@ pub use auth::{AuthStore, AuthStoreError, InMemoryAuthStore};
 pub use factory::{
     create_llm_provider, create_llm_provider_from_resolved, FlatLlmConnection,
     FlatLlmConnectionTarget, LlmModelEntry, LlmProviderConfig, LlmProviderWrapper,
-    RequestHeadersConfig, RetryBudget,
+    RequestHeadersConfig, RequestPolicy, RetryBudget,
 };
 pub use models::{
     create_model_catalog, resolve_model_context_length, ModelCatalog, ModelContextResolution,

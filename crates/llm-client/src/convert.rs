@@ -247,14 +247,7 @@ pub(crate) fn wire_response_to_llm_response(wire: &WireResponse) -> LlmResponse 
             text: None,
             reasoning_content: None,
             tool_calls: vec![],
-            usage: Usage {
-                cache_write_tokens: 0,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                reasoning_tokens: 0,
-                total_tokens: 0,
-                cached_tokens: 0,
-            },
+            usage: Usage::default(),
             stop_reason: StopReason::EndTurn,
         },
     };
@@ -302,14 +295,7 @@ pub(crate) fn wire_choice_to_assistant_message(choice: &WireChoice) -> Assistant
         text,
         reasoning_content,
         tool_calls,
-        usage: Usage {
-            cache_write_tokens: 0,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: 0,
-            cached_tokens: 0,
-        },
+        usage: Usage::default(),
         stop_reason,
     }
 }
@@ -339,6 +325,7 @@ pub(crate) fn wire_usage_to_usage(wire: &WireUsage) -> Usage {
             .as_ref()
             .map(|d| d.cached_tokens as usize)
             .unwrap_or(0),
+        ..Usage::default()
     }
 }
 

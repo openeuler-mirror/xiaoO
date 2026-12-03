@@ -16,6 +16,8 @@ pub enum LlmError {
     RateLimited {
         retry_after_ms: u64,
         message: String,
+        /// HTTP failure status, when the error came from the response status.
+        response_status: Option<u16>,
     },
 
     #[error("authentication error: {message}")]

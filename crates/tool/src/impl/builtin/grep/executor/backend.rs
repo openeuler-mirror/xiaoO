@@ -15,13 +15,14 @@ use async_trait::async_trait;
 
 use super::super::validation::backend as validation;
 use super::constants::{
-    default_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT, RG_MAX_COLUMNS,
+    default_timeout_ms, max_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT, RG_MAX_COLUMNS,
     VCS_DIRECTORIES_TO_EXCLUDE,
 };
 use super::input::{GrepInput, OutputMode};
 use super::output::GrepOutput;
 use super::spec::GrepToolSpec;
-use crate::r#impl::fs_timeout::{timed, DEFAULT_FS_TIMEOUT_MS};
+use crate::r#impl::builtin::ExecutionTimeout;
+use crate::r#impl::fs_timeout::timed_on_backend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedSearchTarget {
@@ -86,11 +87,19 @@ impl std::fmt::Display for RgError {
 
 pub struct GrepExecutor {
     spec: Arc<GrepToolSpec>,
+    timeout: ExecutionTimeout,
 }
 
 impl GrepExecutor {
     pub fn new(spec: Arc<GrepToolSpec>) -> Self {
-        Self { spec }
+        Self::with_timeout(spec, ExecutionTimeout::default())
+    }
+
+    pub(in crate::r#impl::builtin) fn with_timeout(
+        spec: Arc<GrepToolSpec>,
+        timeout: ExecutionTimeout,
+    ) -> Self {
+        Self { spec, timeout }
     }
 
     fn build_rg_args(input: &GrepInput, search_target: &str) -> Vec<String> {
@@ -207,9 +216,9 @@ impl GrepExecutor {
                 search_target: ".".to_string(),
             }),
             Some(path) => {
-                let resolved = timed(
+                let resolved = timed_on_backend(
+                    backend,
                     "grep resolve_path",
-                    DEFAULT_FS_TIMEOUT_MS,
                     backend.paths().resolve_path(ResolvePathRequest {
                         raw_path: path.trim().to_string(),
                         base: ResolveBase::WorkspaceRoot,
@@ -218,13 +227,9 @@ impl GrepExecutor {
                 .await
                 .map_err(|e| format!("Failed to resolve path: {}", e))?;
 
-                let stat = timed(
-                    "grep stat",
-                    DEFAULT_FS_TIMEOUT_MS,
-                    backend.files().stat(&resolved),
-                )
-                .await
-                .map_err(|e| format!("Failed to stat path: {}", e))?;
+                let stat = timed_on_backend(backend, "grep stat", backend.files().stat(&resolved))
+                    .await
+                    .map_err(|e| format!("Failed to stat path: {}", e))?;
 
                 if !stat.exists {
                     return Err(format!("Path does not exist: {}", path));
@@ -270,7 +275,7 @@ impl GrepExecutor {
         backend: &dyn agent_contracts::backend::OperationBackend,
         args: Vec<String>,
         cwd: BackendPath,
-        timeout_ms: u64,
+        timeout_ms: Option<u64>,
         head_limit: u32,
         offset: u32,
         output_mode: OutputMode,
@@ -316,7 +321,7 @@ impl GrepExecutor {
                     command: "rg".to_string(),
                     args,
                     cwd: Some(cwd),
-                    timeout_ms: Some(timeout_ms),
+                    timeout_ms,
                     ..Default::default()
                 },
                 sink,
@@ -330,10 +335,7 @@ impl GrepExecutor {
         // SIGKILL on Unix); we treat `stopped_early` as success since
         // *we* asked for the termination.
         if result.timed_out {
-            return Err(format!(
-                "rg timed out after {}ms; narrow the search path, tighten the pattern, or pass a larger `timeout`",
-                timeout_ms
-            ).into());
+            return Err(search_timeout("rg", timeout_ms).into());
         }
 
         if backend.requires_text_files() && result.exit_code == Some(127) {
@@ -463,7 +465,7 @@ impl GrepExecutor {
         args: Vec<String>,
         cwd: BackendPath,
         output_mode: OutputMode,
-        timeout_ms: u64,
+        timeout_ms: Option<u64>,
         head_limit: u32,
         offset: u32,
     ) -> Result<(Vec<String>, bool), String> {
@@ -481,7 +483,7 @@ impl GrepExecutor {
                     command: "grep".to_string(),
                     args,
                     cwd: Some(cwd),
-                    timeout_ms: Some(timeout_ms),
+                    timeout_ms,
                     ..Default::default()
                 },
                 sink,
@@ -490,10 +492,7 @@ impl GrepExecutor {
             .map_err(|e| format!("Failed to execute grep via backend exec_streaming: {}", e))?;
 
         if result.timed_out {
-            return Err(format!(
-                "grep timed out after {}ms; narrow the search path, tighten the pattern, or pass a larger `timeout`",
-                timeout_ms
-            ));
+            return Err(search_timeout("grep", timeout_ms));
         }
 
         if !(result.exit_code == Some(0) || result.exit_code == Some(1) || result.stopped_early) {
@@ -532,9 +531,9 @@ impl GrepExecutor {
         cwd: &BackendPath,
         raw_path: &str,
     ) -> Result<BackendPath, String> {
-        timed(
+        timed_on_backend(
+            backend,
             "grep resolve_result_path",
-            DEFAULT_FS_TIMEOUT_MS,
             backend.paths().resolve_path(ResolvePathRequest {
                 raw_path: raw_path.to_string(),
                 base: ResolveBase::Explicit(cwd.clone()),
@@ -556,7 +555,9 @@ impl GrepExecutor {
         // semantics (`0` / above-cap → `ABSOLUTE_HARD_CAP`).
         let head_limit = resolve_head_limit(input);
         let offset = input.offset.unwrap_or(0);
-        let timeout_ms = input.timeout.unwrap_or_else(default_timeout_ms);
+        let timeout_ms = input
+            .timeout
+            .or_else(|| self.timeout.value(default_timeout_ms));
 
         let client_backend = backend.requires_text_files();
         let search_target = &resolved_target.search_target;
@@ -571,7 +572,8 @@ impl GrepExecutor {
         // spends the *remaining* budget, and is skipped entirely once `rg`
         // exhausted it (e.g. a timed-out `rg` would just time out `grep` too,
         // slower, for no benefit).
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline =
+            timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         // `collector_capped` — cap semantics and the `FilesWithMatches`
         // truncation-detection use are documented on `run_rg`'s return
         // value; the `run_grep` fallback reports the same flag.
@@ -592,12 +594,16 @@ impl GrepExecutor {
                 // `rg` is missing or errored; fall back to GNU `grep`, which is
                 // present in environments (e.g. SWE-bench containers) that lack
                 // ripgrep. Without this the tool fails on every call there.
-                let grep_timeout = match deadline.checked_duration_since(Instant::now()) {
-                    Some(remaining) if remaining.as_millis() > 0 => remaining.as_millis() as u64,
-                    _ => {
-                        return Err(format!(
-                            "search failed (rg: {rg_err}); no time budget left for grep fallback"
-                        ));
+                let grep_timeout = match deadline {
+                    None => None,
+                    Some(end) => {
+                        let remaining = end.saturating_duration_since(Instant::now()).as_millis();
+                        if remaining == 0 {
+                            return Err(format!(
+                                "search failed (rg: {rg_err}); no time budget left for grep fallback"
+                            ));
+                        }
+                        Some(remaining as u64)
                     }
                 };
                 if client_backend && (input.multiline.unwrap_or(false) || input.file_type.is_some())
@@ -703,9 +709,9 @@ impl GrepExecutor {
                             .map_err(|e| format!("stat semaphore closed: {e}"))?;
                         let resolved_path =
                             Self::resolve_result_path(backend_ref.as_ref(), &cwd, &line).await?;
-                        let stat = timed(
+                        let stat = timed_on_backend(
+                            backend_ref.as_ref(),
                             "grep result stat",
-                            DEFAULT_FS_TIMEOUT_MS,
                             backend_ref.files().stat(&resolved_path),
                         )
                         .await
@@ -834,6 +840,11 @@ impl GrepExecutor {
     }
 }
 
+fn search_timeout(command: &str, timeout_ms: Option<u64>) -> String {
+    let elapsed = timeout_ms.map_or_else(String::new, |ms| format!(" after {ms}ms"));
+    format!("{command} timed out{elapsed}; narrow the search path, tighten the pattern, or pass a larger `timeout`")
+}
+
 impl Default for GrepExecutor {
     fn default() -> Self {
         Self::new(Arc::new(GrepToolSpec::new()))
@@ -857,7 +868,8 @@ impl ToolExecutor for GrepExecutor {
             }
         })?;
 
-        let validation_result = validation::validate_input(&input);
+        let validation_result =
+            validation::validate_input(&input, self.timeout.value(max_timeout_ms));
         if !validation_result.result {
             let error_message = validation_result
                 .message

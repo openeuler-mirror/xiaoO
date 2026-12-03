@@ -319,7 +319,17 @@ async fn controlled_tools_execute_in_the_client_workspace() {
     ];
     let count = steps.len();
     let (endpoint, model) = scripted_model(ALL_TOOLS, steps, true).await;
-    let mut fixture = Fixture::start(&endpoint, "ask", capabilities()).await;
+    // TOML integers are signed; exercise the largest loadable deadline.
+    let mut fixture = Fixture::configured(&endpoint, "ask", capabilities(), |config| {
+        let max = i64::MAX;
+        config.replace(
+            "exclusive_writer = true",
+            &format!(
+                "exclusive_writer = true\npermission_timeout_ms = {max}\noperation_timeout_ms = {max}\nbash_timeout_ms = {max}\ngrep_timeout_ms = {max}"
+            ),
+        )
+    })
+    .await;
     fixture.assert_tools(ALL_TOOLS).await;
     let large = fixture.client.join("large.txt");
     fs::File::create(&large)
@@ -473,7 +483,8 @@ async fn controlled_tools_execute_in_the_client_workspace() {
     assert_eq!(failed, 2);
     assert_eq!(approvals, count - 1);
     assert!(plan_completed);
-    assert_eq!(preview_reads, 2);
+    // Each paged preview reads the file and probes for EOF.
+    assert_eq!(preview_reads, 4);
     assert!(reads >= 4 && writes == 2 && terminal.is_empty());
     assert_eq!(
         fs::read_to_string(fixture.client.join("nest/remote.txt")).unwrap(),
@@ -791,7 +802,8 @@ async fn failed_read_turn_restores_the_boundary_and_allows_rereading() {
             };
             fixture.answer(&message, result).await;
         }
-        assert_eq!(reads, 1);
+        // Each turn reads the sample and probes for EOF.
+        assert_eq!(reads, 2);
     }
     model.await.unwrap();
     fixture.close().await;

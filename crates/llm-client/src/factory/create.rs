@@ -47,6 +47,7 @@ pub fn create_llm_provider(
         },
         agent_id,
         runtime_view,
+        false,
     )
 }
 
@@ -55,6 +56,24 @@ pub fn create_llm_provider_from_resolved(
     model: String,
     agent_id: Option<String>,
     runtime_view: Option<Arc<dyn RuntimeView>>,
+) -> Result<LlmProviderWrapper, LlmError> {
+    create_resolved_provider(config, model, agent_id, runtime_view, false)
+}
+
+pub fn create_controlled_provider(
+    config: &ResolvedConfig,
+    model: String,
+    agent_id: Option<String>,
+) -> Result<LlmProviderWrapper, LlmError> {
+    create_resolved_provider(config, model, agent_id, None, true)
+}
+
+fn create_resolved_provider(
+    config: &ResolvedConfig,
+    model: String,
+    agent_id: Option<String>,
+    runtime_view: Option<Arc<dyn RuntimeView>>,
+    explicit_output_limit: bool,
 ) -> Result<LlmProviderWrapper, LlmError> {
     let profile = config
         .provider
@@ -72,6 +91,7 @@ pub fn create_llm_provider_from_resolved(
         },
         agent_id,
         runtime_view,
+        explicit_output_limit,
     )
 }
 
@@ -91,6 +111,7 @@ fn create_provider_by_protocol(
     connection: ProviderConnection<'_>,
     agent_id: Option<String>,
     runtime_view: Option<Arc<dyn RuntimeView>>,
+    explicit_output_limit: bool,
 ) -> Result<LlmProviderWrapper, LlmError> {
     let ProviderConnection {
         protocol,
@@ -158,7 +179,10 @@ fn create_provider_by_protocol(
             })?;
             Arc::new(GeminiProvider::new(api_key, api_base.clone(), model))
         }
-        ProtocolFamily::Ollama => Arc::new(OllamaProvider::new(api_base.clone(), model)),
+        ProtocolFamily::Ollama => Arc::new(
+            OllamaProvider::new(api_base.clone(), model)
+                .with_explicit_output_limit(explicit_output_limit),
+        ),
         ProtocolFamily::Zhipu => {
             let api_key = api_key.ok_or_else(|| {
                 LlmError::ConfigError(format!("{} API key required", profile.display_name))

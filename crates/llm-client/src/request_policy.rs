@@ -127,6 +127,8 @@ where
         Some(REQUEST_TOTAL_BUDGET),
         Some(REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
+        MAX_NON_STREAM_RETRIES,
+        || true,
     )
     .await
 }
@@ -144,6 +146,8 @@ where
         Some(BACKGROUND_REQUEST_TOTAL_BUDGET),
         Some(BACKGROUND_REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
+        MAX_NON_STREAM_RETRIES,
+        || true,
     )
     .await
 }
@@ -160,14 +164,24 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, LlmError>>,
 {
-    run_with_budget(call, None, None, MAX_STREAM_RETRIES).await
+    run_with_budget(
+        call,
+        None,
+        None,
+        MAX_STREAM_RETRIES,
+        MAX_STREAM_RATE_LIMIT_RETRIES,
+        || true,
+    )
+    .await
 }
 
-async fn run_with_budget<T, F, Fut>(
+pub(crate) async fn run_with_budget<T, F, Fut>(
     mut call: F,
     attempt_budget: Option<Duration>,
     overall_budget: Option<Duration>,
     max_retries: u32,
+    rate_limit_retries: u32,
+    can_retry: impl Fn() -> bool,
 ) -> Result<T, LlmError>
 where
     F: FnMut(u32) -> Fut,
@@ -179,6 +193,9 @@ where
         let remaining = overall_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            if attempt == 0 {
+                return Err(LlmError::Timeout);
+            }
             return Err(LlmError::RetryExhausted {
                 attempts: attempt,
                 message: "request budget exhausted before the next attempt".to_string(),
@@ -207,23 +224,22 @@ where
                 Err(error) => error,
             },
         };
-        if !is_retryable(&error) {
+        if !is_retryable(&error) || !can_retry() {
             return Err(error);
         }
-        // Streaming carries no overall budget, so RateLimited gets its own
-        // finite allowance larger than the transport-retry cap (see
-        // [`MAX_STREAM_RATE_LIMIT_RETRIES`]). Non-streaming keeps the plain
-        // cap: its overall budget already bounds how long rate-limit waits
-        // may accumulate.
-        let effective_max_retries =
-            if overall_budget.is_none() && matches!(error, LlmError::RateLimited { .. }) {
-                max_retries.max(MAX_STREAM_RATE_LIMIT_RETRIES)
-            } else {
-                max_retries
-            };
+        // Compare the shared attempt counter with the cap for the current error.
+        // ACP supplies the same retry count for rate limits and transport errors.
+        let effective_max_retries = if matches!(error, LlmError::RateLimited { .. }) {
+            rate_limit_retries
+        } else {
+            max_retries
+        };
         if attempt >= effective_max_retries {
+            if attempt == 0 {
+                return Err(error);
+            }
             return Err(LlmError::RetryExhausted {
-                attempts: attempt + 1,
+                attempts: attempt.saturating_add(1),
                 message: error.to_string(),
             });
         }
@@ -232,6 +248,9 @@ where
         // failure now instead of stalling the caller for nothing.
         if let Some(deadline) = overall_deadline {
             if backoff >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                if attempt == 0 {
+                    return Err(error);
+                }
                 return Err(LlmError::RetryExhausted {
                     attempts: attempt + 1,
                     message: error.to_string(),

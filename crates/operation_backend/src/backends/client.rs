@@ -68,7 +68,7 @@ pub struct ClientCommand {
     pub command: String,
     pub args: Vec<String>,
     pub cwd: String,
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
     pub output_byte_limit: u64,
     /// Whether the command was constructed for a read-only workspace operation.
     pub read_only: bool,
@@ -87,6 +87,7 @@ pub struct ClientBackend {
     root: BackendPath,
     capabilities: ClientOperationCapabilities,
     operations: Arc<dyn ClientOperations>,
+    operation_timeout: Option<Duration>,
 }
 
 impl ClientBackend {
@@ -103,7 +104,13 @@ impl ClientBackend {
             root,
             capabilities,
             operations,
+            operation_timeout: None,
         })
+    }
+
+    pub fn with_operation_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.operation_timeout = timeout;
+        self
     }
 
     pub fn normalize_workspace_root(cwd: &Path) -> Result<PathBuf, OperationError> {
@@ -143,7 +150,7 @@ impl ClientBackend {
                 cwd,
                 command.to_owned(),
                 args,
-                Duration::from_secs(20),
+                self.operation_timeout,
                 limit,
                 read_only,
             )
@@ -159,7 +166,7 @@ impl ClientBackend {
         cwd: &BackendPath,
         command: String,
         args: Vec<String>,
-        timeout: Duration,
+        timeout: Option<Duration>,
         output_byte_limit: u64,
         read_only: bool,
     ) -> Result<ExecResult, OperationError> {
@@ -506,7 +513,7 @@ impl ClientBackend {
             request.cwd.as_ref().unwrap_or(&self.root),
             command,
             args,
-            Duration::from_millis(request.timeout_ms.unwrap_or(120_000).min(600_000)),
+            request.timeout_ms.map(Duration::from_millis),
             16 * 1024,
             read_only,
         )

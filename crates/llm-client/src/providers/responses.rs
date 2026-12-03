@@ -426,9 +426,10 @@ impl ResponsesProvider {
             StatusCode::NOT_FOUND => Err(LlmError::ModelNotFound {
                 model: self.caps.model_name.clone(),
             }),
-            StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited {
+            status @ StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited {
                 retry_after_ms: 0,
                 message: "Responses rate limit".into(),
+                response_status: Some(status.as_u16()),
             }),
             status => Err(LlmError::ApiError(format!(
                 "HTTP {} Responses request failed",
@@ -461,6 +462,7 @@ impl ResponsesProvider {
                         }
                     }
                 }
+                Some("function_call") if status == "incomplete" => {}
                 Some("function_call") => {
                     let call_id = field(item, "call_id")?;
                     let tool_name = field(item, "name")?;
@@ -496,7 +498,10 @@ impl ResponsesProvider {
                 _ => return Err(malformed()),
             }
         }
-        let stop_reason = if refused || reply["incomplete_details"]["reason"] == "content_filter" {
+        let incomplete_reason = reply["incomplete_details"]["reason"].as_str();
+        let stop_reason = if incomplete_reason == Some("max_output_tokens") {
+            StopReason::MaxTokens
+        } else if refused || incomplete_reason == Some("content_filter") {
             StopReason::ContentFilter
         } else if status == "incomplete" {
             StopReason::MaxTokens
@@ -520,6 +525,9 @@ impl ResponsesProvider {
                 total_tokens: tokens(&usage["total_tokens"]),
                 cached_tokens: tokens(&usage["input_tokens_details"]["cached_tokens"]),
                 reasoning_tokens: tokens(&usage["output_tokens_details"]["reasoning_tokens"]),
+                explicitly_reported: ["input_tokens", "output_tokens", "total_tokens"]
+                    .into_iter()
+                    .all(|key| usage[key].as_u64().is_some()),
                 ..Usage::default()
             },
             stop_reason,

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -16,12 +17,19 @@ use crate::url_fallback::{
     is_chat_completions_endpoint, is_configuration_error, is_gateway_error,
     is_http_unauthorized_error, should_try_next_candidate, UrlAttemptRecord,
 };
-use crate::wire_types::{ChatCompletionChunk, ParsedChunk};
+use crate::wire_types::{ChatCompletionChunk, ParsedChunk, WireUsage};
 use agent_contracts::{LlmProvider, ProviderCapabilities};
 use agent_types::{
     AssistantMessage, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk,
-    ToolUseBlock,
+    ToolUseBlock, Usage,
 };
+
+fn reported_usage(wire: &WireUsage) -> Usage {
+    Usage {
+        explicitly_reported: true,
+        ..wire_usage_to_usage(wire)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenAiFamilyAuthStyle {
@@ -214,7 +222,11 @@ impl OpenAiFamilyProvider {
         let wire_response: crate::wire_types::WireResponse =
             serde_json::from_str(&resp_body).map_err(map_serde_error)?;
         let mut llm_response = wire_response_to_llm_response(&wire_response);
-        llm_response.message.usage = wire_usage_to_usage(&wire_response.usage);
+        llm_response.message.usage = wire_response
+            .usage
+            .as_ref()
+            .map(reported_usage)
+            .unwrap_or_default();
         Ok(llm_response)
     }
 
@@ -277,6 +289,7 @@ impl OpenAiFamilyProvider {
         let mut full_tool_calls = Vec::new();
         let mut final_usage = None;
         let mut final_finish_reason = None;
+        let mut saw_done = false;
         let mut final_kv_transfer_params = None;
 
         let mut decoder = StreamUtf8Decoder::default();
@@ -330,7 +343,11 @@ impl OpenAiFamilyProvider {
                     if let Some(ref usage) = parsed.usage {
                         final_usage = Some(usage.clone());
                     }
-                    if let Some(ref reason) = parsed.finish_reason {
+                    if let Some(reason) = parsed
+                        .finish_reason
+                        .as_ref()
+                        .filter(|reason| !reason.is_empty())
+                    {
                         final_finish_reason = Some(reason.clone());
                     }
                     if parsed.kv_transfer_params.is_some() {
@@ -340,6 +357,8 @@ impl OpenAiFamilyProvider {
 
                     let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
                     on_chunk(stream_chunk);
+                } else {
+                    saw_done = true;
                 }
             }
             // Drop the consumed prefix in place; no per-line allocation.
@@ -349,10 +368,17 @@ impl OpenAiFamilyProvider {
         }
 
         decoder.finish(&mut buffer);
+        if !saw_done && final_finish_reason.is_none() {
+            let message = "stream ended without a finish reason or [DONE]".into();
+            return Err(if full_text.is_empty() && full_reasoning.is_empty() {
+                LlmError::StreamError { message }
+            } else {
+                // A retry could append a different completion to the emitted prefix.
+                LlmError::ParseError(message)
+            });
+        }
 
-        let usage = final_usage
-            .map(|u| wire_usage_to_usage(&u))
-            .unwrap_or_default();
+        let usage = final_usage.as_ref().map(reported_usage).unwrap_or_default();
 
         let stop_reason = match final_finish_reason.as_deref() {
             Some("stop") | Some("end_turn") => StopReason::EndTurn,
@@ -371,7 +397,11 @@ impl OpenAiFamilyProvider {
             })
             .collect();
 
-        if full_text.is_empty() && full_reasoning.is_empty() && tool_use_blocks.is_empty() {
+        if !matches!(stop_reason, StopReason::MaxTokens)
+            && full_text.is_empty()
+            && full_reasoning.is_empty()
+            && tool_use_blocks.is_empty()
+        {
             return Err(LlmError::ApiError(
                 "empty stream response: stream completed but received no content. \
                  The endpoint may not support SSE streaming or returned an unexpected response."
@@ -429,6 +459,23 @@ impl OpenAiFamilyProvider {
     ) -> Result<LlmResponse, LlmError> {
         let mut redactor = ErrorRedactor::new(&self.api_base, &self.api_key);
         redactor.headers(&self.default_headers);
+        let emitted_output = AtomicBool::new(false);
+        let forward_chunk = |chunk: StreamChunk| {
+            if let EndpointCall::Stream(on_chunk) = call {
+                if [&chunk.delta_text, &chunk.delta_reasoning]
+                    .into_iter()
+                    .any(|delta| delta.as_ref().is_some_and(|text| !text.is_empty()))
+                    || chunk.delta_tool_call.is_some()
+                {
+                    emitted_output.store(true, Ordering::Relaxed);
+                }
+                on_chunk(chunk);
+            }
+        };
+        let call = match call {
+            EndpointCall::Complete => EndpointCall::Complete,
+            EndpointCall::Stream(_) => EndpointCall::Stream(&forward_chunk),
+        };
         let result = async {
             let label = match &call {
                 EndpointCall::Complete => "",
@@ -450,7 +497,8 @@ impl OpenAiFamilyProvider {
                 // remaining candidates instead of retrying the same route.
                 match self.try_endpoint(&url, request, &call, &mut redactor).await {
                     Ok(response) => return Ok(response),
-                    Err(error) if is_gateway_error(&error) => {
+                    Err(error) if is_gateway_error(&error)
+                        && !emitted_output.load(Ordering::Relaxed) => {
                         if let Ok(mut guard) = self.cached_endpoint_url.write() {
                             *guard = None;
                         }
@@ -511,6 +559,10 @@ impl OpenAiFamilyProvider {
                         return Ok(response);
                     }
                     Err(error) => {
+                        // The caller owns the retry decision once it has seen output.
+                        if emitted_output.load(Ordering::Relaxed) {
+                            return Err(error);
+                        }
                         // Transport failures return to the shared retry policy;
                         // they must not cause additional endpoint probes.
                         match error {

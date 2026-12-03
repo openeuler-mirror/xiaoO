@@ -24,6 +24,8 @@ use crate::r#impl::ToolRuntimeServices;
 
 pub struct BuiltinToolSource {
     services: ToolRuntimeServices,
+    bash_timeout: super::ExecutionTimeout,
+    grep_timeout: super::ExecutionTimeout,
     file_read_state: Arc<Mutex<DedupStateStore>>,
 }
 
@@ -31,8 +33,16 @@ impl BuiltinToolSource {
     pub fn new(services: ToolRuntimeServices) -> Self {
         Self {
             services,
+            bash_timeout: Default::default(),
+            grep_timeout: Default::default(),
             file_read_state: Arc::new(Mutex::new(DedupStateStore::new())),
         }
+    }
+
+    pub fn with_client_timeouts(mut self, bash_ms: Option<u64>, grep_ms: Option<u64>) -> Self {
+        self.bash_timeout = super::ExecutionTimeout::Client(bash_ms);
+        self.grep_timeout = super::ExecutionTimeout::Client(grep_ms);
+        self
     }
 
     pub async fn invalidate_file_reads(&self) {
@@ -49,9 +59,9 @@ impl ToolSource for BuiltinToolSource {
             discover_file_edit(self.services.clone(), Arc::clone(&self.file_read_state)),
             discover_file_read(self.services.clone(), Arc::clone(&self.file_read_state)),
             discover_file_write(self.services.clone()),
-            discover_bash(),
+            discover_bash(self.bash_timeout),
             discover_glob(),
-            discover_grep(),
+            discover_grep(self.grep_timeout),
             discover_webfetch(),
             discover_web_search(),
             discover_spawn_subagent(self.services.clone()),

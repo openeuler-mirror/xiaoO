@@ -125,13 +125,13 @@ fn wire_response_to_llm_response_maps_message_and_stop_reason() {
             finish_reason: Some("stop".to_string()),
             tool_calls: None,
         }],
-        usage: WireUsage {
+        usage: Some(WireUsage {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
             prompt_tokens_details: None,
             completion_tokens_details: None,
-        },
+        }),
         warnings: None,
         kv_transfer_params: None,
     };

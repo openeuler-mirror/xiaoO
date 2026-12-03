@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::provider_registry::ProtocolFamily;
 use agent_contracts::runtime::RuntimeView;
@@ -34,6 +35,16 @@ pub struct LlmProviderWrapper {
     output_limit: Option<usize>,
     completion_cancel: Option<CancellationToken>,
     responses: Option<crate::providers::responses::ResponsesState>,
+    request_policy: Option<RequestPolicy>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RequestPolicy {
+    pub max_tokens: Option<usize>,
+    pub background_max_tokens: Option<usize>,
+    pub attempt_timeout: Option<Duration>,
+    pub overall_timeout: Option<Duration>,
+    pub retry_count: u32,
 }
 
 /// Retry-budget profile for a non-streaming completion.
@@ -71,6 +82,7 @@ impl LlmProviderWrapper {
             output_limit: None,
             completion_cancel: None,
             responses: None,
+            request_policy: None,
         }
     }
 
@@ -110,6 +122,7 @@ impl LlmProviderWrapper {
             output_limit: self.output_limit,
             completion_cancel: self.completion_cancel.clone(),
             responses: self.responses.clone(),
+            request_policy: self.request_policy,
         }
     }
 
@@ -120,6 +133,15 @@ impl LlmProviderWrapper {
             completion_cancel: Some(cancel),
             ..self.clone()
         }
+    }
+
+    pub fn with_request_policy(mut self, policy: RequestPolicy) -> Self {
+        self.request_policy = Some(policy);
+        self
+    }
+
+    pub fn request_policy(&self) -> Option<RequestPolicy> {
+        self.request_policy
     }
 
     /// Apply a per-completion ceiling after request hooks and before transport retries.
@@ -134,7 +156,11 @@ impl LlmProviderWrapper {
         Ok(self)
     }
 
-    fn validate_output_limit(&self, limit: usize, effort: ReasoningEffort) -> Result<(), LlmError> {
+    pub fn validate_output_limit(
+        &self,
+        limit: usize,
+        effort: ReasoningEffort,
+    ) -> Result<(), LlmError> {
         if limit == 0 {
             return Err(LlmError::ConfigError(
                 "max output tokens must be positive".into(),
@@ -651,9 +677,20 @@ impl LlmProviderWrapper {
         budget: RetryBudget,
     ) -> Result<LlmResponse, LlmError> {
         match budget {
-            RetryBudget::Foreground => {
-                crate::request_policy::run(|_| self.inner.complete(request)).await
-            }
+            RetryBudget::Foreground => match self.request_policy {
+                Some(policy) => {
+                    crate::request_policy::run_with_budget(
+                        |_| self.inner.complete(request),
+                        policy.attempt_timeout,
+                        policy.overall_timeout,
+                        policy.retry_count,
+                        policy.retry_count,
+                        || true,
+                    )
+                    .await
+                }
+                None => crate::request_policy::run(|_| self.inner.complete(request)).await,
+            },
             RetryBudget::Background => {
                 crate::request_policy::run_background(|_| self.inner.complete(request)).await
             }
@@ -664,8 +701,9 @@ impl LlmProviderWrapper {
         &self,
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        can_retry: &(dyn Fn() -> bool + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        crate::request_policy::run_stream(|attempt| {
+        let call = |attempt| {
             if attempt > 0 {
                 on_chunk(StreamChunk {
                     reset: true,
@@ -675,8 +713,21 @@ impl LlmProviderWrapper {
                 });
             }
             self.inner.complete_stream(request, on_chunk)
-        })
-        .await
+        };
+        match self.request_policy {
+            Some(policy) => {
+                crate::request_policy::run_with_budget(
+                    call,
+                    None,
+                    None,
+                    policy.retry_count,
+                    policy.retry_count,
+                    can_retry,
+                )
+                .await
+            }
+            None => crate::request_policy::run_stream(call).await,
+        }
     }
 
     pub async fn complete_scoped(
@@ -751,10 +802,13 @@ impl LlmProviderWrapper {
     where
         Fut: std::future::Future<Output = ()>,
     {
-        self.run_scoped_lifecycle(
+        complete_stream_scoped_with_retry_guard(
+            self,
             runtime_view,
             request,
-            ScopedCall::StreamWithCancel { on_chunk, cancel },
+            on_chunk,
+            cancel,
+            &|| true,
         )
         .await
     }
@@ -784,6 +838,20 @@ impl LlmProviderWrapper {
         } else {
             None
         };
+        if let (
+            Some(policy),
+            ScopedCall::Complete {
+                budget: RetryBudget::Background,
+            },
+        ) = (self.request_policy, &call)
+        {
+            let max_tokens = policy.background_max_tokens;
+            if request.max_tokens != max_tokens {
+                effective_request
+                    .get_or_insert_with(|| request.clone())
+                    .max_tokens = max_tokens;
+            }
+        }
         let effective_request_ref: &LlmRequest = effective_request.as_ref().unwrap_or(request);
         let mut trace_span = begin_trace_span(
             runtime_view,
@@ -858,7 +926,14 @@ impl LlmProviderWrapper {
                     None => ScopedCallOutcome::Response(completion.await),
                 }
             }
-            (Ok(()), ScopedCall::StreamWithCancel { on_chunk, cancel }) => {
+            (
+                Ok(()),
+                ScopedCall::StreamWithCancel {
+                    on_chunk,
+                    cancel,
+                    can_retry,
+                },
+            ) => {
                 let traced_on_chunk = |chunk: StreamChunk| {
                     if let Some(stats) = stream_stats.as_ref() {
                         if let Ok(mut stats) = stats.lock() {
@@ -878,7 +953,7 @@ impl LlmProviderWrapper {
                 // of being discarded for a synthesized partial.
                 tokio::select! {
                     biased;
-                    result = self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk) => match result {
+                    result = self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk, can_retry) => match result {
                         // A provider-side Cancelled is treated like the user
                         // cancellation here: both skip error hooks.
                         Err(LlmError::Cancelled) => ScopedCallOutcome::Cancelled,
@@ -1062,6 +1137,32 @@ impl LlmProviderWrapper {
     }
 }
 
+/// For controlled streams, check whether the caller can replay an attempt
+/// before issuing a reset and retrying the request.
+pub async fn complete_stream_scoped_with_retry_guard<Fut>(
+    provider: &LlmProviderWrapper,
+    runtime_view: Option<&dyn RuntimeView>,
+    request: &LlmRequest,
+    on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    cancel: Fut,
+    can_retry: &(dyn Fn() -> bool + Sync),
+) -> Result<LlmResponse, LlmError>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    provider
+        .run_scoped_lifecycle(
+            runtime_view,
+            request,
+            ScopedCall::StreamWithCancel {
+                on_chunk,
+                cancel,
+                can_retry,
+            },
+        )
+        .await
+}
+
 /// How the provider call is executed inside
 /// [`LlmProviderWrapper::run_scoped_lifecycle`].
 enum ScopedCall<'a, Fut> {
@@ -1073,6 +1174,7 @@ enum ScopedCall<'a, Fut> {
     StreamWithCancel {
         on_chunk: &'a (dyn Fn(StreamChunk) + Send + Sync),
         cancel: Fut,
+        can_retry: &'a (dyn Fn() -> bool + Sync),
     },
 }
 

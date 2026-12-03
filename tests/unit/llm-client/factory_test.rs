@@ -235,6 +235,7 @@ mod wrapper_tests {
                     reasoning_tokens: 0,
                     total_tokens: 15,
                     cached_tokens: 0,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::EndTurn,
             },
@@ -1068,11 +1069,117 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn zero_retries_preserve_the_http_error_and_allow_hook_recovery() {
+        let mut server = mockito::Server::new_async().await;
+        let limited = server
+            .mock("POST", "/chat/completions")
+            .with_status(429)
+            .with_header("retry-after", "1")
+            .with_body("busy")
+            .expect(2)
+            .create_async()
+            .await;
+        let provider = Arc::new(
+            crate::OpenAiCompatibleProvider::new(crate::OpenAiCompatibleProviderConfig::new(
+                format!("{}/chat/completions", server.url()),
+                "test-key",
+                default_caps(),
+            ))
+            .unwrap(),
+        );
+        let policy = crate::RequestPolicy {
+            max_tokens: None,
+            background_max_tokens: None,
+            attempt_timeout: None,
+            overall_timeout: None,
+            retry_count: 0,
+        };
+        let request = make_request("hi");
+        let error = wrapper_without_runtime(provider.clone())
+            .with_request_policy(policy)
+            .complete(&request)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            LlmError::RateLimited {
+                response_status: Some(429),
+                ..
+            }
+        ));
+        let recovered = wrapper_with_hooks(
+            provider,
+            vec![RecoverErrorHooker::boxed("agent", "fallback")],
+            "agent",
+        )
+        .with_request_policy(policy)
+        .complete(&request)
+        .await
+        .unwrap();
+        assert_eq!(recovered.message.text.as_deref(), Some("fallback"));
+        limited.assert_async().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_completion_keeps_its_deadline_with_foreground_policy() {
+        use std::time::Duration;
+
+        struct StalledCompletion(ProviderCapabilities);
+
+        #[async_trait]
+        impl LlmProvider for StalledCompletion {
+            async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+                std::future::pending().await
+            }
+
+            async fn complete_stream(
+                &self,
+                _: &LlmRequest,
+                _: &(dyn Fn(StreamChunk) + Send + Sync),
+            ) -> Result<LlmResponse, LlmError> {
+                unreachable!("expected non-streaming completion")
+            }
+
+            fn capabilities(&self) -> &ProviderCapabilities {
+                &self.0
+            }
+        }
+
+        let foreground = Duration::from_secs(1);
+        let provider = wrapper_without_runtime(Arc::new(StalledCompletion(default_caps())))
+            .with_request_policy(crate::RequestPolicy {
+                max_tokens: None,
+                background_max_tokens: None,
+                attempt_timeout: Some(foreground),
+                overall_timeout: None,
+                retry_count: 0,
+            });
+        let request = make_request("hi");
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            provider.complete(&request).await,
+            Err(LlmError::Timeout)
+        ));
+        assert_eq!(start.elapsed(), foreground);
+
+        let start = tokio::time::Instant::now();
+        let result = provider
+            .complete_with_budget(&request, crate::RetryBudget::Background)
+            .await;
+        assert!(matches!(result, Err(LlmError::RetryExhausted { .. })));
+        assert_eq!(
+            start.elapsed(),
+            crate::request_policy::BACKGROUND_REQUEST_OVERALL_BUDGET
+        );
+    }
+
+    #[tokio::test]
     async fn rate_limited_complete_retries_once_and_succeeds() {
         let mock = SequencedMockLlmProvider::new(vec![
             Err(LlmError::RateLimited {
                 retry_after_ms: 1,
                 message: "busy".to_string(),
+                response_status: None,
             }),
             Ok(make_response("recovered")),
         ]);
@@ -1250,6 +1357,7 @@ mod wrapper_tests {
             Err(LlmError::RateLimited {
                 retry_after_ms: 1,
                 message: "busy".to_string(),
+                response_status: None,
             }),
             Ok(make_response("stream-recovered")),
         ]);
@@ -1391,6 +1499,85 @@ mod wrapper_tests {
         assert_eq!(*text.lock().unwrap(), "done");
         assert_eq!(resets.load(Ordering::SeqCst), 0);
         http.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn native_stream_retries_missing_terminal_frame_only_before_output() {
+        use serde_json::json;
+
+        let prefix = "published prefix";
+        for (delta, expected_text, expected_reasoning, retry) in [
+            (json!({"content":prefix}), prefix, "", false),
+            (json!({"reasoning_content":prefix}), "", prefix, false),
+            (json!({"role":"assistant"}), "complete", "", true),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let chunk = json!({
+                "id":"stream-test", "object":"chat.completion.chunk", "created":0,
+                "model":"test", "choices":[{"index":0,"delta":delta,"finish_reason":null}]
+            });
+            let interrupted = server
+                .mock("POST", "/chat/completions")
+                .with_header("content-type", "text/event-stream")
+                .with_body(format!("data: {chunk}\n\n"))
+                .expect(1)
+                .create_async()
+                .await;
+            let complete = json!({
+                "id":"stream-test", "object":"chat.completion.chunk", "created":0,
+                "model":"test", "choices":[{"index":0,"delta":{"content":"complete"},"finish_reason":"stop"}]
+            });
+            let replay = server
+                .mock("POST", "/chat/completions")
+                .with_header("content-type", "text/event-stream")
+                .with_body(format!("data: {complete}\n\ndata: [DONE]\n\n"))
+                .expect(usize::from(retry))
+                .create_async()
+                .await;
+            let provider = super::create_llm_provider(
+                &super::LlmProviderConfig::new("openai-compatible", "test")
+                    .with_api_key("test")
+                    .with_api_base(format!("{}/chat/completions", server.url())),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(provider.request_policy().is_none());
+
+            let published = Mutex::new((String::new(), String::new()));
+            let resets = AtomicUsize::new(0);
+            let result = provider
+                .complete_stream(&make_request("hi"), &|chunk| {
+                    if chunk.reset {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut published = published.lock().unwrap();
+                    published
+                        .0
+                        .push_str(chunk.delta_text.as_deref().unwrap_or_default());
+                    published
+                        .1
+                        .push_str(chunk.delta_reasoning.as_deref().unwrap_or_default());
+                })
+                .await;
+
+            interrupted.assert_async().await;
+            replay.assert_async().await;
+            if retry {
+                assert_eq!(result.unwrap().message.text.as_deref(), Some("complete"));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LlmError::ParseError(message))
+                        if message == "stream ended without a finish reason or [DONE]"
+                ));
+            }
+            assert_eq!(
+                published.into_inner().unwrap(),
+                (expected_text.to_owned(), expected_reasoning.to_owned())
+            );
+            assert_eq!(resets.load(Ordering::SeqCst), usize::from(retry));
+        }
     }
 
     #[tokio::test]

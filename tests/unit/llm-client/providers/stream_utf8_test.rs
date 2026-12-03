@@ -230,6 +230,24 @@ async fn gemini_stream_preserves_fragmented_utf8() {
 }
 
 #[tokio::test]
+async fn gemini_stream_distinguishes_explicit_zero_usage() {
+    let request = LlmRequest::new(vec![ChatMessage::user("hello")]);
+    for (total, reported) in [("", false), (r#","totalTokenCount":0"#, true)] {
+        let mut server = mockito::Server::new_async().await;
+        let provider = GeminiProvider::new("test-key".into(), server.url(), "test-model".into());
+        let metadata = format!(r#"{{"promptTokenCount":0,"candidatesTokenCount":0{total}}}"#);
+        let _mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_header("content-type", "text/event-stream")
+            .with_body(format!("data: {{\"usageMetadata\":{metadata}}}\n\n"))
+            .create_async()
+            .await;
+        let response = provider.complete_stream(&request, &|_| {}).await.unwrap();
+        assert_eq!(response.message.usage.explicitly_reported, reported);
+    }
+}
+
+#[tokio::test]
 async fn ollama_stream_preserves_fragmented_utf8() {
     provider_stream_preserves_text(
         "ollama",

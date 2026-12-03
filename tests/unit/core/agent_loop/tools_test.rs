@@ -57,6 +57,7 @@ impl LlmProvider for EmptyCallIdToolCallProvider {
                         reasoning_tokens: 0,
                         total_tokens: 12,
                         cached_tokens: 0,
+                        ..Usage::default()
                     },
                     stop_reason: StopReason::EndTurn,
                 },
@@ -80,6 +81,7 @@ impl LlmProvider for EmptyCallIdToolCallProvider {
                     reasoning_tokens: 0,
                     total_tokens: 15,
                     cached_tokens: 0,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::ToolUse,
             },
@@ -503,6 +505,7 @@ impl ToolRegistry for SingleToolRegistry {
 struct TwoToolCallProvider {
     capabilities: ProviderCapabilities,
     calls: Arc<StdMutex<usize>>,
+    first_stop: StopReason,
 }
 
 impl TwoToolCallProvider {
@@ -516,6 +519,7 @@ impl TwoToolCallProvider {
                 model_name: "two-tool-call-test".to_string(),
             },
             calls: Arc::new(StdMutex::new(0)),
+            first_stop: StopReason::ToolUse,
         }
     }
 }
@@ -561,8 +565,9 @@ impl LlmProvider for TwoToolCallProvider {
                         completion_tokens: 3,
                         reasoning_tokens: 0,
                         total_tokens: 8,
+                        ..Usage::default()
                     },
-                    stop_reason: StopReason::ToolUse,
+                    stop_reason: self.first_stop.clone(),
                 },
                 kv_cache_chunk_hashes: vec![],
             });
@@ -580,6 +585,7 @@ impl LlmProvider for TwoToolCallProvider {
                     completion_tokens: 1,
                     reasoning_tokens: 0,
                     total_tokens: 6,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::EndTurn,
             },
@@ -790,4 +796,48 @@ async fn cancelled_tool_batch_leaves_no_tool_results_in_history() {
             .any(|message| message.text_content() == Some("calling tools")),
         "assistant text must survive when its tool_use blocks are dropped"
     );
+}
+
+#[tokio::test]
+async fn native_turn_reports_provider_budget_exhaustion_without_tools() {
+    let registry = Arc::new(SingleToolRegistry::new());
+    let input = AgentLoopInput::new("go")
+        .with_agent_id(AgentId("test-agent".into()))
+        .with_visible_tools(registry.visible())
+        .with_runtime_view(Arc::new(NoopRuntimeView::new()));
+    let provider = Arc::new(TwoToolCallProvider {
+        first_stop: StopReason::MaxTokens,
+        ..TwoToolCallProvider::new()
+    });
+    let runtime = test_runtime_with_registry(wrapped(provider.clone()), 4, registry);
+    let mut state = LoopState::new(uuid::Uuid::new_v4().to_string());
+
+    let outcome = run_agent_loop(&runtime, &mut state, input).await.unwrap();
+    let LoopRunResult::Complete(AgentOutcome::BudgetExhausted {
+        partial_reply,
+        messages,
+        token_usage,
+        turn_count,
+        ..
+    }) = outcome
+    else {
+        panic!("provider truncation must exhaust the native turn's budget");
+    };
+    assert_eq!(partial_reply.as_deref(), Some("calling tools"));
+    assert_eq!(token_usage.total_tokens, 8);
+    assert_eq!(turn_count, 1);
+    assert_eq!(*provider.calls.lock().unwrap(), 1);
+    assert_eq!(
+        messages.last().unwrap().blocks,
+        vec![ContentBlock::Text {
+            text: "calling tools".into()
+        }]
+    );
+    assert!(messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .all(|block| !matches!(
+            block,
+            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+        )));
 }

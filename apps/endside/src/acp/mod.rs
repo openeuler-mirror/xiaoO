@@ -7,8 +7,10 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
+use xiaoo_shared::gateway::controlled_limits::{
+    ControlledLimits, ControlledModelProfile, ControlledRole, DelegationConfig,
+};
 use xiaoo_shared::gateway::controlled_mcp::ControlledMcpProfile;
-use xiaoo_shared::gateway::controlled_session::{ControlledModelProfile, ControlledRole};
 
 use crate::build_identity;
 
@@ -17,7 +19,9 @@ use crate::build_identity;
 struct Config {
     default_model: String,
     #[serde(default)]
-    delegation: delegation::DelegationConfig,
+    limits: ControlledLimits,
+    #[serde(default)]
+    delegation: DelegationConfig,
     models: BTreeMap<String, ControlledModelProfile>,
     #[serde(default)]
     roles: BTreeMap<String, ControlledRole>,
@@ -66,13 +70,7 @@ impl Config {
         for (id, profile) in &config.mcp_servers {
             profile.validate(id)?;
         }
-        ensure!(
-            config
-                .delegation
-                .question_timeout_ms
-                .is_none_or(|ms| (1..=120_000).contains(&ms)),
-            "question_timeout_ms must be between 1 and 120000"
-        );
+        config.limits.validate(&config.delegation)?;
         Ok(config)
     }
 }
@@ -97,3 +95,7 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp_test.rs"]
+mod tests;

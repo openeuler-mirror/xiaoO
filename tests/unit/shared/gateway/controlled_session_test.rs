@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "../../../loopback_env.rs"]
+mod loopback_env;
+
 #[tokio::test]
 async fn controlled_open_requires_a_bound_backend() {
     use super::super::controlled_state::{PortableTodo, PortableTodoStatus};
@@ -16,6 +19,8 @@ async fn controlled_open_requires_a_bound_backend() {
         api_key_env: None,
         api_key_file: Some(credential.clone()),
         context_window: None,
+        max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -26,6 +31,7 @@ async fn controlled_open_requires_a_bound_backend() {
         "unbound".to_string(),
         workspace.clone(),
         &profile,
+        ControlledLimits::default(),
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
@@ -60,6 +66,7 @@ async fn controlled_open_requires_a_bound_backend() {
         id.to_owned(),
         temp.path().to_path_buf(),
         &profile,
+        ControlledLimits::default(),
         manager.clone(),
         store.clone(),
         Arc::new(EmptyToolRegistry::new()),
@@ -84,6 +91,7 @@ async fn controlled_open_requires_a_bound_backend() {
 
 struct TimesOutThenReplies {
     attempts: std::sync::atomic::AtomicUsize,
+    pending_attempts: usize,
     capabilities: ProviderCapabilities,
 }
 
@@ -95,7 +103,7 @@ impl LlmProvider for TimesOutThenReplies {
         if self
             .attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            == 0
+            < self.pending_attempts
         {
             std::future::pending::<()>().await;
         }
@@ -135,6 +143,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
 
     let provider = Arc::new(TimesOutThenReplies {
         attempts: Default::default(),
+        pending_attempts: 1,
         capabilities: ProviderCapabilities {
             supports_streaming: false,
             supports_tool_calls: false,
@@ -173,6 +182,236 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn controlled_non_streaming_deadlines_are_optional() {
+    let mut limits = ControlledLimits::default();
+    assert_eq!(limits.retry_count, 3);
+    for configured in [false, true] {
+        let provider = Arc::new(TimesOutThenReplies {
+            attempts: Default::default(),
+            pending_attempts: usize::MAX,
+            capabilities: ProviderCapabilities {
+                supports_streaming: false,
+                supports_tool_calls: false,
+                supports_json_mode: false,
+                max_context_window: 4096,
+                model_name: "test-model".into(),
+            },
+        });
+        limits.llm_attempt_timeout_ms = configured.then_some(10);
+        let profile = ControlledModelProfile {
+            provider: "openai".into(),
+            model: "test-model".into(),
+            api_base: None,
+            api_key_env: Some("TEST_KEY".into()),
+            api_key_file: None,
+            context_window: None,
+            max_tokens: None,
+            reserved_for_output: None,
+            default_reasoning: ReasoningEffort::Default,
+            reasoning_efforts: None,
+        };
+        let wrapper = LlmProviderWrapper::new(provider.clone(), None, None)
+            .with_request_policy(limits.request_policy(&profile));
+        let request = agent_types::LlmRequest {
+            messages: vec![],
+            tools: vec![],
+            tool_choice: Default::default(),
+            max_tokens: None,
+            temperature: None,
+            response_format: Default::default(),
+            reasoning_effort: Default::default(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(400),
+            wrapper.complete(&request),
+        )
+        .await;
+        if configured {
+            assert!(matches!(
+                result,
+                Ok(Err(LlmError::RetryExhausted { attempts: 4, .. }))
+            ));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            provider.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            if configured { 4 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_rate_limit_leaves_successful_stream_retry_usage_complete() {
+    let stream = concat!(
+        r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let report = controlled_stream_usage(vec![
+        (
+            "429 Too Many Requests\r\nRetry-After: 0",
+            "rate limited".into(),
+        ),
+        ("200 OK\r\nContent-Type: text/event-stream", stream.into()),
+    ])
+    .await;
+
+    assert_eq!(report.status, "complete");
+    assert_eq!(
+        (report.input_tokens, report.output_tokens),
+        (Some(4), Some(2))
+    );
+}
+
+#[tokio::test]
+async fn controlled_stream_distinguishes_conflicting_totals_from_explicit_zero_usage() {
+    for (total, status, count) in [
+        (Some(17), "unavailable", None),
+        (Some(0), "complete", Some(0)),
+        (None, "unavailable", None),
+    ] {
+        let mut stream = concat!(
+            r#"data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+        )
+        .to_owned();
+        if let Some(total) = total {
+            let usage = serde_json::json!({
+                "id": "test",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": total},
+            });
+            stream.push_str(&format!("data: {usage}\n\n"));
+        }
+        stream.push_str("data: [DONE]\n\n");
+        let report =
+            controlled_stream_usage(vec![("200 OK\r\nContent-Type: text/event-stream", stream)])
+                .await;
+
+        assert_eq!(report.status, status, "total: {total:?}");
+        assert_eq!((report.input_tokens, report.output_tokens), (count, count));
+    }
+}
+
+#[test]
+fn conflicting_usage_total_preserves_recorded_breakdown() {
+    use agent_types::llm::{AssistantMessage, StopReason, Usage};
+    let usage = Mutex::new(TurnUsage::default());
+    for (prompt_tokens, completion_tokens, total_tokens) in [(4, 2, 6), (0, 0, 17)] {
+        let result = Ok(LlmResponse {
+            message: AssistantMessage {
+                text: None,
+                reasoning_content: None,
+                tool_calls: vec![],
+                usage: Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    explicitly_reported: true,
+                    ..Default::default()
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+            kv_cache_chunk_hashes: vec![],
+        });
+        UsageAttempt {
+            usage: &usage,
+            finished: false,
+        }
+        .finish(&result);
+    }
+    let report = usage.into_inner().unwrap().report(false);
+    assert_eq!(report.status, "partial");
+    assert_eq!(report.input_tokens, Some(4));
+    assert_eq!(report.output_tokens, Some(2));
+}
+
+async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> ControlledTurnUsage {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move {
+        for (head, body) in responses {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut content_length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut request = vec![0; content_length.unwrap()];
+            socket.read_exact(&mut request).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["stream_options"]["include_usage"], true);
+            let response = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let credential = temp.path().join("key");
+    std::fs::write(&credential, "test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "openai".into(),
+        model: "test-model".into(),
+        api_base: Some(endpoint),
+        api_key_env: None,
+        api_key_file: Some(credential),
+        context_window: None,
+        max_tokens: None,
+        reserved_for_output: None,
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
+    };
+    let usage = Arc::new(Mutex::new(TurnUsage::default()));
+    let model = profile
+        .resolve(usage.clone(), ControlledLimits::default())
+        .await
+        .unwrap();
+    let request = LlmRequest {
+        messages: vec![],
+        tools: vec![],
+        tool_choice: Default::default(),
+        max_tokens: None,
+        temperature: None,
+        response_format: Default::default(),
+        reasoning_effort: Default::default(),
+    };
+    let response = model
+        .provider
+        .complete_stream(&request, &|_| {})
+        .await
+        .expect("the controlled stream succeeds");
+    server.await.unwrap();
+    assert_eq!(response.message.text.as_deref(), Some("done"));
+
+    let report = usage.lock().unwrap().report(false);
+    report
+}
+
 #[tokio::test]
 async fn dropping_prompt_restores_session_tools() {
     use agent_contracts::tool::ToolRegistryBuilder;
@@ -205,6 +444,8 @@ async fn dropping_prompt_restores_session_tools() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -226,6 +467,7 @@ async fn dropping_prompt_restores_session_tools() {
         id.into(),
         cwd.clone(),
         &profile,
+        ControlledLimits::default(),
         Arc::new(TextOnlyBackend {
             session_id: id.into(),
             root: BackendPath::from_raw(cwd.to_str().unwrap()),
@@ -239,6 +481,7 @@ async fn dropping_prompt_restores_session_tools() {
     session.resolver.model.write().await.provider = Arc::new(LlmProviderWrapper::new(
         Arc::new(TimesOutThenReplies {
             attempts: Default::default(),
+            pending_attempts: 1,
             capabilities: ProviderCapabilities {
                 supports_streaming: true,
                 supports_tool_calls: false,
@@ -301,6 +544,8 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         api_key_env: None,
         api_key_file: Some(credential),
         context_window: None,
+        max_tokens: None,
+        reserved_for_output: None,
         default_reasoning: ReasoningEffort::Default,
         reasoning_efforts: None,
     };
@@ -310,6 +555,7 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
             id.into(),
             temp.path().to_owned(),
             &profile,
+            ControlledLimits::default(),
             ControlledRole::default(),
             PortableContext {
                 messages: Vec::new(),
@@ -328,6 +574,20 @@ async fn portable_context_uses_fresh_runtime_and_todo_identities() {
         assert_eq!(record.conversation_id, id);
         assert_eq!(record.loop_state.unwrap().session_id, id);
         assert_eq!(checkpoint_todos(id)[0].content, "saved todo");
+        let resolved = session
+            .resolver
+            .resolve(
+                &SessionRuntimeBuildInput::from_open_request(&session.entry),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.descriptor.max_turns, Some(0));
+        assert_eq!(resolved.descriptor.token_budget.reserved_for_output, 2048);
+        assert_eq!(
+            resolved.llm_provider.request_policy().unwrap().max_tokens,
+            None
+        );
         sessions.push(session);
     }
     sessions[0].close().await.unwrap();

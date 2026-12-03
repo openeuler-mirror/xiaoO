@@ -16,7 +16,7 @@ fn make_provider_for_model(model: &str) -> AnthropicProvider {
 
 #[test]
 fn text_delta_yields_content_chunk() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(
         &mut current_event,
         "event: content_block_delta",
@@ -33,7 +33,7 @@ fn text_delta_yields_content_chunk() {
 
 #[test]
 fn message_delta_carries_stop_reason_and_completion_tokens() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "event: message_delta")
         .unwrap();
     let result = AnthropicProvider::parse_anthropic_stream_line(
@@ -43,13 +43,12 @@ fn message_delta_carries_stop_reason_and_completion_tokens() {
     .unwrap();
     let chunk = result.unwrap();
     assert_eq!(chunk.finish_reason, Some("end_turn".to_string()));
-    assert!(chunk.usage.is_some());
-    assert_eq!(chunk.usage.unwrap().completion_tokens, 15);
+    assert_eq!(current_event.usage.unwrap().completion_tokens, 15);
 }
 
 #[test]
 fn message_start_carries_prompt_tokens() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "event: message_start")
         .unwrap();
     let result = AnthropicProvider::parse_anthropic_stream_line(
@@ -57,9 +56,8 @@ fn message_start_carries_prompt_tokens() {
         r#"data: {"type":"message_start","message":{"usage":{"input_tokens":21}}}"#,
     )
     .unwrap();
-    let chunk = result.unwrap();
-    assert!(chunk.usage.is_some());
-    assert_eq!(chunk.usage.unwrap().prompt_tokens, 21);
+    assert!(result.is_some());
+    assert_eq!(current_event.usage.unwrap().prompt_tokens, 21);
 }
 
 #[test]
@@ -72,6 +70,7 @@ fn merge_usage_keeps_prompt_and_completion_totals() {
             reasoning_tokens: 0,
             total_tokens: 21,
             cached_tokens: 0,
+            ..Usage::default()
         }),
         Usage {
             cache_write_tokens: 0,
@@ -80,6 +79,7 @@ fn merge_usage_keeps_prompt_and_completion_totals() {
             reasoning_tokens: 0,
             total_tokens: 15,
             cached_tokens: 0,
+            ..Usage::default()
         },
     );
 
@@ -90,7 +90,7 @@ fn merge_usage_keeps_prompt_and_completion_totals() {
 
 #[test]
 fn message_stop_emits_no_chunk() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "event: message_stop")
         .unwrap();
     let result = AnthropicProvider::parse_anthropic_stream_line(
@@ -103,7 +103,7 @@ fn message_stop_emits_no_chunk() {
 
 #[test]
 fn input_json_delta_surfaces_as_partial_tool_call() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(
         &mut current_event,
         "event: content_block_delta",
@@ -126,7 +126,7 @@ fn input_json_delta_surfaces_as_partial_tool_call() {
 
 #[test]
 fn content_block_stop_emits_empty_chunk() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "event: content_block_stop")
         .unwrap();
     let result = AnthropicProvider::parse_anthropic_stream_line(
@@ -355,7 +355,7 @@ fn refusal_maps_to_content_filter_and_uses_explanation_text() {
 
 #[test]
 fn unknown_event_yields_empty_chunk_without_error() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "event: unknown_event")
         .unwrap();
     let result = AnthropicProvider::parse_anthropic_stream_line(
@@ -370,7 +370,7 @@ fn unknown_event_yields_empty_chunk_without_error() {
 
 #[test]
 fn malformed_data_yields_empty_chunk_without_error() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     AnthropicProvider::parse_anthropic_stream_line(
         &mut current_event,
         "event: content_block_delta",
@@ -386,7 +386,7 @@ fn malformed_data_yields_empty_chunk_without_error() {
 
 #[test]
 fn empty_line_yields_empty_chunk_without_error() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
     let result = AnthropicProvider::parse_anthropic_stream_line(&mut current_event, "").unwrap();
     assert!(result.is_some());
     let chunk = result.unwrap();
@@ -395,7 +395,7 @@ fn empty_line_yields_empty_chunk_without_error() {
 
 #[test]
 fn successive_text_deltas_each_carry_their_own_fragment() {
-    let mut current_event = None;
+    let mut current_event = AnthropicStreamState::default();
 
     AnthropicProvider::parse_anthropic_stream_line(
         &mut current_event,
@@ -426,20 +426,20 @@ fn successive_text_deltas_each_carry_their_own_fragment() {
 fn cache_read_and_write_survive_streaming_and_nonstreaming() {
     let value = serde_json::json!({"input_tokens":21,"output_tokens":15,"cache_read_input_tokens":34,"cache_creation_input_tokens":55});
     let direct = anthropic_usage(&value);
-    let mut event = Some("message_start".to_string());
+    let mut event = AnthropicStreamState {
+        event: Some("message_start".into()),
+        ..Default::default()
+    };
     let frame = format!("data: {}", serde_json::json!({"message":{"usage":value}}));
-    let wire = AnthropicProvider::parse_anthropic_stream_line(&mut event, &frame)
-        .unwrap()
-        .unwrap()
-        .usage
-        .unwrap();
-    let streamed = crate::convert::wire_usage_to_usage(&wire);
+    AnthropicProvider::parse_anthropic_stream_line(&mut event, &frame).unwrap();
+    let streamed = event.usage.unwrap();
     for usage in [direct, streamed] {
         assert_eq!(usage.prompt_tokens, 110);
         assert_eq!(usage.completion_tokens, 15);
         assert_eq!(usage.total_tokens, 125);
         assert_eq!(usage.cached_tokens, 34);
         assert_eq!(usage.cache_write_tokens, 55);
+        assert!(usage.explicitly_reported);
     }
     let merged = merge_usage(
         Some(anthropic_usage(&value)),
@@ -451,4 +451,68 @@ fn cache_read_and_write_survive_streaming_and_nonstreaming() {
     assert_eq!(merged.cached_tokens, 34);
     assert_eq!(merged.cache_write_tokens, 55);
     assert_eq!(merged.total_tokens, 130);
+    assert!(merged.explicitly_reported);
+}
+
+#[tokio::test]
+async fn truncated_messages_keep_text_and_usage_but_drop_tool_calls() {
+    let request = LlmRequest::new(vec![agent_types::ChatMessage::user("hi")]);
+    for (stream, explicit) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut server = mockito::Server::new_async().await;
+        let provider = AnthropicProvider::new("test-key".into(), server.url(), "test".into());
+        let usage = if explicit {
+            serde_json::json!({"input_tokens": 0, "output_tokens": 0})
+        } else {
+            serde_json::json!({"input_tokens": 0})
+        };
+        let (content_type, body) = if stream {
+            (
+                "text/event-stream",
+                format!(
+                    concat!(
+                        "event: message_start\ndata: {{\"message\":{{\"usage\":{usage}}}}}\n\n",
+                        "event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"prefix\"}}}}\n\n",
+                        "event: content_block_start\ndata: {{\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"lookup\",\"input\":{{}}}}}}\n\n",
+                        "event: content_block_delta\ndata: {{\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\"}}}}\n\n",
+                        "event: message_delta\ndata: {{\"delta\":{{\"stop_reason\":\"max_tokens\"}},\"usage\":{{\"output_tokens\":0}}}}\n\n",
+                        "event: message_stop\ndata: {{}}\n\n",
+                    ),
+                    usage = usage,
+                ),
+            )
+        } else {
+            (
+                "application/json",
+                serde_json::json!({
+                    "content": [
+                        {"type": "text", "text": "prefix"},
+                        {"type": "tool_use", "id": "call-1", "name": "lookup", "input": {}},
+                    ],
+                    "usage": usage,
+                    "stop_reason": "max_tokens",
+                })
+                .to_string(),
+            )
+        };
+        let mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_header("content-type", content_type)
+            .with_body(body)
+            .create_async()
+            .await;
+        let response = if stream {
+            provider.complete_stream(&request, &|_| {}).await.unwrap()
+        } else {
+            provider.complete(&request).await.unwrap()
+        };
+        assert!(matches!(
+            response.message.stop_reason,
+            StopReason::MaxTokens
+        ));
+        assert_eq!(response.message.text.as_deref(), Some("prefix"));
+        assert!(response.message.tool_calls.is_empty());
+        assert_eq!(response.message.usage.explicitly_reported, explicit);
+        assert_eq!(response.message.usage.total_tokens, 0);
+        mock.assert_async().await;
+    }
 }

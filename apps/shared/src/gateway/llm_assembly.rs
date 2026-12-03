@@ -1,9 +1,8 @@
 //! LLM provider assembly facade.
 //!
-//! [`build_llm_provider`] is the single entry point for the provider
-//! assembly chain (resolve config + api-key fallback + build provider +
-//! context window); the shared resolver (`hosted_runtime_resolver`) and
-//! serverside both route through it so the two assembly paths cannot drift.
+//! Hosted and controlled sessions share provider resolution, credential
+//! selection and context-window detection. Controlled sessions additionally
+//! opt into provider support for an explicit output limit.
 //!
 //! Two hard constraints:
 //! - No fine-grained llm-client types in the API surface:
@@ -134,6 +133,19 @@ fn resolve_api_key_env(
 pub async fn build_llm_provider(
     input: LlmAssemblyInput,
 ) -> Result<(Arc<LlmProviderWrapper>, u32), LlmAssemblyError> {
+    assemble_provider(input, false).await
+}
+
+pub(crate) async fn build_controlled_llm_provider(
+    input: LlmAssemblyInput,
+) -> Result<(Arc<LlmProviderWrapper>, u32), LlmAssemblyError> {
+    assemble_provider(input, true).await
+}
+
+async fn assemble_provider(
+    input: LlmAssemblyInput,
+    controlled: bool,
+) -> Result<(Arc<LlmProviderWrapper>, u32), LlmAssemblyError> {
     let api_key = resolve_api_key(&input)?;
 
     let mut resolved = resolve_config(ResolveInput {
@@ -148,8 +160,12 @@ pub async fn build_llm_provider(
     resolved.request_headers = input.request_headers;
 
     let agent_id = input.agent_id.as_ref().map(|id| id.0.clone());
-    let created = create_llm_provider_from_resolved(&resolved, input.model.clone(), agent_id, None)
-        .map_err(|e| LlmAssemblyError::Create(e.to_string()))?;
+    let created = if controlled {
+        llm_client::factory::create_controlled_provider(&resolved, input.model.clone(), agent_id)
+    } else {
+        create_llm_provider_from_resolved(&resolved, input.model.clone(), agent_id, None)
+    }
+    .map_err(|e| LlmAssemblyError::Create(e.to_string()))?;
 
     let provider = Arc::new(created);
     let static_fallback = provider.capabilities().max_context_window;

@@ -390,9 +390,11 @@ fn stream_error_frame_classifies_openai_rate_limits() {
                 Err(LlmError::RateLimited {
                     retry_after_ms,
                     message,
+                    response_status: None,
                 }),
                 LlmError::RateLimited {
                     retry_after_ms: expected,
+                    response_status: Some(429),
                     ..
                 },
             ) => {
@@ -625,4 +627,94 @@ async fn explicit_output_ceiling_reaches_streaming_and_background_completion_ret
         retry.assert_async().await;
         accepted.assert_async().await;
     }
+}
+
+#[tokio::test]
+async fn non_streaming_usage_is_explicit_only_for_valid_counts() {
+    let request = LlmRequest::new(vec![agent_types::ChatMessage::user("hi")]);
+    for (usage, expected) in [
+        (None, false),
+        (Some(serde_json::Value::Null), false),
+        (
+            Some(serde_json::json!({"prompt_tokens":0,"completion_tokens":0})),
+            false,
+        ),
+        (
+            Some(serde_json::json!({"prompt_tokens":0,"completion_tokens":0,"total_tokens":"0"})),
+            false,
+        ),
+        (
+            Some(serde_json::json!({"prompt_tokens":0,"completion_tokens":0,"total_tokens":0})),
+            true,
+        ),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let provider = OpenAiFamilyProvider::new(
+            "test-key".into(),
+            format!("{}/chat/completions", server.url()),
+            "test".into(),
+            OpenAiFamilyAuthStyle::Bearer,
+            Default::default(),
+        );
+        let mut body = serde_json::json!({
+            "id": "test", "model": "test",
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        });
+        if let Some(usage) = usage {
+            body["usage"] = usage;
+        }
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let response = provider.complete(&request).await.unwrap();
+        assert_eq!(response.message.text.as_deref(), Some("ok"));
+        assert_eq!(response.message.usage.explicitly_reported, expected);
+        assert_eq!(response.message.usage.total_tokens, 0);
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn stream_tool_delta_prevents_probing_another_endpoint() {
+    let mut server = mockito::Server::new_async().await;
+    let body = concat!(
+        "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test\",",
+        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",",
+        "\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"error\":{\"message\":\"gateway failed after tool delta\",\"code\":502}}\n\n",
+    );
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body(body)
+        .expect(1)
+        .create_async()
+        .await;
+    let provider = OpenAiFamilyProvider::new(
+        "test-key".into(),
+        server.url(),
+        "test".into(),
+        OpenAiFamilyAuthStyle::Bearer,
+        Default::default(),
+    );
+    let calls = std::sync::Mutex::new(Vec::new());
+    let error = provider
+        .complete_stream(
+            &LlmRequest::new(vec![agent_types::ChatMessage::user("hi")]),
+            &|chunk| {
+                if let Some(call) = chunk.delta_tool_call {
+                    calls.lock().unwrap().push(call.call_id);
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("gateway failed after tool delta"));
+    assert_eq!(*calls.lock().unwrap(), ["call-1"]);
+    mock.assert_async().await;
 }

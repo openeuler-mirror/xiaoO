@@ -14,10 +14,17 @@ use crate::decision::decide_prompt;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PromptBuilderImpl;
 
+struct OutputConfiguredPromptBuilder(Option<usize>);
+
 impl PromptBuilderImpl {
+    pub fn with_max_tokens(max_tokens: Option<usize>) -> impl PromptBuilder {
+        OutputConfiguredPromptBuilder(max_tokens)
+    }
+
     fn build_inner(
         &self,
         mut input: PromptBuildInput,
+        max_tokens: Option<usize>,
     ) -> Result<PromptBuildResult, PromptBuildError> {
         validate_input(&input)?;
 
@@ -75,7 +82,7 @@ impl PromptBuilderImpl {
             messages,
             tools: project_tools(&input.visible_tools),
             tool_choice: decision.tool_choice,
-            max_tokens: Some(input.budget.reserved_for_output),
+            max_tokens,
             temperature: None,
             response_format: decision.response_format,
             reasoning_effort: ReasoningEffort::Default,
@@ -92,7 +99,15 @@ impl PromptBuilderImpl {
 #[async_trait]
 impl PromptBuilder for PromptBuilderImpl {
     async fn build(&self, input: PromptBuildInput) -> Result<PromptBuildResult, PromptBuildError> {
-        self.build_inner(input)
+        let max_tokens = Some(input.budget.reserved_for_output);
+        self.build_inner(input, max_tokens)
+    }
+}
+
+#[async_trait]
+impl PromptBuilder for OutputConfiguredPromptBuilder {
+    async fn build(&self, input: PromptBuildInput) -> Result<PromptBuildResult, PromptBuildError> {
+        PromptBuilderImpl.build_inner(input, self.0)
     }
 }
 

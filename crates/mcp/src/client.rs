@@ -55,12 +55,19 @@ impl McpClient {
     }
 
     pub async fn connect_direct_http(config: &McpServerConfig) -> Result<Self, McpError> {
+        Self::connect_direct_http_with_retries(config, None).await
+    }
+
+    pub async fn connect_direct_http_with_retries(
+        config: &McpServerConfig,
+        retries: Option<u32>,
+    ) -> Result<Self, McpError> {
         if config.transport != Transport::StreamableHttp {
             return Err(McpError::Protocol(
                 "direct MCP requires Streamable HTTP".into(),
             ));
         }
-        let transport = Arc::new(StreamableHttpTransport::connect_direct(config).await?);
+        let transport = Arc::new(StreamableHttpTransport::connect_direct(config, retries).await?);
         Ok(Self::with_transport(config, transport))
     }
 

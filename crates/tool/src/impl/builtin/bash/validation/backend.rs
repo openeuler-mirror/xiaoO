@@ -9,7 +9,6 @@ pub mod error_code {
 
 use agent_contracts::backend::{PathKind, PathStat};
 
-use super::constants::max_timeout_ms;
 use super::input::BashInput;
 
 #[derive(Debug, Clone)]
@@ -45,7 +44,7 @@ pub fn validate_command(input: &BashInput) -> ValidationResult {
     ValidationResult::ok()
 }
 
-pub fn validate_timeout(input: &BashInput) -> ValidationResult {
+pub fn validate_timeout(input: &BashInput, max_timeout: Option<u64>) -> ValidationResult {
     let Some(timeout) = input.timeout else {
         return ValidationResult::ok();
     };
@@ -57,8 +56,7 @@ pub fn validate_timeout(input: &BashInput) -> ValidationResult {
         );
     }
 
-    let max_timeout = max_timeout_ms();
-    if timeout > max_timeout {
+    if let Some(max_timeout) = max_timeout.filter(|max| timeout > *max) {
         return ValidationResult::error(
             format!(
                 "Timeout {}ms exceeds maximum allowed {}ms",

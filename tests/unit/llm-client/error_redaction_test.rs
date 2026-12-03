@@ -846,6 +846,7 @@ async fn rate_limit_classification_unchanged() {
             LlmError::RateLimited {
                 retry_after_ms,
                 message,
+                ..
             } => {
                 assert_eq!(retry_after_ms, delay);
                 assert_eq!(message, "no response body");

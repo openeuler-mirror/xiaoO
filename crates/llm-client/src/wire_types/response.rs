@@ -23,11 +23,24 @@ pub(crate) struct WireResponse {
     pub id: String,
     pub model: String,
     pub choices: Vec<WireChoice>,
-    pub usage: WireUsage,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub usage: Option<WireUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<Warning>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_transfer_params: Option<KvTransferParams>,
+}
+
+fn deserialize_usage<'de, D>(deserializer: D) -> Result<Option<WireUsage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

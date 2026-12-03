@@ -97,6 +97,7 @@ impl ControlledMcpSet {
     pub async fn connect(
         profiles: &BTreeMap<String, ControlledMcpProfile>,
         names: &BTreeSet<String>,
+        retry_count: u32,
     ) -> anyhow::Result<Self> {
         let configs = names
             .iter()
@@ -109,7 +110,10 @@ impl ControlledMcpSet {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut connected = Self::default();
         for (config, approved_tools) in configs {
-            if let Err(error) = connected.register(config, approved_tools).await {
+            if let Err(error) = connected
+                .register(config, approved_tools, retry_count)
+                .await
+            {
                 let _ = connected.close().await;
                 return Err(error);
             }
@@ -121,8 +125,11 @@ impl ControlledMcpSet {
         &mut self,
         config: McpServerConfig,
         approved_tools: &BTreeSet<String>,
+        retry_count: u32,
     ) -> anyhow::Result<()> {
-        let client = Arc::new(McpClient::connect_direct_http(&config).await?);
+        let client = Arc::new(
+            McpClient::connect_direct_http_with_retries(&config, Some(retry_count)).await?,
+        );
         self.clients.push(client.clone());
         let tools = timeout(CONNECT_LIMIT, async {
             client.initialize().await?;

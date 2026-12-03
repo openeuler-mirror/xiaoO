@@ -10,5 +10,9 @@ pub use config::{
     FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry, LlmProviderConfig,
     RequestHeadersConfig,
 };
-pub use create::{create_llm_provider, create_llm_provider_from_resolved};
-pub use wrapper::{LlmProviderWrapper, RetryBudget};
+pub use create::{
+    create_controlled_provider, create_llm_provider, create_llm_provider_from_resolved,
+};
+pub use wrapper::{
+    complete_stream_scoped_with_retry_guard, LlmProviderWrapper, RequestPolicy, RetryBudget,
+};

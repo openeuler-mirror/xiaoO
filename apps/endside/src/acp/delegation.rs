@@ -12,12 +12,14 @@ use agent_client_protocol::{schema::v1 as acp, Client, ConnectionTo, Error};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{error::Elapsed, timeout, timeout_at, Instant};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use xiaoo_shared::gateway::controlled_delegation::{
     parse_tool_input, ClientCommand, ClientOperations, ControlledToolClient, ExecOutput,
     ExecResult, OperationError,
 };
+
+use xiaoo_shared::gateway::controlled_limits::{DelegationConfig, Permission};
 
 use super::{elicitation::QuestionForm, server::TurnUpdates};
 
@@ -26,38 +28,10 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
 const TERMINAL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Permission {
-    #[default]
-    Deny,
-    Ask,
-    Preauthorized,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DelegationConfig {
-    #[serde(default)]
-    pub permission: Permission,
-    #[serde(default)]
-    pub exclusive_writer: bool,
-    #[serde(default)]
-    pub allow_interaction: bool,
-    pub question_timeout_ms: Option<u64>,
-}
-
-impl DelegationConfig {
-    pub fn enabled(&self) -> bool {
-        !matches!(self.permission, Permission::Deny)
-    }
-}
-
 pub(crate) struct Delegation {
     connection: ConnectionTo<Client>,
     session: acp::SessionId,
-    permission: Permission,
-    question_timeout: Duration,
+    config: DelegationConfig,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     uncertain: Arc<AtomicBool>,
 }
@@ -83,16 +57,12 @@ impl Delegation {
     pub fn new(
         connection: ConnectionTo<Client>,
         session: acp::SessionId,
-        permission: Permission,
-        question_timeout_ms: Option<u64>,
+        config: &DelegationConfig,
     ) -> Self {
         Self {
             connection,
             session,
-            permission,
-            question_timeout: question_timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(REQUEST_TIMEOUT),
+            config: *config,
             active: Mutex::new(None),
             uncertain: Arc::default(),
         }
@@ -243,7 +213,7 @@ impl ControlledToolClient for Delegation {
             .insert(id.clone());
 
         if !matches!(name, "todo_write" | "ask_user_question") {
-            let allowed = match self.permission {
+            let allowed = match self.config.permission {
                 Permission::Deny => false,
                 Permission::Preauthorized => true,
                 Permission::Ask => {
@@ -272,7 +242,10 @@ impl ControlledToolClient for Delegation {
                         biased;
                         _ = turn.cancel.cancelled() => false,
                         result = async {
-                            timeout(REQUEST_TIMEOUT, self.connection.send_request(request).block_task()).await
+                            wait_until(
+                                deadline(self.config.permission_timeout()),
+                                self.connection.send_request(request).block_task(),
+                            ).await
                         } => {
                             matches!(result, Ok(Ok(response)) if matches!(
                                 &response.outcome,
@@ -321,9 +294,12 @@ impl ControlledToolClient for Delegation {
         let response = tokio::select! {
             biased;
             _ = turn.cancel.cancelled() => None,
-            result = timeout(self.question_timeout, async {
-                self.connection.send_request(request).block_task().await
-            }) => result.ok().and_then(Result::ok),
+            result = async {
+                wait_until(
+                    deadline(self.config.question_timeout()),
+                    self.connection.send_request(request).block_task(),
+                ).await
+            } => result.ok().and_then(Result::ok),
         };
         let result = response
             .and_then(|response| form.answer(response))
@@ -422,7 +398,10 @@ impl ClientOperations for Delegation {
             biased;
             _ = turn.cancel.cancelled() => Err(cancelled()),
             result = async {
-                timeout(REQUEST_TIMEOUT, self.connection.send_request(request).block_task()).await
+                wait_until(
+                    callback_deadline(deadline(self.config.operation_timeout())),
+                    self.connection.send_request(request).block_task(),
+                ).await
             } => result.ok().and_then(Result::ok).map(|response| response.content)
                 .ok_or_else(|| transport("client file read rejected or timed out")),
         }
@@ -434,6 +413,7 @@ impl ClientOperations for Delegation {
         let connection = self.connection.clone();
         let request = acp::WriteTextFileRequest::new(self.session.clone(), path, content);
         let uncertain = self.uncertain.clone();
+        let deadline = callback_deadline(deadline(self.config.operation_timeout()));
         self.operation(
             async move {
                 if worker.cancel.is_cancelled() {
@@ -444,7 +424,7 @@ impl ClientOperations for Delegation {
                 let result = tokio::select! {
                     biased;
                     _ = worker.cancel.cancelled() => timeout(CONFIRM_TIMEOUT, &mut response).await,
-                    result = timeout(REQUEST_TIMEOUT, &mut response) => result,
+                    result = wait_until(deadline, &mut response) => result,
                 };
                 match result {
                     Ok(Ok(_)) => {
@@ -476,6 +456,24 @@ impl ClientOperations for Delegation {
     }
 }
 
+fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.and_then(|timeout| Instant::now().checked_add(timeout))
+}
+
+fn callback_deadline(operation_deadline: Option<Instant>) -> Option<Instant> {
+    match (operation_deadline, deadline(Some(REQUEST_TIMEOUT))) {
+        (Some(operation), Some(callback)) => Some(operation.min(callback)),
+        (operation, callback) => operation.or(callback),
+    }
+}
+
+async fn wait_until<F: Future>(end: Option<Instant>, future: F) -> Result<F::Output, Elapsed> {
+    match end {
+        Some(end) => timeout_at(end, future).await,
+        None => Ok(future.await),
+    }
+}
+
 struct TerminalController {
     connection: ConnectionTo<Client>,
     session: acp::SessionId,
@@ -494,18 +492,18 @@ impl TerminalController {
         if self.turn.cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let deadline = Instant::now() + command.timeout;
+        let deadline = deadline(command.timeout);
         let request = acp::CreateTerminalRequest::new(self.session.clone(), command.command)
             .args(command.args)
             .cwd(Some(std::path::PathBuf::from(command.cwd)))
             .output_byte_limit(command.output_byte_limit);
         let create = self.connection.send_request(request).block_task();
         tokio::pin!(create);
-        let create_deadline = deadline.min(Instant::now() + REQUEST_TIMEOUT);
+        let create_deadline = callback_deadline(deadline);
         let created = tokio::select! {
             biased;
             _ = self.turn.cancel.cancelled() => timeout(CONFIRM_TIMEOUT, &mut create).await,
-            result = timeout_at(create_deadline, &mut create) => result,
+            result = wait_until(create_deadline, &mut create) => result,
         };
         let id = match created {
             Ok(Ok(response)) => response.terminal_id,
@@ -521,7 +519,7 @@ impl TerminalController {
             _ = self.turn.cancel.cancelled() => Err(cancelled()),
             result = async {
                 let request = acp::WaitForTerminalExitRequest::new(self.session.clone(), id.clone());
-                timeout_at(deadline, self.connection.send_request(request).block_task()).await
+                wait_until(deadline, self.connection.send_request(request).block_task()).await
             } => match result {
                 Ok(Ok(response)) => Ok(Some(response)),
                 Ok(Err(_)) => Err(transport("client terminal wait failed")),
@@ -580,14 +578,14 @@ impl TerminalController {
         id: &acp::TerminalId,
         exit_code: Option<u32>,
         limit: u64,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<ExecResult, OperationError> {
         let request = acp::TerminalOutputRequest::new(self.session.clone(), id.clone());
         let response = tokio::select! {
             biased;
             _ = self.turn.cancel.cancelled() => return Err(cancelled()),
             result = async {
-                timeout_at(deadline.min(Instant::now() + REQUEST_TIMEOUT),
+                wait_until(callback_deadline(deadline),
                     self.connection.send_request(request).block_task()).await
             } => result,
         };
@@ -608,3 +606,7 @@ impl TerminalController {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/acp/delegation_test.rs"]
+mod tests;

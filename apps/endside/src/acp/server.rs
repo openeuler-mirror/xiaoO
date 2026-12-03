@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -49,7 +50,6 @@ const BUILD_META: &str = "org.openeuler.xiaoo/build";
 const USAGE_META: &str = "org.openeuler.xiaoo/usage";
 const TURN_META: &str = "org.openeuler.xiaoo/turn";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const UPDATE_BUFFER: usize = 256;
 
 #[derive(
     Clone, Debug, serde::Deserialize, serde::Serialize, agent_client_protocol::JsonRpcRequest,
@@ -297,7 +297,7 @@ impl Server {
             role,
             mcp,
             PortableContext::default(),
-            History::default(),
+            History::new(self.config.limits),
             None,
             connection,
         )
@@ -333,8 +333,8 @@ impl Server {
         context
             .validate()
             .map_err(|_| invalid("invalid portable context"))?;
-        let history =
-            History::import(state.history).map_err(|_| invalid("invalid portable history"))?;
+        let history = History::import(state.history, self.config.limits)
+            .map_err(|_| invalid("invalid portable history"))?;
         let mcp = self.mcp_bindings(&request.mcp_servers)?;
         self.create_session(
             cwd,
@@ -365,6 +365,9 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
+        configured
+            .validate_token_budget()
+            .map_err(|error| invalid(&format!("model profile {profile:?}: {error}")))?;
         let role_profile = role_profile.or(self.config.default_role.as_deref());
         let role = match role_profile {
             Some(id) => self
@@ -382,9 +385,13 @@ impl Server {
                 profile.remember_credential().await;
             }
         }
-        let mcp = ControlledMcpSet::connect(&self.config.mcp_servers, &mcp_bindings)
-            .await
-            .map_err(|_| Error::new(-32000, "approved MCP servers could not be initialized"))?;
+        let mcp = ControlledMcpSet::connect(
+            &self.config.mcp_servers,
+            &mcp_bindings,
+            self.config.limits.retry_count,
+        )
+        .await
+        .map_err(|_| Error::new(-32000, "approved MCP servers could not be initialized"))?;
         let (runtime, delegation) = if self.config.delegation.enabled() {
             let client = self
                 .client_capabilities
@@ -398,14 +405,15 @@ impl Server {
             let delegation = Arc::new(Delegation::new(
                 connection,
                 session_id.clone(),
-                self.config.delegation.permission,
-                self.config.delegation.question_timeout_ms,
+                &self.config.delegation,
             ));
             (
                 ControlledSession::open_delegated(
                     id,
                     cwd.clone(),
                     configured,
+                    self.config.limits,
+                    self.config.delegation,
                     capabilities,
                     delegation.clone(),
                     &mcp,
@@ -417,7 +425,15 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(id, cwd.clone(), configured, role, context).await,
+                ControlledSession::open(
+                    id,
+                    cwd.clone(),
+                    configured,
+                    self.config.limits,
+                    role,
+                    context,
+                )
+                .await,
                 None,
             )
         };
@@ -600,6 +616,9 @@ impl Server {
                     .models
                     .get(&value)
                     .ok_or_else(|| invalid("unknown model profile"))?;
+                configured
+                    .validate_token_budget()
+                    .map_err(|error| invalid(&format!("model profile {value:?}: {error}")))?;
                 session
                     .runtime
                     .select_model(configured)
@@ -848,7 +867,7 @@ enum QueuedUpdate {
 
 #[derive(Clone)]
 pub(crate) struct TurnUpdates {
-    sender: mpsc::Sender<QueuedUpdate>,
+    sender: mpsc::UnboundedSender<QueuedUpdate>,
     cancel: CancellationToken,
     delivery_failed: Arc<AtomicBool>,
 }
@@ -860,8 +879,9 @@ impl TurnUpdates {
     }
 
     pub fn emit(&self, update: acp::SessionUpdate) -> Result<(), ()> {
+        // Loop event sinks and tool completion callbacks are synchronous.
         self.sender
-            .try_send(QueuedUpdate::Notification(update))
+            .send(QueuedUpdate::Notification(update))
             .map_err(|_| self.fail())
     }
 
@@ -871,7 +891,7 @@ impl TurnUpdates {
             biased;
             _ = self.cancel.cancelled() => Err(()),
             result = async {
-                self.sender.send(QueuedUpdate::Flush(flushed)).await.map_err(|_| ())?;
+                self.sender.send(QueuedUpdate::Flush(flushed)).map_err(|_| ())?;
                 done.await.map_err(|_| ())
             } => result,
         }
@@ -885,6 +905,15 @@ struct TurnOutput {
 }
 
 impl TurnOutput {
+    fn has_current_output(&self) -> bool {
+        [&self.text, &self.reasoning].iter().any(|buffer| {
+            !buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        })
+    }
+
     fn emit_snapshot(
         &self,
         previous: &SyncMutex<String>,
@@ -900,8 +929,7 @@ impl TurnOutput {
                 previous.push_str(delta);
             }
         } else {
-            // ACP updates append text. A provider retry cannot replace what was
-            // already sent to the client.
+            // ACP updates append text. A changed prefix cannot be sent.
             self.updates.fail();
         }
     }
@@ -952,7 +980,7 @@ impl PromptSettings {
 }
 
 async fn run_prompt(
-    session: &Session,
+    session: &Arc<Session>,
     text: String,
     settings: PromptSettings,
     cancel: CancellationToken,
@@ -960,7 +988,7 @@ async fn run_prompt(
     connection: &ConnectionTo<Client>,
     capture: &mut PromptCapture,
 ) -> Result<acp::PromptResponse, Error> {
-    let (sender, mut receiver) = mpsc::channel(UPDATE_BUFFER);
+    let (sender, receiver) = mpsc::unbounded_channel();
     let updates = TurnUpdates {
         sender,
         cancel: cancel.clone(),
@@ -975,22 +1003,40 @@ async fn run_prompt(
     if let Some(delegation) = &session.delegation {
         delegation.start(cancel.clone(), updates.clone(), settings.interaction);
     }
-    let turn = session.runtime.prompt(
-        text,
-        settings.tools,
-        settings.reasoning,
-        output,
-        cancel.clone(),
-    );
-    tokio::pin!(turn);
+    let task_session = Arc::clone(session);
+    let task_cancel = cancel.clone();
+    let task_output = output.clone();
+    let turn = tokio::spawn(async move {
+        task_session
+            .runtime
+            .prompt(
+                text,
+                settings.tools,
+                settings.reasoning,
+                task_output,
+                task_cancel,
+            )
+            .await
+    });
 
     let mut history_error = None;
+    let mut text_bytes = 0;
+    let mut reasoning_bytes = 0;
     let mut emit = |queued| match queued {
         QueuedUpdate::Notification(update) => {
+            if history_error.is_some() || updates.delivery_failed.load(Ordering::Acquire) {
+                return;
+            }
+            let mut delivered = (0, 0);
             if let Some(event) = HistoryEvent::capture(&update) {
+                delivered = match &event {
+                    HistoryEvent::Assistant { text } => (text.len(), 0),
+                    HistoryEvent::Thought { text } => (0, text.len()),
+                    _ => (0, 0),
+                };
                 if let Err(error) = capture.history.push(event) {
-                    history_error.get_or_insert(error);
-                    updates.fail();
+                    history_error = Some(error);
+                    cancel.cancel();
                     return;
                 }
             }
@@ -999,54 +1045,62 @@ async fn run_prompt(
                 .is_err()
             {
                 updates.fail();
+            } else {
+                text_bytes += delivered.0;
+                reasoning_bytes += delivered.1;
             }
         }
         QueuedUpdate::Flush(flushed) => {
             let _ = flushed.send(());
         }
     };
-    let (result, usage) = loop {
-        tokio::select! {
-            result = &mut turn => break result,
-            Some(update) = receiver.recv() => emit(update),
-        }
+    let (turn, (outcome, changed_workspace)) =
+        drain_prompt_updates(receiver, &mut emit, turn, session.delegation.as_deref()).await;
+    capture.changed_workspace = changed_workspace;
+
+    let error_data = || match turn.as_ref() {
+        Ok((_, usage)) => json!({"usage": usage, "turn": turn_meta}),
+        Err(_) => json!({"turn": turn_meta}),
     };
-    while let Ok(update) = receiver.try_recv() {
-        emit(update);
-    }
-    let usage = serde_json::to_value(usage).map_err(|_| Error::internal_error())?;
-    let error_data = || json!({"usage": usage, "turn": turn_meta});
-    if let Some(delegation) = &session.delegation {
-        let (outcome, changed_workspace) = delegation.settle().await;
-        capture.changed_workspace = changed_workspace;
-        while let Ok(update) = receiver.try_recv() {
-            emit(update);
-        }
-        let message = match outcome {
-            DelegationOutcome::Settled => None,
-            DelegationOutcome::InteractionRequired => Some("interaction_required"),
-            DelegationOutcome::Uncertain => Some("operation_result_unknown"),
-        };
-        if let Some(message) = message {
-            return Err(Error::new(-32000, message).data(error_data()));
-        }
+    let delivery_interrupted = || {
+        Error::new(
+            -32000,
+            format!(
+                "prompt delivery interrupted after publishing {text_bytes} text bytes and {reasoning_bytes} reasoning bytes"
+            ),
+        )
+        .data(error_data())
+    };
+    let delegation_error = match outcome {
+        DelegationOutcome::Settled => None,
+        DelegationOutcome::InteractionRequired => Some("interaction_required"),
+        DelegationOutcome::Uncertain => Some("operation_result_unknown"),
+    };
+    if let Some(message) = delegation_error {
+        return Err(Error::new(-32000, message).data(error_data()));
     }
     if let Some(error) = history_error {
         return Err(Error::new(-32000, error.to_string()).data(error_data()));
     }
     if updates.delivery_failed.load(Ordering::Acquire) {
-        return Err(
-            Error::new(-32000, "prompt output could not be delivered in order").data(error_data()),
-        );
+        return Err(delivery_interrupted());
     }
+    let (result, usage) = turn.as_ref().map_err(|_| {
+        if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) {
+            delivery_interrupted()
+        } else {
+            Error::internal_error().data(error_data())
+        }
+    })?;
     let reason = match result {
         Ok(TurnOutcome::Complete) => acp::StopReason::EndTurn,
         Ok(TurnOutcome::MaxTurnsReached) => acp::StopReason::MaxTurnRequests,
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
-        Err(_) => {
-            return Err(Error::new(-32000, "prompt failed").data(error_data()));
+        Err(_) if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) => {
+            return Err(delivery_interrupted());
         }
+        Err(_) => return Err(Error::new(-32000, "prompt failed").data(error_data())),
     };
     if reason != acp::StopReason::Cancelled {
         capture
@@ -1054,9 +1108,40 @@ async fn run_prompt(
             .ensure_complete()
             .map_err(|error| Error::new(-32000, error.to_string()).data(error_data()))?;
     }
-    let mut metadata = meta(USAGE_META, usage);
+    let mut metadata = meta(
+        USAGE_META,
+        serde_json::to_value(usage).map_err(|_| Error::internal_error())?,
+    );
     metadata.insert(TURN_META.into(), turn_meta);
     Ok(acp::PromptResponse::new(reason).meta(metadata))
+}
+
+async fn drain_prompt_updates<T>(
+    mut receiver: mpsc::UnboundedReceiver<QueuedUpdate>,
+    mut emit: impl FnMut(QueuedUpdate),
+    producer: impl Future<Output = T>,
+    delegation: Option<&Delegation>,
+) -> (T, (DelegationOutcome, bool)) {
+    let finish = async {
+        let result = producer.await;
+        // The prompt owner must settle callbacks even if the producer panicked.
+        let settled = match delegation {
+            Some(delegation) => delegation.settle().await,
+            None => (DelegationOutcome::Settled, false),
+        };
+        (result, settled)
+    };
+    tokio::pin!(finish);
+    let result = loop {
+        tokio::select! {
+            result = &mut finish => break result,
+            Some(update) = receiver.recv() => emit(update),
+        }
+    };
+    while let Ok(update) = receiver.try_recv() {
+        emit(update);
+    }
+    result
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
@@ -1169,5 +1254,5 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/endside/acp/server_test.rs"]
+#[path = "../../../../tests/unit/endside/acp/server_updates_test.rs"]
 mod tests;

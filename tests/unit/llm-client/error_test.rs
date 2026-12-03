@@ -61,7 +61,9 @@ fn map_api_status_error_classifies_529_as_rate_limited_with_retry() {
         LlmError::RateLimited {
             retry_after_ms,
             message,
+            response_status,
         } => {
+            assert_eq!(response_status, Some(529));
             assert_eq!(retry_after_ms, 5000);
             assert!(message.contains("overloaded_error"));
         }
@@ -123,7 +125,14 @@ fn map_api_status_error_missing_429_retry_after_yields_default_window() {
     );
 
     match error {
-        LlmError::RateLimited { retry_after_ms, .. } => assert_eq!(retry_after_ms, 30_000),
+        LlmError::RateLimited {
+            retry_after_ms,
+            response_status,
+            ..
+        } => {
+            assert_eq!(response_status, Some(429));
+            assert_eq!(retry_after_ms, 30_000);
+        }
         other => panic!("expected RateLimited for 429, got {:?}", other),
     }
 }

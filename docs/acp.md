@@ -28,6 +28,37 @@ provider endpoints, and credential references. Clients choose a configured
 profile ID and never submit model credentials. By default the agent uses a
 32768-token context window without querying a model catalog.
 
+### Optional workload limits
+
+| TOML field | Default | Applies to |
+| --- | --- | --- |
+| `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. |
+| `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
+| `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
+| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each foreground non-streaming attempt and the full call including retries. Background requests retain their own deadlines. |
+| `limits.history_max_events`, `limits.history_max_bytes` | Portable state budget when both are omitted | Limits on in-memory replay and imported history. The default evicts older events and uses the remaining portable state budget on export. |
+| `limits.retry_count` | 3 | Additional attempts for transient foreground model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
+| `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |
+| `delegation.bash_timeout_ms`, `delegation.grep_timeout_ms` | Unlimited | Default and maximum execution time for Bash and Grep. An individual tool call can specify a shorter timeout. |
+| `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
+
+Explicit token, turn, timeout, and history limits must be positive.
+Set `models.<id>.reserved_for_output` to adjust the local input estimate's output
+reserve (2048 tokens by default). This reserve has no effect on the generation
+limit sent to the provider. Opening a session or selecting a profile fails if its
+context window and reserves leave no input history budget.
+
+A provider output cap ends the prompt with `max_tokens`. ACP keeps the text,
+reasoning, and usage received before the stop and discards tool calls from that response.
+If a stream fails before any text or reasoning updates are published, it can
+retry transparently. A failed stream with published output cannot be replayed
+on the same prompt. The error reports how many UTF-8 bytes of text and reasoning
+were published before delivery stopped.
+
+For each MCP server, `initialize` and `list_tools` share an 8-second connection
+deadline for liveness detection. This includes rate-limit retries and backoff,
+so the deadline can expire before all configured retries run.
+
 ## Responsibility boundary
 
 `xiaoo acp` provides the agent side of ACP. Each stdio connection has its own
@@ -123,7 +154,7 @@ Tool progress and todo plans use `session/update`. An actual
 and advertise `clientCapabilities.elicitation.form`. Then select
 `interaction = interactive` through `session/set_config_option` while idle.
 Questions use standard `elicitation/create` form requests tied to the tool
-call. Configure the wait using `question_timeout_ms` (default 20000).
+call. Use `question_timeout_ms` to set a deadline for an answer.
 Secret questions stop before any tool announcement or form request. Declined
 responses, timeouts, invalid answers and encoded results larger than 32 KiB
 also end the prompt with `interaction_required`. Explicit session
@@ -212,11 +243,17 @@ cannot be used on the configured route. Version 1 remains readable.
 | `plan` | Current todo entries with `content`, `status` (`pending`, `in_progress`, or `completed`), and optional `id`. |
 | `history` | Ordered display events of type `user`, `assistant`, `thought`, `tool_call`, `tool_status`, or `plan`. Display history survives model context compaction. |
 
-The state limit is 2 MiB of JSON. The replay history has a separate limit of
-512 KiB and 8,192 events. Current and historical plans support up to 256 entries
-each. A prompt with invalid or oversized replay history returns an error. Save
-the state at a complete boundary and start a new session if more history is
-needed. Unsupported versions and unpaired calls are rejected.
+Portable state import and export accept up to 2 MiB of JSON. When both history
+limits are omitted, in-memory replay evicts the oldest events within that
+budget. Export retains the newest history that fits after measuring the rest
+of the serialized state. Eviction keeps tool calls and their updates paired.
+If the rest of the state already exceeds the budget, export fails.
+
+Setting either `limits.history_max_bytes` or `limits.history_max_events` uses
+the configured limits for append and import. Export includes the retained
+history and returns a size error if the full state exceeds 2 MiB. Current and
+historical plans support up to 256 entries each. Unsupported versions and
+unpaired calls are rejected.
 
 Provider settings and credentials, workspace roots, runtime identities,
 handles, permissions, and caches are excluded. Export, import, and history

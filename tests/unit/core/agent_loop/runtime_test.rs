@@ -52,6 +52,7 @@ impl LlmProvider for StreamingTestProvider {
                     reasoning_tokens: 0,
                     total_tokens: 5,
                     cached_tokens: 0,
+                    ..Usage::default()
                 },
                 stop_reason: StopReason::EndTurn,
             },
@@ -114,6 +115,7 @@ impl LlmProvider for SequentialUsageProvider {
                     reasoning_tokens: 0,
                     total_tokens: 5,
                     cached_tokens: 1,
+                    ..Usage::default()
                 },
             )
         } else {
@@ -126,6 +128,7 @@ impl LlmProvider for SequentialUsageProvider {
                     reasoning_tokens: 0,
                     total_tokens: 8,
                     cached_tokens: 2,
+                    ..Usage::default()
                 },
             )
         };

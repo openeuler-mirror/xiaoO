@@ -7,6 +7,8 @@
 //! contract shared by every backend implementation.
 
 use std::time::Duration;
+
+use agent_contracts::backend::OperationBackend;
 use tokio::time::{timeout_at, Instant};
 
 /// Default wall-clock budget for a single filesystem/search backend call.
@@ -32,6 +34,23 @@ where
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => Err(err.to_string()),
         Err(_) => Err(format!("{} timed out after {}ms", label, timeout_ms)),
+    }
+}
+
+pub async fn timed_on_backend<F, T, E>(
+    backend: &dyn OperationBackend,
+    label: &str,
+    future: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    if backend.requires_text_files() {
+        // The client backend owns deadlines and cancellation confirmation.
+        future.await.map_err(|error| error.to_string())
+    } else {
+        timed(label, DEFAULT_FS_TIMEOUT_MS, future).await
     }
 }
 
