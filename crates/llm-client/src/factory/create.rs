@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use agent_contracts::runtime::RuntimeView;
 use agent_contracts::LlmProvider;
+use reqwest::header::HeaderMap;
 
 use crate::error::LlmError;
 use crate::provider_registry::{
@@ -75,6 +76,61 @@ fn create_resolved_provider(
     runtime_view: Option<Arc<dyn RuntimeView>>,
     explicit_output_limit: bool,
 ) -> Result<LlmProviderWrapper, LlmError> {
+    let headers = config.request_headers.resolve(Some(config.protocol))?;
+    create_provider_with_headers(
+        config,
+        headers,
+        model,
+        agent_id,
+        runtime_view,
+        explicit_output_limit,
+    )
+}
+
+/// A resolved connection whose validated headers can be reused across independent providers.
+pub struct PreparedProvider {
+    config: ResolvedConfig,
+    headers: HeaderMap,
+}
+
+impl PreparedProvider {
+    pub fn new(config: ResolvedConfig) -> Result<Self, LlmError> {
+        let headers = config.request_headers.resolve(Some(config.protocol))?;
+        Ok(Self { config, headers })
+    }
+
+    pub fn credentials(&self) -> impl Iterator<Item = &str> {
+        let protected_headers = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.as_str() != "x-engine-task-type")
+            .filter_map(|(_, value)| std::str::from_utf8(value.as_bytes()).ok());
+        self.config
+            .api_key
+            .as_deref()
+            .into_iter()
+            .chain(protected_headers.flat_map(|value| {
+                let trimmed = value.trim_matches([' ', '\t']);
+                [Some(value), Some(trimmed), trimmed.strip_prefix("Bearer ")]
+                    .into_iter()
+                    .flatten()
+                    .filter(|value| !value.is_empty())
+            }))
+    }
+
+    pub fn create(&self, model: String) -> Result<LlmProviderWrapper, LlmError> {
+        create_provider_with_headers(&self.config, self.headers.clone(), model, None, None, false)
+    }
+}
+
+fn create_provider_with_headers(
+    config: &ResolvedConfig,
+    headers: HeaderMap,
+    model: String,
+    agent_id: Option<String>,
+    runtime_view: Option<Arc<dyn RuntimeView>>,
+    explicit_output_limit: bool,
+) -> Result<LlmProviderWrapper, LlmError> {
     let profile = config
         .provider
         .as_deref()
@@ -87,7 +143,7 @@ fn create_resolved_provider(
             api_base: config.base_url.clone(),
             model,
             profile: &profile.unwrap_or_else(|| default_profile(config.protocol)),
-            request_headers: config.request_headers.resolve(Some(config.protocol))?,
+            request_headers: headers,
         },
         agent_id,
         runtime_view,

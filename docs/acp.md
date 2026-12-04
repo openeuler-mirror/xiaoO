@@ -1,14 +1,23 @@
 # ACP sessions
 
 `xiaoo acp` is the xiaoO subcommand for Agent Client Protocol v1 over stdio.
-The launcher provides the configuration. The default profile supports text
-conversations. The launcher can enable client-side workspace tools.
+By default it uses the current model from the user's xiaoO configuration and
+supports text conversations. The launcher can enable client-side workspace tools.
 
 ## Start the agent
 
 Install from the workspace with `cargo install --locked --path apps/endside`.
-Configure the client to launch `xiaoo acp --config /path/to/acp.toml`.
+Launch `xiaoo acp` to use the model from `XIAOO_CONFIG` or, if unset,
+`~/.config/xiaoo/config.toml` on Linux. ACP uses the active `[llm]` model
+(or the first `[[llm.models]]` entry) as the `default` profile, and loads
+credentials through the usual xiaoO secret store and environment. A missing
+model or required credential is reported when opening or importing a session.
 During a session, stdout carries only newline-delimited ACP JSON-RPC messages.
+
+Use `xiaoo acp --config /path/to/acp.toml` for launcher settings such as
+`[delegation]` and `[roles.<id>]`. With no model section, this file supplies
+only ACP settings and the model comes from the user's configuration. To supply
+models in the ACP file, include both `default_model` and `[models.<id>]`:
 
 ```toml
 default_model = "work"
@@ -21,8 +30,8 @@ api_key_env = "XIAOO_MODEL_API_KEY"
 # context_window = 32768
 ```
 
-Each model profile requires exactly one credential reference. Use
-`api_key_env` for a process environment variable or `api_key_file` for an
+Each model profile in the ACP file requires exactly one credential reference.
+Use `api_key_env` for a process environment variable or `api_key_file` for an
 absolute path to a trusted text file. The launcher controls the configuration,
 provider endpoints, and credential references. Clients choose a configured
 profile ID and never submit model credentials. By default the agent uses a
@@ -41,6 +50,9 @@ profile ID and never submit model credentials. By default the agent uses a
 | `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |
 | `delegation.bash_timeout_ms`, `delegation.grep_timeout_ms` | Unlimited | Default and maximum execution time for Bash and Grep. An individual tool call can specify a shorter timeout. |
 | `delegation.operation_timeout_ms` | Unlimited | Delegated metadata and search commands and file operations. Protocol callback and cancellation confirmation deadlines still apply. |
+
+User models use xiaoO's standard request timeouts and retries. The ACP
+summary output limit applies to both user and launcher models.
 
 Explicit token, turn, timeout, and history limits must be positive.
 Set `models.<id>.reserved_for_output` to adjust the local input estimate's output
@@ -238,7 +250,7 @@ cannot be used on the configured route. Version 1 remains readable.
 
 | State field | Contents |
 | --- | --- |
-| `modelProfile` | Logical model profile ID approved by the launcher. Both the saved ID and any override must be configured. The launcher resolves the selected provider and credentials anew. |
+| `modelProfile` | xiaoO restores the saved profile or a configured override. Both IDs must be configured. With user configuration, `default` refers to the model loaded by the current xiaoO process. |
 | `messages` | Model context in order. Each message has a `role` (`user`, `assistant`, or `tool`), `blocks`, and optional assistant `reasoning_content`. User and assistant messages support at most one `text` block. An assistant message may have multiple `tool_use` blocks. Each tool message carries one `tool_result` block. Tool blocks carry `call_id` and `tool_name`, plus `input` for calls or `output` and `is_error` for results. A tool result must match a preceding call. |
 | `plan` | Current todo entries with `content`, `status` (`pending`, `in_progress`, or `completed`), and optional `id`. |
 | `history` | Ordered display events of type `user`, `assistant`, `thought`, `tool_call`, `tool_status`, or `plan`. Display history survives model context compaction. |

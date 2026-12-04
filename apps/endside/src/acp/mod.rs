@@ -11,22 +11,24 @@ use xiaoo_shared::gateway::controlled_limits::{
     ControlledLimits, ControlledModelProfile, ControlledRole, DelegationConfig,
 };
 use xiaoo_shared::gateway::controlled_mcp::ControlledMcpProfile;
+use xiaoo_shared::gateway::controlled_session::ControlledModel;
+use xiaoo_shared::gateway::llm_assembly::UserModelInput;
 
 use crate::build_identity;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
     default_model: String,
-    #[serde(default)]
     limits: ControlledLimits,
-    #[serde(default)]
     delegation: DelegationConfig,
     models: BTreeMap<String, ControlledModelProfile>,
-    #[serde(default)]
+    #[serde(skip)]
+    user_input: Option<UserModelInput>,
+    #[serde(skip)]
+    model_error: Option<String>,
     roles: BTreeMap<String, ControlledRole>,
     default_role: Option<String>,
-    #[serde(default)]
     mcp_servers: BTreeMap<String, ControlledMcpProfile>,
 }
 
@@ -35,10 +37,12 @@ impl Config {
         let contents = std::fs::read_to_string(path)
             .map_err(|_| anyhow::anyhow!("cannot read ACP configuration"))?;
         // TOML diagnostics include input contents; do not print them.
-        let config: Self =
-            toml::from_str(&contents).map_err(|_| anyhow::anyhow!("invalid ACP configuration"))?;
+        let invalid = |_| anyhow::anyhow!("invalid ACP configuration");
+        let table: toml::Table = toml::from_str(&contents).map_err(invalid)?;
+        let has_models = table.contains_key("default_model") || table.contains_key("models");
+        let config: Self = toml::Value::Table(table).try_into().map_err(invalid)?;
         ensure!(
-            config.models.contains_key(&config.default_model),
+            !has_models || config.models.contains_key(&config.default_model),
             "default_model must name a configured profile"
         );
         for (id, profile) in &config.models {
@@ -73,11 +77,50 @@ impl Config {
         config.limits.validate(&config.delegation)?;
         Ok(config)
     }
+
+    fn model<'a>(&'a self, profile: &'a ControlledModelProfile) -> ControlledModel<'a> {
+        ControlledModel(profile, self.user_input.as_ref())
+    }
+}
+
+fn user_model() -> Result<(ControlledModelProfile, UserModelInput), String> {
+    let path = crate::parse_config_path_from(std::iter::empty::<OsString>())
+        .map_err(|_| "user model config not found")?
+        .path;
+    let (config, _) = crate::config::Config::load_from_with_content(&path).map_err(|error| {
+        let io_error = error.downcast_ref::<std::io::Error>();
+        if io_error.is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            "user model config not found"
+        } else {
+            "cannot load user model config"
+        }
+    })?;
+    let llm = config.llm;
+    if llm.provider.trim().is_empty() || llm.model.trim().is_empty() {
+        return Err("user model is not configured".into());
+    }
+    let profile = ControlledModelProfile {
+        provider: llm.provider,
+        model: llm.model,
+        api_base: (!llm.api_base.trim().is_empty()).then_some(llm.api_base),
+        api_key_env: llm.api_key_env,
+        api_key_file: None,
+        context_window: None,
+        max_tokens: Some(llm.max_tokens),
+        reserved_for_output: None,
+        default_reasoning: llm.reasoning_effort,
+        reasoning_efforts: Some(vec![llm.reasoning_effort]),
+    };
+    crate::config::init_llm_secrets(&path).map_err(|_| "cannot load user model credentials")?;
+    let input = profile.user_input(llm.request_headers)?;
+    Ok((profile, input))
 }
 
 pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    const USAGE: &str = "xiaoo acp [--config FILE] | --version [--verbose]";
+    let flag = args.next();
     match (
-        args.next().as_deref().and_then(|arg| arg.to_str()),
+        flag.as_deref().and_then(|arg| arg.to_str()),
         args.next(),
         args.next(),
     ) {
@@ -85,15 +128,26 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
         (Some("--version"), Some(verbose), None) if verbose == "--verbose" => {
             build_identity::print_version(true);
         }
-        (Some("--help"), None, None) => {
-            println!("Usage: xiaoo acp --config FILE | --version [--verbose]");
-        }
-        (Some("--config"), Some(path), None) => {
-            server::serve(Config::load(PathBuf::from(path))?).await?;
-        }
-        _ => bail!("usage: xiaoo acp --config FILE | --version [--verbose]"),
+        (Some("--help"), None, None) => println!("Usage: {USAGE}"),
+        (Some("--config"), Some(path), None) => start(Config::load(PathBuf::from(path))?).await?,
+        (None, None, None) if flag.is_none() => start(Config::default()).await?,
+        _ => bail!("usage: {USAGE}"),
     }
     Ok(())
+}
+
+async fn start(mut config: Config) -> Result<()> {
+    if config.models.is_empty() {
+        match user_model() {
+            Ok((model, input)) => {
+                config.default_model = "default".into();
+                config.models.insert(config.default_model.clone(), model);
+                config.user_input = Some(input);
+            }
+            Err(reason) => config.model_error = Some(reason),
+        }
+    }
+    server::serve(config).await
 }
 
 #[cfg(test)]

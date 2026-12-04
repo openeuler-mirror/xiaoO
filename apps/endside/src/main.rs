@@ -139,7 +139,7 @@ fn os_str_eq(value: &OsStr, expected: &str) -> bool {
 
 fn print_end_side_usage(program: &OsStr) {
     eprintln!(
-        "Usage: {} [--config <path>] [--mcp-config <path>]\n       {} --cli <command>\n       {} acp --config <path>\n       {} --version [--verbose]\n\nDefault: launch the TUI.\nCLI: pass --cli before existing CLI commands, for example `{} --cli run -p \"hello\"`.",
+        "Usage: {} [--config <path>] [--mcp-config <path>]\n       {} --cli <command>\n       {} acp [--config <path>]\n       {} --version [--verbose]\n\nDefault: launch the TUI.\nCLI: pass --cli before existing CLI commands, for example `{} --cli run -p \"hello\"`.",
         PathBuf::from(program).display(),
         PathBuf::from(program).display(),
         PathBuf::from(program).display(),

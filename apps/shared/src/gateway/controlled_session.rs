@@ -24,7 +24,9 @@ use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
-use llm_client::{LlmProviderWrapper, ResponsesContinuation, ResponsesState};
+use llm_client::{
+    LlmProviderWrapper, RequestHeadersConfig, RequestPolicy, ResponsesContinuation, ResponsesState,
+};
 use operation_backend::ClientBackend;
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -47,7 +49,7 @@ use super::controlled_limits::{ControlledLimits, DelegationConfig};
 pub use super::controlled_limits::{ControlledModelProfile, ControlledRole};
 use super::controlled_mcp::ControlledMcpSet;
 use super::controlled_state::{decode_plan, encode_plan, PortableContext};
-use super::llm_assembly::{build_controlled_llm_provider, LlmAssemblyInput};
+use super::llm_assembly::{build_controlled_llm_provider, LlmAssemblyInput, UserModelInput};
 use super::{
     CoreBackedSessionService, GatewayEntryContext, InMemorySessionStore, ResolvedSessionRuntime,
     SessionControlPlane, SessionOpenRequest, SessionRecord, SessionRuntimeBindings,
@@ -66,10 +68,6 @@ pub(crate) fn remember_configured_credential(key: String) {
 
 impl ControlledModelProfile {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.provider.trim().is_empty() && !self.model.trim().is_empty(),
-            "profile provider and model are required"
-        );
         match (&self.api_key_env, &self.api_key_file) {
             (Some(name), None) if !name.is_empty() && !name.contains(['=', '\0']) => (),
             (None, Some(path)) if path.is_absolute() => (),
@@ -77,6 +75,14 @@ impl ControlledModelProfile {
                 "profile requires one credential environment variable or absolute file reference"
             ),
         }
+        self.validate_settings()
+    }
+
+    fn validate_settings(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.provider.trim().is_empty() && !self.model.trim().is_empty(),
+            "profile provider and model are required"
+        );
         self.validate_limits()?;
         let options = self.reasoning_options();
         anyhow::ensure!(
@@ -114,43 +120,115 @@ impl ControlledModelProfile {
         Ok(key)
     }
 
-    pub async fn remember_credential(&self) {
-        let _ = self.read_credential().await;
-    }
-
     async fn resolve(
         &self,
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
     ) -> anyhow::Result<ResolvedModel> {
         self.validate_token_budget()?;
-        let key = self.read_credential().await?;
-        let (provider, _) = build_controlled_llm_provider(LlmAssemblyInput {
-            provider: self.provider.clone(),
-            model: self.model.clone(),
-            api_base: self.api_base.clone(),
-            api_key: Some(key),
-            api_key_env: None,
-            request_headers: Default::default(),
-            context_window_override: Some(self.context_window()),
-            agent_id: None,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("model configuration could not be resolved"))?;
+        let mut input = self.assembly_input(Default::default());
+        input.api_key = Some(self.read_credential().await?);
+        self.resolve_input(input, usage, limits).await
+    }
+
+    async fn resolve_input(
+        &self,
+        input: LlmAssemblyInput,
+        usage: Arc<Mutex<TurnUsage>>,
+        limits: ControlledLimits,
+    ) -> anyhow::Result<ResolvedModel> {
+        let (provider, _) = build_controlled_llm_provider(input).await?;
         self.validate_provider_limits(&provider)?;
+        Ok(self.wrap_provider(&provider, usage, limits, false))
+    }
+
+    fn wrap_provider(
+        &self,
+        provider: &LlmProviderWrapper,
+        usage: Arc<Mutex<TurnUsage>>,
+        limits: ControlledLimits,
+        user_model: bool,
+    ) -> ResolvedModel {
         let responses = provider.responses_state();
-        let metered = MeteredProvider {
+        let metered = Arc::new(MeteredProvider {
             inner: provider.inner(),
             usage,
+        });
+        let policy = limits.request_policy(self);
+        let provider = if user_model {
+            provider
+                .clone()
+                .with_inner(metered)
+                .with_default_request_transport(RequestPolicy {
+                    attempt_timeout: None,
+                    overall_timeout: None,
+                    // Core uses one repair attempt for ordinary model sessions.
+                    retry_count: 1,
+                    ..policy
+                })
+        } else {
+            LlmProviderWrapper::new(metered, None, None).with_request_policy(policy)
         };
-        let provider = LlmProviderWrapper::new(Arc::new(metered), None, None)
-            .with_request_policy(limits.request_policy(self));
-        Ok(ResolvedModel {
+        ResolvedModel {
             name: self.model.clone(),
             token_budget: self.token_budget(),
             provider: Arc::new(provider),
             responses,
-        })
+        }
+    }
+
+    pub fn user_input(&self, headers: RequestHeadersConfig) -> Result<UserModelInput, String> {
+        self.validate_limits()
+            .map_err(|_| "invalid user model config")?;
+        UserModelInput::prepare(self.assembly_input(headers))
+    }
+
+    fn assembly_input(&self, request_headers: RequestHeadersConfig) -> LlmAssemblyInput {
+        LlmAssemblyInput {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            api_base: self.api_base.clone(),
+            api_key: None,
+            api_key_env: self.api_key_env.clone(),
+            request_headers,
+            context_window_override: Some(self.context_window()),
+            agent_id: None,
+        }
+    }
+}
+
+pub struct ControlledModel<'a>(
+    pub &'a ControlledModelProfile,
+    pub Option<&'a UserModelInput>,
+);
+
+impl<'a> From<&'a ControlledModelProfile> for ControlledModel<'a> {
+    fn from(profile: &'a ControlledModelProfile) -> Self {
+        Self(profile, None)
+    }
+}
+
+impl ControlledModel<'_> {
+    pub async fn remember_credential(self) {
+        if self.1.is_none() {
+            let _ = self.0.read_credential().await;
+        }
+    }
+
+    async fn resolve(
+        self,
+        usage: Arc<Mutex<TurnUsage>>,
+        limits: ControlledLimits,
+    ) -> anyhow::Result<ResolvedModel> {
+        let Self(profile, input) = self;
+        match input {
+            Some(input) => {
+                profile.validate_token_budget()?;
+                let provider = input.create(profile.model.clone())?;
+                Ok(profile.wrap_provider(&provider, usage, limits, true))
+            }
+            None => profile.resolve(usage, limits).await,
+        }
     }
 }
 
@@ -444,10 +522,10 @@ impl ControlledSession {
         ClientBackend::normalize_workspace_root(cwd)
     }
 
-    pub async fn open(
+    pub async fn open<'a>(
         session_id: String,
         cwd: PathBuf,
-        profile: &ControlledModelProfile,
+        profile: impl Into<ControlledModel<'a>>,
         limits: ControlledLimits,
         role: ControlledRole,
         initial: PortableContext,
@@ -474,7 +552,7 @@ impl ControlledSession {
     pub async fn open_delegated(
         session_id: String,
         cwd: PathBuf,
-        profile: &ControlledModelProfile,
+        profile: ControlledModel<'_>,
         limits: ControlledLimits,
         delegation: DelegationConfig,
         capabilities: ClientOperationCapabilities,
@@ -505,10 +583,10 @@ impl ControlledSession {
         Ok(session)
     }
 
-    async fn open_bound(
+    async fn open_bound<'a>(
         session_id: String,
         cwd: PathBuf,
-        profile: &ControlledModelProfile,
+        profile: impl Into<ControlledModel<'a>>,
         limits: ControlledLimits,
         backend: Arc<dyn OperationBackend>,
         tools: Arc<dyn ToolRegistry>,
@@ -555,10 +633,10 @@ impl ControlledSession {
         backend_manager.bind_controlled(instance, backend).await
     }
 
-    async fn open_with_backend_manager(
+    async fn open_with_backend_manager<'a>(
         session_id: String,
         cwd: PathBuf,
-        profile: &ControlledModelProfile,
+        profile: impl Into<ControlledModel<'a>>,
         limits: ControlledLimits,
         backend_manager: Arc<BackendManager>,
         store: Arc<InMemorySessionStore>,
@@ -569,7 +647,7 @@ impl ControlledSession {
         let result = Self::assemble(
             session_id.clone(),
             cwd,
-            profile,
+            profile.into(),
             limits,
             backend_manager.clone(),
             store.clone(),
@@ -588,7 +666,7 @@ impl ControlledSession {
     async fn assemble(
         session_id: String,
         cwd: PathBuf,
-        profile: &ControlledModelProfile,
+        profile: ControlledModel<'_>,
         limits: ControlledLimits,
         backend_manager: Arc<BackendManager>,
         store: Arc<InMemorySessionStore>,
@@ -760,7 +838,7 @@ impl ControlledSession {
         self.resolver.role.max_turns
     }
 
-    pub async fn select_model(&self, profile: &ControlledModelProfile) -> anyhow::Result<()> {
+    pub async fn select_model(&self, profile: ControlledModel<'_>) -> anyhow::Result<()> {
         let model = profile.resolve(self.usage.clone(), self.limits).await?;
         let boundary = self.boundary().await?;
         if let (Some(state), Some(snapshot)) = (&model.responses, boundary.responses) {
