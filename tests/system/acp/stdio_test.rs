@@ -287,9 +287,13 @@ async fn user_models_use_home_or_explicit_config_and_reload_saved_credentials() 
             command.env_remove("ACP_TEST_KEY");
         }
         let mut agent = spawn(command);
-        agent
+        let initialized = agent
             .request(1, "initialize", json!({"protocolVersion":1}))
             .await;
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+            true
+        );
         let mut params = json!({"cwd":"/client","mcpServers":[]});
         let method =
             if attempt == 2 {
@@ -364,6 +368,10 @@ async fn missing_user_model_or_credentials_are_reported_when_opening() {
             .request(1, "initialize", json!({"protocolVersion":1}))
             .await;
         assert_eq!(initialized["result"]["protocolVersion"], 1);
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+            true
+        );
         let opened = agent
             .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
             .await;
@@ -527,6 +535,10 @@ async fn controlled_text_session_over_stdio() {
     assert_eq!(
         handshake["agentCapabilities"]["_meta"][PROFILE]["mode"],
         "controlled-text"
+    );
+    assert_eq!(
+        handshake["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+        true
     );
     assert_eq!(handshake["agentCapabilities"]["loadSession"], true);
     assert_eq!(

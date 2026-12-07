@@ -162,6 +162,7 @@ impl Server {
                 PROFILE_META,
                 json!({
                 "mode": mode, "version": 1, "turnToolPolicy": true,
+                "userModelConfig": true,
                 "elicitationForm": self.interaction_capable(),
                 "roleProfiles": self.config.roles.keys().collect::<Vec<_>>(),
                     "state": {"format": STATE_FORMAT, "version": STATE_VERSION,

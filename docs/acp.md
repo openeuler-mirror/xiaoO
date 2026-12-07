@@ -89,6 +89,10 @@ returned `protocolVersion: 1`. Agent capabilities advertise the
 `org.openeuler.xiaoo/acp` extension with version 1 and mode `controlled-text` or
 `controlled-coding`.
 
+`agentCapabilities._meta["org.openeuler.xiaoo/acp"].userModelConfig` is always
+`true`, indicating support for loading the user's xiaoO model configuration.
+Configuration and credential errors are reported when opening or importing a session.
+
 | Method | Behavior |
 | --- | --- |
 | `session/new` | Requires an absolute `cwd`. Supply either an empty `mcpServers` array or approved Streamable HTTP entries. Use `_meta["org.openeuler.xiaoo/acp"].modelProfile` to select an initial profile. |
