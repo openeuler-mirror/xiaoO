@@ -104,6 +104,16 @@ impl Fixture {
         capabilities: Value,
         configure: impl FnOnce(String) -> String,
     ) -> Self {
+        Self::with_config(capabilities, |_| {
+            configure(format!(
+                "default_model = \"mock\"\n[delegation]\npermission = \"{permission}\"\nexclusive_writer = true\n{}context_window = 65536\n{}",
+                profile("mock", "scripted", endpoint, "ACP_TEST_KEY"),
+                profile("other", "scripted", endpoint, "ACP_TEST_OTHER_KEY")
+            ))
+        }).await
+    }
+
+    async fn with_config(capabilities: Value, settings: impl FnOnce(&Path) -> String) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let host = root.path().join("workspace");
@@ -138,16 +148,10 @@ stdin = "none"
         }
         fs::write(host.join("sentinel.txt"), "host sentinel").unwrap();
         let config = root.path().join("acp.toml");
-        fs::write(
-            &config,
-            configure(format!(
-                "default_model = \"mock\"\n[delegation]\npermission = \"{permission}\"\nexclusive_writer = true\n{}context_window = 65536\n{}",
-                profile("mock", "scripted", endpoint, "ACP_TEST_KEY"),
-                profile("other", "scripted", endpoint, "ACP_TEST_OTHER_KEY")
-            )),
-        )
-        .unwrap();
-        let mut agent = spawn_agent(&config, &host, &home);
+        fs::write(&config, settings(&home)).unwrap();
+        let mut command = agent_command(&host, &home);
+        command.arg("--config").arg(&config);
+        let mut agent = spawn(command);
         let initialized = agent
             .request(
                 1,
@@ -263,6 +267,78 @@ stdin = "none"
 
 fn capabilities() -> Value {
     json!({"terminal": true, "fs": {"readTextFile": true, "writeTextFile": true}})
+}
+
+#[tokio::test]
+async fn policy_only_config_delegates_tools_with_the_user_model() {
+    let tools = &["bash"];
+    let (endpoint, model) = scripted_model(
+        tools,
+        vec![("bash", json!({"command":"printf delegated-marker"}), None)],
+        true,
+    )
+    .await;
+    let mut client = capabilities();
+    client["elicitation"] = json!({"form":{}});
+    let mut fixture = Fixture::with_config(client, |home| {
+        let config = home.join(".config/xiaoo/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            format!("[llm]\nprovider = 'openai'\nmodel = 'scripted'\ncontext_window = 32768\napi_base = '{endpoint}'\napi_key_env = 'ACP_TEST_KEY'"),
+        ).unwrap();
+        "default_role = 'client'\n[roles.client]\ntools = ['bash']\n[delegation]\npermission = 'preauthorized'\nallow_interaction = true".to_owned()
+    }).await;
+    let selected = fixture
+        .agent
+        .request(
+            3,
+            "session/set_config_option",
+            json!({
+                "sessionId":fixture.session,"configId":"interaction","value":"interactive"
+            }),
+        )
+        .await;
+    assert!(selected["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| {
+            option["id"] == "interaction" && option["currentValue"] == "interactive"
+        }));
+    fixture.prompt(4).await;
+    let mut terminal_created = false;
+    loop {
+        let message = fixture.agent.next().await;
+        let result = match message["method"].as_str() {
+            None => {
+                assert_eq!(message["id"], 4);
+                assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+                break;
+            }
+            Some("session/update") => continue,
+            Some("terminal/create") => {
+                assert!(message["params"]["args"]
+                    .to_string()
+                    .contains("printf delegated-marker"));
+                terminal_created = true;
+                json!({"terminalId":"client-terminal"})
+            }
+            Some("terminal/wait_for_exit") => json!({"exitCode":0}),
+            Some("terminal/output") => json!({"output":"delegated-marker","truncated":false}),
+            Some("terminal/release") => json!({}),
+            method => panic!("unexpected callback {method:?}"),
+        };
+        fixture.answer(&message, result).await;
+    }
+    assert!(terminal_created);
+    let state = portable_export(&mut fixture, 5).await;
+    assert_eq!(state["result"]["state"]["modelProfile"], "default");
+    assert!(state["result"]["state"]["messages"]
+        .to_string()
+        .contains("delegated-marker"));
+    fixture.close().await;
+    model.await.unwrap();
 }
 
 #[tokio::test]

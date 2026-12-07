@@ -103,12 +103,19 @@ async fn read_authenticated_request(
     header: &str,
     credential: &str,
 ) -> (String, Value) {
+    let (path, headers, body) = read_http_request(socket).await;
+    assert_eq!(headers.get(header).map(String::as_str), Some(credential));
+    (path, body)
+}
+
+async fn read_http_request(
+    socket: &mut TcpStream,
+) -> (String, std::collections::BTreeMap<String, String>, Value) {
     let mut reader = BufReader::new(socket);
     let mut request_line = String::new();
     reader.read_line(&mut request_line).await.unwrap();
     let path = request_line.split_whitespace().nth(1).unwrap().to_owned();
-    let mut size = None;
-    let mut authorization = None;
+    let mut headers = std::collections::BTreeMap::new();
     loop {
         let mut line = String::new();
         assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
@@ -116,18 +123,31 @@ async fn read_authenticated_request(
             break;
         }
         if let Some((name, value)) = line.trim().split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                size = Some(value.trim().parse::<usize>().unwrap());
-            }
-            if name.eq_ignore_ascii_case(header) {
-                authorization = Some(value.trim().to_string());
-            }
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    assert_eq!(authorization.as_deref(), Some(credential));
-    let mut body = vec![0; size.expect("HTTP request length")];
+    let length = headers
+        .get("content-length")
+        .map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).await.unwrap();
-    (path, serde_json::from_slice(&body).unwrap())
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (path, headers, body)
+}
+
+async fn reply_model_catalog(socket: &mut TcpStream, models: Value) {
+    let (path, _, body) = read_http_request(socket).await;
+    assert_eq!(path, "/v1/models");
+    assert!(body.is_null());
+    let body = json!({"data": models}).to_string();
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    ).as_bytes()).await.unwrap();
 }
 
 async fn receive_request(socket: &mut TcpStream) -> Value {
@@ -181,31 +201,320 @@ fn spawn_agent(config: &Path, cwd: &Path, home: &Path) -> Agent {
 }
 
 fn spawn_agent_with_streaming(config: &Path, cwd: &Path, home: &Path, streaming: bool) -> Agent {
+    let mut command = agent_command(cwd, home);
+    command
+        .arg("--config")
+        .arg(config)
+        .env("XIAOO_CONFIG", home.join("unexpected-default-config.toml"));
+    if !streaming {
+        command.env("XIAOO_NON_STREAMING", "1");
+    }
+    spawn(command)
+}
+
+fn agent_command(cwd: &Path, home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xiaoo"));
     command
-        .args(["acp", "--config"])
-        .arg(config)
+        .arg("acp")
         .current_dir(cwd)
         .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
-        .env("XIAOO_CONFIG", home.join("unexpected-default-config.toml"))
         .env("ACP_TEST_KEY", "isolated-test-token")
         .env("ACP_TEST_OTHER_KEY", "separate-fixture-credential")
         .env("ACP_TEST_NUMERIC_KEY", NUMERIC_TEST_BEARER.to_string())
+        .env("XIAOO_DISABLE_OPENROUTER_LOOKUP", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !streaming {
-        command.env("XIAOO_NON_STREAMING", "1");
-    }
+    command
+}
+
+fn spawn(mut command: Command) -> Agent {
     let mut child = command.spawn().unwrap();
     Agent {
         input: child.stdin.take().unwrap(),
         output: BufReader::new(child.stdout.take().unwrap()),
         child,
     }
+}
+
+#[tokio::test]
+async fn user_models_use_home_or_explicit_config_and_reload_saved_credentials() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let default = home.join(".config/xiaoo/config.toml");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    let policy = home.join("policy.toml");
+    fs::write(
+        &policy,
+        "default_role = 'test'\n[roles.test]\nsystem_prompt = 'Policy prompt.'",
+    )
+    .unwrap();
+    let explicit = home.join("user.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let model_config = |model| {
+        format!(
+        "provider = 'openai-compatible'\nmodel = '{model}'\napi_base = '{endpoint}'\napi_key_env = 'ACP_TEST_KEY'\n"
+    )
+    };
+    fs::write(
+        &default,
+        format!(
+            "[llm]\nreasoning_effort = 'off'\nmax_tokens = 128000\n{}",
+            model_config("home")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &explicit,
+        format!(
+            "[llm]\nreasoning_effort = 'off'\ncontext_window = 140000\nmax_tokens = 128000\n[[llm.models]]\n{}[[llm.models]]\n{}",
+            model_config("first"),
+            model_config("second")
+        ),
+    )
+    .unwrap();
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        reply_model_catalog(
+            &mut socket,
+            json!([{"id": "home", "context_length": 140000}]),
+        )
+        .await;
+        drop(socket);
+        for model in ["home", "first", "first"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert_eq!(request["model"], model);
+            assert!(request.get("reasoning_effort").is_none());
+            assert_eq!(request["max_tokens"], 128000);
+            if model == "first" {
+                assert!(request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Policy prompt."));
+            }
+            reply(&mut socket, model, "ready", None).await;
+        }
+    });
+    let mut state = Value::Null;
+    for attempt in 0..3 {
+        let mut command = agent_command(home, home);
+        if attempt > 0 {
+            command
+                .args(["--config"])
+                .arg(&policy)
+                .env("XIAOO_CONFIG", &explicit);
+        }
+        if attempt == 2 {
+            command.env_remove("ACP_TEST_KEY");
+        }
+        let mut agent = spawn(command);
+        let initialized = agent
+            .request(1, "initialize", json!({"protocolVersion":1}))
+            .await;
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+            true
+        );
+        let mut params = json!({"cwd":"/client","mcpServers":[]});
+        let method =
+            if attempt == 2 {
+                let mut legacy = state.clone();
+                legacy["modelProfile"] = json!("active");
+                let rejected = agent.request(5, "_org.openeuler.xiaoo/session/import", json!({
+                "cwd":"/client", "mcpServers":[], "state":legacy, "modelProfile":"default"
+            })).await;
+                assert_eq!(rejected["error"]["message"], "unknown saved model profile");
+                params["state"] = state.clone();
+                "_org.openeuler.xiaoo/session/import"
+            } else {
+                "session/new"
+            };
+        let opened = agent.request(2, method, params).await;
+        let id = opened["result"]["sessionId"]
+            .as_str()
+            .expect("session opened");
+        let response = agent
+            .request(
+                3,
+                "session/prompt",
+                json!({
+                    "sessionId":id,"prompt":[{"type":"text","text":"reply"}]
+                }),
+            )
+            .await;
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        let saved = agent
+            .request(
+                4,
+                "_org.openeuler.xiaoo/session/export",
+                json!({"sessionId":id}),
+            )
+            .await;
+        assert_eq!(saved["result"]["state"]["modelProfile"], "default");
+        state = saved["result"]["state"].clone();
+        drop(agent.input);
+        assert!(agent.child.wait().await.unwrap().success());
+    }
+    assert!(explicit.with_file_name("llm_secrets.json").is_file());
+    provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn user_model_uses_the_tui_window_fallback_when_the_catalog_has_no_match() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = home.path().join("user.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[llm]\nprovider = 'openai-compatible'\nmodel = 'fixture'\nmax_tokens = 128000\napi_base = 'http://{}/v1'\napi_key_env = 'ACP_TEST_KEY'",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let catalog = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        reply_model_catalog(&mut socket, json!([])).await;
+    });
+    let mut command = agent_command(home.path(), home.path());
+    command.env("XIAOO_CONFIG", config);
+    let mut agent = spawn(command);
+    let initialized = agent
+        .request(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    let opened = agent
+        .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+        .await;
+    assert!(opened["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("max_tokens 128000 is too large relative to the context window 128000"));
+    catalog.await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_user_model_or_credentials_are_reported_when_opening() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("user.toml");
+    for (contents, reason) in [
+        (None, "user model config not found"),
+        (Some("[llm]"), "user model is not configured"),
+        (
+            Some("[llm]\nprovider = 'openai'\nmodel = 'fixture'\napi_key_env = 'ACP_MISSING_KEY'"),
+            "model API credential unavailable",
+        ),
+        (
+            Some("[llm]\nprovider = 'openai'\nmodel = 'fixture'"),
+            "model API credential unavailable",
+        ),
+        (
+            Some("[llm]\nprovider = 'openai'\nmodel = 'fixture'\napi_key_env = 'ACP_TEST_KEY'\n[llm.request_header_env]\nx-api-key = 'ACP_MISSING_HEADER'"),
+            "environment variable ACP_MISSING_HEADER for custom request header x-api-key is not set",
+        ),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let mut command = agent_command(root.path(), root.path());
+        command.env("XIAOO_CONFIG", &path);
+        let mut agent = spawn(command);
+        let initialized = agent
+            .request(1, "initialize", json!({"protocolVersion":1}))
+            .await;
+        assert_eq!(initialized["result"]["protocolVersion"], 1);
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+            true
+        );
+        let opened = agent
+            .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+            .await;
+        assert_eq!(opened["error"], json!({"code":-32000,"message":reason}));
+    }
+}
+
+#[tokio::test]
+async fn user_model_exports_protect_wire_credentials_but_allow_routing_values() {
+    let root = tempfile::tempdir().unwrap();
+    let user_config = root.path().join("config.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(&user_config, format!(
+        "[llm]\nprovider = 'openai-compatible'\nmodel = 'fixture'\ncontext_window = 32768\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'\n[llm.request_header_env]\nx-api-key = 'ACP_AUTH_HEADER'\nX-Gateway-Auth = 'ACP_GATEWAY_AUTH'\nx-engine-task-type = 'ACP_ROUTE_HEADER'",
+        listener.local_addr().unwrap()
+    )).unwrap();
+    let model = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, headers, request) = read_http_request(&mut socket).await;
+            assert_eq!(headers["authorization"], "Bearer isolated-test-token");
+            assert_eq!(headers["x-api-key"], "custom-test-secret");
+            assert_eq!(headers["x-gateway-auth"], "gateway-test-secret");
+            assert_eq!(headers["x-engine-task-type"], "review");
+            assert_eq!(request["model"], "fixture");
+            reply(&mut socket, "fixture", "ready", None).await;
+        }
+    });
+    let mut command = agent_command(root.path(), root.path());
+    command
+        .env("XIAOO_CONFIG", user_config)
+        .env("ACP_TEST_KEY", " isolated-test-token\n")
+        .env("ACP_AUTH_HEADER", "custom-test-secret")
+        .env("ACP_GATEWAY_AUTH", "gateway-test-secret")
+        .env("ACP_ROUTE_HEADER", "review");
+    let mut agent = spawn(command);
+    agent
+        .request(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    for (input, is_credential) in [
+        ("review", false),
+        ("isolated-test-token", true),
+        ("custom-test-secret", true),
+        ("gateway-test-secret", true),
+    ] {
+        let opened = agent
+            .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+            .await;
+        let id = opened["result"]["sessionId"]
+            .as_str()
+            .expect("session opened");
+        let prompted = agent
+            .request(
+                3,
+                "session/prompt",
+                json!({
+                    "sessionId":id, "prompt":[{"type":"text", "text":input}]
+                }),
+            )
+            .await;
+        assert_eq!(prompted["result"]["stopReason"], "end_turn");
+        let exported = agent
+            .request(
+                4,
+                "_org.openeuler.xiaoo/session/export",
+                json!({"sessionId":id}),
+            )
+            .await;
+        if is_credential {
+            assert_eq!(
+                exported["error"]["message"],
+                "conversation contains a configured credential"
+            );
+            assert!(!exported.to_string().contains(input));
+        } else {
+            assert_eq!(
+                exported["result"]["state"]["messages"][0]["blocks"][0]["text"],
+                "review"
+            );
+        }
+    }
+    model.await.unwrap();
 }
 
 #[tokio::test]
@@ -287,6 +596,10 @@ async fn controlled_text_session_over_stdio() {
     assert_eq!(
         handshake["agentCapabilities"]["_meta"][PROFILE]["mode"],
         "controlled-text"
+    );
+    assert_eq!(
+        handshake["agentCapabilities"]["_meta"][PROFILE]["userModelConfig"],
+        true
     );
     assert_eq!(handshake["agentCapabilities"]["loadSession"], true);
     assert_eq!(
@@ -501,7 +814,11 @@ async fn start_configured_fixture(
 ) -> (Agent, String) {
     let config = root.join("acp.toml");
     std::fs::write(&config, format!("default_model = \"test\"\n{settings}")).unwrap();
-    let mut agent = spawn_agent_with_streaming(&config, root, root, streaming);
+    let agent = spawn_agent_with_streaming(&config, root, root, streaming);
+    open_text_fixture(agent).await
+}
+
+async fn open_text_fixture(mut agent: Agent) -> (Agent, String) {
     assert_eq!(
         agent
             .request(1, "initialize", json!({"protocolVersion": 1}))
@@ -587,7 +904,30 @@ async fn close_cancels_in_flight_compaction_before_releasing_session() {
 async fn stream_failure_reports_the_published_boundary() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut agent, session) = start_text_fixture(&listener, root.path()).await;
+    let (agent, session) = start_text_fixture(&listener, root.path()).await;
+    assert_stream_failure_does_not_retry(agent, session, listener).await;
+}
+
+#[tokio::test]
+async fn user_model_stream_does_not_retry_after_publishing_output() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = root.path().join("config.toml");
+    std::fs::write(&config, format!(
+        "[llm]\nprovider = 'openai-compatible'\nmodel = 'test-model'\ncontext_window = 32768\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'",
+        listener.local_addr().unwrap(),
+    )).unwrap();
+    let mut command = agent_command(root.path(), root.path());
+    command.env("XIAOO_CONFIG", config);
+    let (agent, session) = open_text_fixture(spawn(command)).await;
+    assert_stream_failure_does_not_retry(agent, session, listener).await;
+}
+
+async fn assert_stream_failure_does_not_retry(
+    mut agent: Agent,
+    session: String,
+    listener: TcpListener,
+) {
     let (fail_first, wait_for_publication) = oneshot::channel();
     let prefix = "the first reply has already been published";
     let provider = tokio::spawn(async move {
@@ -620,7 +960,11 @@ async fn stream_failure_reports_the_published_boundary() {
     assert_eq!(update["params"]["update"]["content"]["text"], prefix);
     fail_first.send(()).unwrap();
 
-    let (response, remaining_text) = agent.response(3).await;
+    let listener = provider.await.unwrap();
+    let (response, remaining_text) = tokio::select! {
+        response = agent.response(3) => response,
+        retry = listener.accept() => panic!("unexpected model request after publication: {}", retry.is_ok()),
+    };
     assert_eq!(
         response["error"]["message"],
         format!(
@@ -630,7 +974,6 @@ async fn stream_failure_reports_the_published_boundary() {
         "{response}"
     );
     assert!(remaining_text.is_empty());
-    let listener = provider.await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(300), listener.accept())
             .await

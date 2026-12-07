@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -389,24 +390,8 @@ pub(crate) async fn build_runtime_config_from_inputs(
         .request_headers
         .validate_for_provider(&inputs.agent_config.llm.provider)
         .map_err(|error| error.to_string())?;
-    let total_budget = resolve_window_for_turn(&inputs.agent_config)
-        .await
-        .ok_or_else(|| {
-            unresolved_window_error(
-                &inputs.agent_config.llm.provider,
-                &inputs.agent_config.llm.model,
-                &inputs.config_path,
-            )
-        })?;
-    evaluate_max_tokens_against_window(
-        total_budget,
-        inputs.agent_config.llm.max_tokens,
-        &inputs.agent_config.llm.model,
-        &inputs.config_path,
-    )?;
-    let reserved_for_output = usize::try_from(inputs.agent_config.llm.max_tokens)
-        .map_err(|_| "invalid TUI runtime state: invalid [llm].max_tokens".to_string())?;
-    let reserved_for_system = system_reserve(total_budget);
+    let token_budget =
+        resolve_model_token_budget(&inputs.agent_config, &inputs.config_path, None).await?;
 
     let runtime_config = HostedSessionRuntimeConfig {
         descriptor: SessionRuntimeDescriptor {
@@ -423,12 +408,7 @@ pub(crate) async fn build_runtime_config_from_inputs(
                 redact_secrets_display: inputs.agent_config.tui.redact_secrets_display,
                 ..Default::default()
             },
-            token_budget: TokenBudgetConfig {
-                total_budget,
-                reserved_for_output,
-                reserved_for_system,
-                hard_limit_ratio: 1.0,
-            },
+            token_budget,
             workspace_root: inputs.workspace.clone(),
             max_turns: role_config.and_then(|role| role.max_turns),
             subagent_roles: inputs
@@ -497,6 +477,29 @@ pub(crate) async fn build_runtime_config_from_inputs(
     };
 
     Ok(runtime_config)
+}
+
+pub(crate) async fn resolve_model_token_budget(
+    config: &Config,
+    config_path: &Path,
+    context_window: Option<usize>,
+) -> Result<TokenBudgetConfig, String> {
+    let llm = &config.llm;
+    let total_budget = match context_window {
+        Some(window) => window,
+        None => resolve_window_for_turn(config)
+            .await
+            .ok_or_else(|| unresolved_window_error(&llm.provider, &llm.model, config_path))?,
+    };
+    evaluate_max_tokens_against_window(total_budget, llm.max_tokens, &llm.model, config_path)?;
+    let reserved_for_output = usize::try_from(llm.max_tokens)
+        .map_err(|_| "invalid TUI runtime state: invalid [llm].max_tokens".to_string())?;
+    Ok(TokenBudgetConfig {
+        total_budget,
+        reserved_for_output,
+        reserved_for_system: system_reserve(total_budget),
+        hard_limit_ratio: 1.0,
+    })
 }
 
 /// Resolve the turn's context window: dynamic probing bounded by

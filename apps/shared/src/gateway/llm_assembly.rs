@@ -20,10 +20,12 @@ use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
+use llm_client::factory::PreparedProvider;
 use llm_client::{
     create_llm_provider_from_resolved, create_model_catalog, resolve_provider_profile, ChatMessage,
     ContentBlock, LlmProviderWrapper, LlmRequest, MessageRole, ReasoningEffort, ToolChoice,
 };
+use llm_client::{LlmError, ResolveError, ResolvedConfig};
 use serde::Serialize;
 use xiaoo_api::chat::AgentId;
 use xiaoo_api::llm::{
@@ -142,22 +144,52 @@ pub(crate) async fn build_controlled_llm_provider(
     assemble_provider(input, true).await
 }
 
-async fn assemble_provider(
-    input: LlmAssemblyInput,
-    controlled: bool,
-) -> Result<(Arc<LlmProviderWrapper>, u32), LlmAssemblyError> {
-    let api_key = resolve_api_key(&input)?;
+pub struct UserModelInput(PreparedProvider);
 
+impl UserModelInput {
+    pub(super) fn prepare(input: LlmAssemblyInput) -> Result<Self, String> {
+        let api_key = resolve_api_key(&input).map_err(|_| "model API credential unavailable")?;
+        let resolved = resolve_provider_config(&input, api_key).map_err(|error| match error {
+            ResolveError::MissingApiKey => "model API credential unavailable",
+            _ => "invalid user model config",
+        })?;
+        let prepared = PreparedProvider::new(resolved).map_err(|error| match error {
+            LlmError::ConfigError(reason) => reason,
+            _ => "invalid user model request headers".into(),
+        })?;
+        for credential in prepared.credentials() {
+            super::controlled_session::remember_configured_credential(credential.to_owned());
+        }
+        Ok(Self(prepared))
+    }
+
+    pub(super) fn create(&self, model: String) -> Result<LlmProviderWrapper, LlmError> {
+        self.0.create(model)
+    }
+}
+
+fn resolve_provider_config(
+    input: &LlmAssemblyInput,
+    api_key: Option<String>,
+) -> Result<ResolvedConfig, ResolveError> {
     let mut resolved = resolve_config(ResolveInput {
         provider: Some(input.provider.clone()),
         protocol: None,
         api_key,
         api_key_env: None,
         base_url: input.api_base.clone(),
-    })
-    .map_err(|e| LlmAssemblyError::Resolve(e.to_string()))?;
+    })?;
+    resolved.request_headers = input.request_headers.clone();
+    Ok(resolved)
+}
 
-    resolved.request_headers = input.request_headers;
+async fn assemble_provider(
+    input: LlmAssemblyInput,
+    controlled: bool,
+) -> Result<(Arc<LlmProviderWrapper>, u32), LlmAssemblyError> {
+    let api_key = resolve_api_key(&input)?;
+    let resolved = resolve_provider_config(&input, api_key)
+        .map_err(|error| LlmAssemblyError::Resolve(error.to_string()))?;
 
     let agent_id = input.agent_id.as_ref().map(|id| id.0.clone());
     let created = if controlled {

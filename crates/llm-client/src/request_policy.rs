@@ -164,13 +164,24 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, LlmError>>,
 {
+    run_stream_with_retry_guard(call, || true).await
+}
+
+pub(crate) async fn run_stream_with_retry_guard<T, F, Fut>(
+    call: F,
+    can_retry: impl Fn() -> bool,
+) -> Result<T, LlmError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, LlmError>>,
+{
     run_with_budget(
         call,
         None,
         None,
         MAX_STREAM_RETRIES,
         MAX_STREAM_RATE_LIMIT_RETRIES,
-        || true,
+        can_retry,
     )
     .await
 }

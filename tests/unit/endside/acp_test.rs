@@ -14,6 +14,16 @@ models.test.api_key_env = "ACP_TEST_KEY"
 }
 
 #[test]
+fn launcher_model_still_rejects_unsupported_reasoning() {
+    let error = load_config(
+        "models.test.default_reasoning = 'off'\nmodels.test.reasoning_efforts = ['off']",
+    )
+    .err()
+    .expect("unsupported launcher model reasoning option");
+    assert_eq!(error.to_string(), "invalid model reasoning options");
+}
+
+#[test]
 fn zero_workload_limits_are_rejected() {
     for field in [
         "models.test.max_tokens",

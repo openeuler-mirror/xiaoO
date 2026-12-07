@@ -162,6 +162,7 @@ impl Server {
                 PROFILE_META,
                 json!({
                 "mode": mode, "version": 1, "turnToolPolicy": true,
+                "userModelConfig": true,
                 "elicitationForm": self.interaction_capable(),
                 "roleProfiles": self.config.roles.keys().collect::<Vec<_>>(),
                     "state": {"format": STATE_FORMAT, "version": STATE_VERSION,
@@ -282,6 +283,9 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
+        if let Some(reason) = &self.config.model_error {
+            return Err(Error::new(-32000, reason));
+        }
         let cwd = validate_workspace(&request.cwd, &request.additional_directories)?;
         let mcp = self.mcp_bindings(&request.mcp_servers)?;
 
@@ -310,6 +314,9 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<acp::NewSessionResponse, Error> {
         self.require_initialize()?;
+        if let Some(reason) = &self.config.model_error {
+            return Err(Error::new(-32000, reason));
+        }
         let cwd = validate_workspace(&request.cwd, &[])?;
         let state = Conversation::decode(&request.state)
             .map_err(|_| invalid("invalid or unsupported portable state"))?;
@@ -323,7 +330,7 @@ impl Server {
             .as_deref()
             .unwrap_or(&state.model_profile);
         if profile != state.model_profile {
-            saved_profile.remember_credential().await;
+            self.config.model(saved_profile).remember_credential().await;
         }
         let context = PortableContext {
             messages: state.messages,
@@ -365,7 +372,8 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
-        configured
+        let model = self.config.model(configured);
+        model
             .validate_token_budget()
             .map_err(|error| invalid(&format!("model profile {profile:?}: {error}")))?;
         let role_profile = role_profile.or(self.config.default_role.as_deref());
@@ -382,7 +390,7 @@ impl Server {
         let session_id = acp::SessionId::new(id.clone());
         if !mcp_bindings.is_empty() {
             for profile in self.config.models.values() {
-                profile.remember_credential().await;
+                self.config.model(profile).remember_credential().await;
             }
         }
         let mcp = ControlledMcpSet::connect(
@@ -411,7 +419,7 @@ impl Server {
                 ControlledSession::open_delegated(
                     id,
                     cwd.clone(),
-                    configured,
+                    model,
                     self.config.limits,
                     self.config.delegation,
                     capabilities,
@@ -425,15 +433,8 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(
-                    id,
-                    cwd.clone(),
-                    configured,
-                    self.config.limits,
-                    role,
-                    context,
-                )
-                .await,
+                ControlledSession::open(id, cwd.clone(), model, self.config.limits, role, context)
+                    .await,
                 None,
             )
         };
@@ -616,12 +617,13 @@ impl Server {
                     .models
                     .get(&value)
                     .ok_or_else(|| invalid("unknown model profile"))?;
-                configured
+                let model = self.config.model(configured);
+                model
                     .validate_token_budget()
                     .map_err(|error| invalid(&format!("model profile {value:?}: {error}")))?;
                 session
                     .runtime
-                    .select_model(configured)
+                    .select_model(model)
                     .await
                     .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
                 if state.profile != value {

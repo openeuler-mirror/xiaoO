@@ -36,6 +36,7 @@ pub struct LlmProviderWrapper {
     completion_cancel: Option<CancellationToken>,
     responses: Option<crate::providers::responses::ResponsesState>,
     request_policy: Option<RequestPolicy>,
+    use_default_request_transport: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +84,7 @@ impl LlmProviderWrapper {
             completion_cancel: None,
             responses: None,
             request_policy: None,
+            use_default_request_transport: false,
         }
     }
 
@@ -123,6 +125,7 @@ impl LlmProviderWrapper {
             completion_cancel: self.completion_cancel.clone(),
             responses: self.responses.clone(),
             request_policy: self.request_policy,
+            use_default_request_transport: self.use_default_request_transport,
         }
     }
 
@@ -137,11 +140,29 @@ impl LlmProviderWrapper {
 
     pub fn with_request_policy(mut self, policy: RequestPolicy) -> Self {
         self.request_policy = Some(policy);
+        self.use_default_request_transport = false;
+        self
+    }
+
+    /// Keep output limits and use the standard model transport deadlines and retries.
+    pub fn with_default_request_transport(mut self, policy: RequestPolicy) -> Self {
+        self.request_policy = Some(policy);
+        self.use_default_request_transport = true;
         self
     }
 
     pub fn request_policy(&self) -> Option<RequestPolicy> {
         self.request_policy
+    }
+
+    fn transport_policy(&self) -> Option<RequestPolicy> {
+        self.request_policy
+            .filter(|_| !self.use_default_request_transport)
+    }
+
+    pub fn repair_retries(&self) -> u32 {
+        self.transport_policy()
+            .map_or(1, |policy| policy.retry_count)
     }
 
     /// Apply a per-completion ceiling after request hooks and before transport retries.
@@ -192,6 +213,12 @@ impl LlmProviderWrapper {
     /// see [`crate::rate_limit`].
     pub fn inner(&self) -> Arc<dyn LlmProvider> {
         self.inner.clone()
+    }
+
+    /// Replace the inner provider while retaining this wrapper's configuration.
+    pub fn with_inner(mut self, inner: Arc<dyn LlmProvider>) -> Self {
+        self.inner = inner;
+        self
     }
 
     fn redact_trace_fields(&self, mut fields: serde_json::Value) -> serde_json::Value {
@@ -677,7 +704,7 @@ impl LlmProviderWrapper {
         budget: RetryBudget,
     ) -> Result<LlmResponse, LlmError> {
         match budget {
-            RetryBudget::Foreground => match self.request_policy {
+            RetryBudget::Foreground => match self.transport_policy() {
                 Some(policy) => {
                     crate::request_policy::run_with_budget(
                         |_| self.inner.complete(request),
@@ -714,7 +741,7 @@ impl LlmProviderWrapper {
             }
             self.inner.complete_stream(request, on_chunk)
         };
-        match self.request_policy {
+        match self.transport_policy() {
             Some(policy) => {
                 crate::request_policy::run_with_budget(
                     call,
@@ -725,6 +752,9 @@ impl LlmProviderWrapper {
                     can_retry,
                 )
                 .await
+            }
+            None if self.use_default_request_transport => {
+                crate::request_policy::run_stream_with_retry_guard(call, can_retry).await
             }
             None => crate::request_policy::run_stream(call).await,
         }

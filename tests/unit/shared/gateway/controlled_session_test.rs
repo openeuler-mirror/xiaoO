@@ -92,14 +92,16 @@ async fn controlled_open_requires_a_bound_backend() {
 struct TimesOutThenReplies {
     attempts: std::sync::atomic::AtomicUsize,
     pending_attempts: usize,
+    max_tokens: Mutex<Vec<Option<usize>>>,
     capabilities: ProviderCapabilities,
 }
 
 #[async_trait]
 impl LlmProvider for TimesOutThenReplies {
-    async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
         use agent_types::llm::{AssistantMessage, StopReason, Usage};
 
+        self.max_tokens.lock().unwrap().push(request.max_tokens);
         if self
             .attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -144,6 +146,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
     let provider = Arc::new(TimesOutThenReplies {
         attempts: Default::default(),
         pending_attempts: 1,
+        max_tokens: Default::default(),
         capabilities: ProviderCapabilities {
             supports_streaming: false,
             supports_tool_calls: false,
@@ -190,6 +193,7 @@ async fn controlled_non_streaming_deadlines_are_optional() {
         let provider = Arc::new(TimesOutThenReplies {
             attempts: Default::default(),
             pending_attempts: usize::MAX,
+            max_tokens: Default::default(),
             capabilities: ProviderCapabilities {
                 supports_streaming: false,
                 supports_tool_calls: false,
@@ -412,6 +416,114 @@ async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> Cont
     report
 }
 
+#[tokio::test(start_paused = true)]
+async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = temp.path().join("key");
+    std::fs::write(&key, "legacy-test-key").unwrap();
+    let profile = ControlledModelProfile {
+        provider: "ollama".into(),
+        model: "fixture".into(),
+        api_base: None,
+        api_key_env: None,
+        api_key_file: Some(key),
+        context_window: None,
+        max_tokens: Some(4096),
+        reserved_for_output: Some(4096),
+        default_reasoning: ReasoningEffort::Default,
+        reasoning_efforts: None,
+    };
+    let input = profile.user_input(Default::default()).unwrap();
+    let budget = TokenBudgetConfig {
+        total_budget: 140_000,
+        reserved_for_output: 4096,
+        reserved_for_system: 2048,
+        hard_limit_ratio: 1.0,
+    };
+    let limits = ControlledLimits {
+        retry_count: 0,
+        llm_attempt_timeout_ms: Some(123),
+        summary_llm_max_tokens: Some(320),
+        ..Default::default()
+    };
+    let usage = Arc::new(Mutex::new(TurnUsage::default()));
+    let user = ControlledModel(&profile, Some((&input, &budget)))
+        .resolve(usage.clone(), limits)
+        .await
+        .unwrap();
+    assert_eq!(user.token_budget, budget);
+    assert_eq!(user.provider.repair_retries(), 1);
+    let user_policy = user.provider.request_policy().unwrap();
+    assert_eq!(user_policy.max_tokens, Some(4096));
+    assert_eq!(user_policy.background_max_tokens, Some(320));
+    let stub = Arc::new(TimesOutThenReplies {
+        attempts: Default::default(),
+        pending_attempts: 1,
+        max_tokens: Default::default(),
+        capabilities: user.provider.capabilities().clone(),
+    });
+    let provider = user.provider.as_ref().clone().with_inner(stub.clone());
+    let request = LlmRequest {
+        messages: vec![],
+        tools: vec![],
+        tool_choice: Default::default(),
+        max_tokens: Some(4096),
+        temperature: None,
+        response_format: Default::default(),
+        reasoning_effort: Default::default(),
+    };
+    let started = tokio::time::Instant::now();
+    provider.complete(&request).await.unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_secs(180));
+    provider
+        .complete_with_budget(&request, llm_client::RetryBudget::Background)
+        .await
+        .unwrap();
+    assert_eq!(
+        *stub.max_tokens.lock().unwrap(),
+        vec![Some(4096), Some(4096), Some(320)]
+    );
+    let legacy = profile.resolve(usage, limits).await.unwrap();
+    assert_eq!(legacy.provider.repair_retries(), 0);
+    let policy = legacy.provider.request_policy().unwrap();
+    assert_eq!(policy.retry_count, 0);
+    assert_eq!(policy.attempt_timeout.unwrap().as_millis(), 123);
+    assert_eq!(policy.max_tokens, Some(4096));
+    assert_eq!(policy.background_max_tokens, Some(320));
+}
+
+#[tokio::test]
+async fn user_model_checks_provider_output_limits_before_opening() {
+    let profile = ControlledModelProfile {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4".into(),
+        api_base: None,
+        api_key_env: None,
+        api_key_file: None,
+        context_window: Some(200_000),
+        max_tokens: Some(1024),
+        reserved_for_output: Some(1024),
+        default_reasoning: ReasoningEffort::High,
+        reasoning_efforts: Some(vec![ReasoningEffort::High]),
+    };
+    let mut assembly = profile.assembly_input(Default::default());
+    assembly.api_key = Some("test-provider-key".into());
+    let input = UserModelInput::prepare(assembly).unwrap();
+    let budget = profile.token_budget();
+    let error = ControlledModel(&profile, Some((&input, &budget)))
+        .resolve(
+            Arc::new(Mutex::new(TurnUsage::default())),
+            ControlledLimits::default(),
+        )
+        .await
+        .err()
+        .expect("incompatible Anthropic output limit");
+    assert_eq!(
+        error.to_string(),
+        "configuration error: Anthropic reasoning effort requires at least 2048 output tokens, got 1024"
+    );
+}
+
 #[tokio::test]
 async fn dropping_prompt_restores_session_tools() {
     use agent_contracts::tool::ToolRegistryBuilder;
@@ -482,6 +594,7 @@ async fn dropping_prompt_restores_session_tools() {
         Arc::new(TimesOutThenReplies {
             attempts: Default::default(),
             pending_attempts: 1,
+            max_tokens: Default::default(),
             capabilities: ProviderCapabilities {
                 supports_streaming: true,
                 supports_tool_calls: false,

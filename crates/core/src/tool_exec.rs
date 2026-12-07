@@ -119,11 +119,7 @@ async fn process_llm_tool_calls(
     let (mut valid_calls, mut invalid_calls) = normalized_tool_calls(ctx);
     // Normalization has already supplied missing IDs, so a single invalid call
     // can always receive a paired error result.
-    let retries = ctx
-        .snapshot
-        .llm_provider
-        .request_policy()
-        .map_or(1, |p| p.retry_count);
+    let retries = ctx.snapshot.llm_provider.repair_retries();
     for _ in 0..retries {
         if !valid_calls.is_empty() || invalid_calls.len() != 1 {
             break;
