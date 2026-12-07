@@ -160,6 +160,11 @@ impl LlmProviderWrapper {
             .filter(|_| !self.use_default_request_transport)
     }
 
+    pub fn repair_retries(&self) -> u32 {
+        self.transport_policy()
+            .map_or(1, |policy| policy.retry_count)
+    }
+
     /// Apply a per-completion ceiling after request hooks and before transport retries.
     pub fn with_max_output_tokens(
         mut self,

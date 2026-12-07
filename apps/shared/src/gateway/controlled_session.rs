@@ -24,9 +24,7 @@ use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
-use llm_client::{
-    LlmProviderWrapper, RequestHeadersConfig, RequestPolicy, ResponsesContinuation, ResponsesState,
-};
+use llm_client::{LlmProviderWrapper, RequestHeadersConfig, ResponsesContinuation, ResponsesState};
 use operation_backend::ClientBackend;
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -139,7 +137,7 @@ impl ControlledModelProfile {
     ) -> anyhow::Result<ResolvedModel> {
         let (provider, _) = build_controlled_llm_provider(input).await?;
         self.validate_provider_limits(&provider)?;
-        Ok(self.wrap_provider(&provider, usage, limits, false))
+        Ok(self.wrap_provider(&provider, usage, limits, None))
     }
 
     fn wrap_provider(
@@ -147,7 +145,7 @@ impl ControlledModelProfile {
         provider: &LlmProviderWrapper,
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
-        user_model: bool,
+        user_budget: Option<&TokenBudgetConfig>,
     ) -> ResolvedModel {
         let responses = provider.responses_state();
         let metered = Arc::new(MeteredProvider {
@@ -155,23 +153,17 @@ impl ControlledModelProfile {
             usage,
         });
         let policy = limits.request_policy(self);
-        let provider = if user_model {
+        let provider = if user_budget.is_some() {
             provider
                 .clone()
                 .with_inner(metered)
-                .with_default_request_transport(RequestPolicy {
-                    attempt_timeout: None,
-                    overall_timeout: None,
-                    // Core uses one repair attempt for ordinary model sessions.
-                    retry_count: 1,
-                    ..policy
-                })
+                .with_default_request_transport(policy)
         } else {
             LlmProviderWrapper::new(metered, None, None).with_request_policy(policy)
         };
         ResolvedModel {
             name: self.model.clone(),
-            token_budget: self.token_budget(),
+            token_budget: user_budget.cloned().unwrap_or_else(|| self.token_budget()),
             provider: Arc::new(provider),
             responses,
         }
@@ -199,7 +191,7 @@ impl ControlledModelProfile {
 
 pub struct ControlledModel<'a>(
     pub &'a ControlledModelProfile,
-    pub Option<&'a UserModelInput>,
+    pub Option<(&'a UserModelInput, &'a TokenBudgetConfig)>,
 );
 
 impl<'a> From<&'a ControlledModelProfile> for ControlledModel<'a> {
@@ -209,6 +201,13 @@ impl<'a> From<&'a ControlledModelProfile> for ControlledModel<'a> {
 }
 
 impl ControlledModel<'_> {
+    pub fn validate_token_budget(&self) -> anyhow::Result<()> {
+        if self.1.is_none() {
+            self.0.validate_token_budget()?;
+        }
+        Ok(())
+    }
+
     pub async fn remember_credential(self) {
         if self.1.is_none() {
             let _ = self.0.read_credential().await;
@@ -222,10 +221,10 @@ impl ControlledModel<'_> {
     ) -> anyhow::Result<ResolvedModel> {
         let Self(profile, input) = self;
         match input {
-            Some(input) => {
-                profile.validate_token_budget()?;
+            Some((input, budget)) => {
                 let provider = input.create(profile.model.clone())?;
-                Ok(profile.wrap_provider(&provider, usage, limits, true))
+                profile.validate_provider_limits(&provider)?;
+                Ok(profile.wrap_provider(&provider, usage, limits, Some(budget)))
             }
             None => profile.resolve(usage, limits).await,
         }

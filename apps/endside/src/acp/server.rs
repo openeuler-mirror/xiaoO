@@ -372,7 +372,8 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
-        configured
+        let model = self.config.model(configured);
+        model
             .validate_token_budget()
             .map_err(|error| invalid(&format!("model profile {profile:?}: {error}")))?;
         let role_profile = role_profile.or(self.config.default_role.as_deref());
@@ -418,7 +419,7 @@ impl Server {
                 ControlledSession::open_delegated(
                     id,
                     cwd.clone(),
-                    self.config.model(configured),
+                    model,
                     self.config.limits,
                     self.config.delegation,
                     capabilities,
@@ -432,15 +433,8 @@ impl Server {
             )
         } else {
             (
-                ControlledSession::open(
-                    id,
-                    cwd.clone(),
-                    self.config.model(configured),
-                    self.config.limits,
-                    role,
-                    context,
-                )
-                .await,
+                ControlledSession::open(id, cwd.clone(), model, self.config.limits, role, context)
+                    .await,
                 None,
             )
         };
@@ -623,12 +617,13 @@ impl Server {
                     .models
                     .get(&value)
                     .ok_or_else(|| invalid("unknown model profile"))?;
-                configured
+                let model = self.config.model(configured);
+                model
                     .validate_token_budget()
                     .map_err(|error| invalid(&format!("model profile {value:?}: {error}")))?;
                 session
                     .runtime
-                    .select_model(self.config.model(configured))
+                    .select_model(model)
                     .await
                     .map_err(|_| Error::new(-32000, "session model could not be initialized"))?;
                 if state.profile != value {

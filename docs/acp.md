@@ -34,8 +34,12 @@ Each model profile in the ACP file requires exactly one credential reference.
 Use `api_key_env` for a process environment variable or `api_key_file` for an
 absolute path to a trusted text file. The launcher controls the configuration,
 provider endpoints, and credential references. Clients choose a configured
-profile ID and never submit model credentials. By default the agent uses a
+profile ID and never submit model credentials. These profiles default to a
 32768-token context window without querying a model catalog.
+
+With the user's configuration, ACP uses `[llm].context_window` when set and
+xiaoO's usual context-window discovery and fallback otherwise. It reserves
+`[llm].max_tokens` for output.
 
 ### Optional workload limits
 

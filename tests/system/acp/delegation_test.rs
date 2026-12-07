@@ -285,7 +285,7 @@ async fn policy_only_config_delegates_tools_with_the_user_model() {
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(
             config,
-            format!("[llm]\nprovider = 'openai'\nmodel = 'scripted'\napi_base = '{endpoint}'\napi_key_env = 'ACP_TEST_KEY'"),
+            format!("[llm]\nprovider = 'openai'\nmodel = 'scripted'\ncontext_window = 32768\napi_base = '{endpoint}'\napi_key_env = 'ACP_TEST_KEY'"),
         ).unwrap();
         "default_role = 'client'\n[roles.client]\ntools = ['bash']\n[delegation]\npermission = 'preauthorized'\nallow_interaction = true".to_owned()
     }).await;

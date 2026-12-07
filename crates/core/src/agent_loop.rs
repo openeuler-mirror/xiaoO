@@ -1828,11 +1828,7 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
 
 // Network retries and timeouts belong exclusively to LlmProviderWrapper.
 async fn llm_call_with_recovery(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
-    let retries = ctx
-        .snapshot
-        .llm_provider
-        .request_policy()
-        .map_or(1, |p| p.retry_count);
+    let retries = ctx.snapshot.llm_provider.repair_retries();
     for _ in 0..retries {
         match llm_call(ctx).await {
             Err(LlmError::ContextLengthExceeded { message }) => {

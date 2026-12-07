@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
+use xiaoo_api::chat::TokenBudgetConfig;
 use xiaoo_shared::gateway::controlled_limits::{
     ControlledLimits, ControlledModelProfile, ControlledRole, DelegationConfig,
 };
@@ -15,6 +16,7 @@ use xiaoo_shared::gateway::controlled_session::ControlledModel;
 use xiaoo_shared::gateway::llm_assembly::UserModelInput;
 
 use crate::build_identity;
+use crate::gateway_api::runtime_request::resolve_model_token_budget;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,7 +26,7 @@ struct Config {
     delegation: DelegationConfig,
     models: BTreeMap<String, ControlledModelProfile>,
     #[serde(skip)]
-    user_input: Option<UserModelInput>,
+    user_model: Option<(UserModelInput, TokenBudgetConfig)>,
     #[serde(skip)]
     model_error: Option<String>,
     roles: BTreeMap<String, ControlledRole>,
@@ -79,11 +81,17 @@ impl Config {
     }
 
     fn model<'a>(&'a self, profile: &'a ControlledModelProfile) -> ControlledModel<'a> {
-        ControlledModel(profile, self.user_input.as_ref())
+        ControlledModel(
+            profile,
+            self.user_model
+                .as_ref()
+                .map(|(input, budget)| (input, budget)),
+        )
     }
 }
 
-fn user_model() -> Result<(ControlledModelProfile, UserModelInput), String> {
+async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBudgetConfig), String>
+{
     let path = crate::parse_config_path_from(std::iter::empty::<OsString>())
         .map_err(|_| "user model config not found")?
         .path;
@@ -95,25 +103,36 @@ fn user_model() -> Result<(ControlledModelProfile, UserModelInput), String> {
             "cannot load user model config"
         }
     })?;
-    let llm = config.llm;
+    let llm = &config.llm;
     if llm.provider.trim().is_empty() || llm.model.trim().is_empty() {
         return Err("user model is not configured".into());
     }
     let profile = ControlledModelProfile {
-        provider: llm.provider,
-        model: llm.model,
-        api_base: (!llm.api_base.trim().is_empty()).then_some(llm.api_base),
-        api_key_env: llm.api_key_env,
+        provider: llm.provider.clone(),
+        model: llm.model.clone(),
+        api_base: (!llm.api_base.trim().is_empty()).then(|| llm.api_base.clone()),
+        api_key_env: llm.api_key_env.clone(),
         api_key_file: None,
         context_window: None,
         max_tokens: Some(llm.max_tokens),
-        reserved_for_output: None,
+        reserved_for_output: Some(llm.max_tokens),
         default_reasoning: llm.reasoning_effort,
         reasoning_efforts: Some(vec![llm.reasoning_effort]),
     };
     crate::config::init_llm_secrets(&path).map_err(|_| "cannot load user model credentials")?;
-    let input = profile.user_input(llm.request_headers)?;
-    Ok((profile, input))
+    let input = profile.user_input(llm.request_headers.clone())?;
+    let context_window = llm
+        .context_window
+        .clone()
+        .map(toml::Value::try_into::<usize>)
+        .transpose()
+        .map_err(|_| "invalid [llm].context_window")?;
+    let budget = resolve_model_token_budget(&config, &path, context_window).await?;
+    let profile = ControlledModelProfile {
+        context_window: u32::try_from(budget.total_budget).ok(),
+        ..profile
+    };
+    Ok((profile, input, budget))
 }
 
 pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -138,11 +157,11 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
 
 async fn start(mut config: Config) -> Result<()> {
     if config.models.is_empty() {
-        match user_model() {
-            Ok((model, input)) => {
+        match user_model().await {
+            Ok((model, input, budget)) => {
                 config.default_model = "default".into();
                 config.models.insert(config.default_model.clone(), model);
-                config.user_input = Some(input);
+                config.user_model = Some((input, budget));
             }
             Err(reason) => config.model_error = Some(reason),
         }

@@ -126,9 +126,28 @@ async fn read_http_request(
             headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let mut body = vec![0; headers["content-length"].parse().unwrap()];
+    let length = headers
+        .get("content-length")
+        .map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).await.unwrap();
-    (path, headers, serde_json::from_slice(&body).unwrap())
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (path, headers, body)
+}
+
+async fn reply_model_catalog(socket: &mut TcpStream, models: Value) {
+    let (path, _, body) = read_http_request(socket).await;
+    assert_eq!(path, "/v1/models");
+    assert!(body.is_null());
+    let body = json!({"data": models}).to_string();
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    ).as_bytes()).await.unwrap();
 }
 
 async fn receive_request(socket: &mut TcpStream) -> Value {
@@ -204,6 +223,7 @@ fn agent_command(cwd: &Path, home: &Path) -> Command {
         .env("ACP_TEST_KEY", "isolated-test-token")
         .env("ACP_TEST_OTHER_KEY", "separate-fixture-credential")
         .env("ACP_TEST_NUMERIC_KEY", NUMERIC_TEST_BEARER.to_string())
+        .env("XIAOO_DISABLE_OPENROUTER_LOOKUP", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -235,10 +255,7 @@ async fn user_models_use_home_or_explicit_config_and_reload_saved_credentials() 
     .unwrap();
     let explicit = home.join("user.toml");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let model_config = |model| {
         format!(
         "provider = 'openai-compatible'\nmodel = '{model}'\napi_base = '{endpoint}'\napi_key_env = 'ACP_TEST_KEY'\n"
@@ -246,25 +263,35 @@ async fn user_models_use_home_or_explicit_config_and_reload_saved_credentials() 
     };
     fs::write(
         &default,
-        format!("[llm]\nreasoning_effort = 'off'\n{}", model_config("home")),
+        format!(
+            "[llm]\nreasoning_effort = 'off'\nmax_tokens = 128000\n{}",
+            model_config("home")
+        ),
     )
     .unwrap();
     fs::write(
         &explicit,
         format!(
-            "[llm]\nreasoning_effort = 'off'\nmax_tokens = 128000\n[[llm.models]]\n{}[[llm.models]]\n{}",
+            "[llm]\nreasoning_effort = 'off'\ncontext_window = 140000\nmax_tokens = 128000\n[[llm.models]]\n{}[[llm.models]]\n{}",
             model_config("first"),
             model_config("second")
         ),
     )
     .unwrap();
     let provider = tokio::spawn(async move {
-        for (model, max_tokens) in [("home", 16384), ("first", 128000), ("first", 128000)] {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        reply_model_catalog(
+            &mut socket,
+            json!([{"id": "home", "context_length": 140000}]),
+        )
+        .await;
+        drop(socket);
+        for model in ["home", "first", "first"] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
             assert_eq!(request["model"], model);
             assert!(request.get("reasoning_effort").is_none());
-            assert_eq!(request["max_tokens"], max_tokens);
+            assert_eq!(request["max_tokens"], 128000);
             if model == "first" {
                 assert!(request["messages"][0]["content"]
                     .as_str()
@@ -339,6 +366,40 @@ async fn user_models_use_home_or_explicit_config_and_reload_saved_credentials() 
 }
 
 #[tokio::test]
+async fn user_model_uses_the_tui_window_fallback_when_the_catalog_has_no_match() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = home.path().join("user.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[llm]\nprovider = 'openai-compatible'\nmodel = 'fixture'\nmax_tokens = 128000\napi_base = 'http://{}/v1'\napi_key_env = 'ACP_TEST_KEY'",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let catalog = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        reply_model_catalog(&mut socket, json!([])).await;
+    });
+    let mut command = agent_command(home.path(), home.path());
+    command.env("XIAOO_CONFIG", config);
+    let mut agent = spawn(command);
+    let initialized = agent
+        .request(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    let opened = agent
+        .request(2, "session/new", json!({"cwd":"/client","mcpServers":[]}))
+        .await;
+    assert!(opened["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("max_tokens 128000 is too large relative to the context window 128000"));
+    catalog.await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_user_model_or_credentials_are_reported_when_opening() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("user.toml");
@@ -385,7 +446,7 @@ async fn user_model_exports_protect_wire_credentials_but_allow_routing_values() 
     let user_config = root.path().join("config.toml");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::fs::write(&user_config, format!(
-        "[llm]\nprovider = 'openai-compatible'\nmodel = 'fixture'\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'\n[llm.request_header_env]\nx-api-key = 'ACP_AUTH_HEADER'\nX-Gateway-Auth = 'ACP_GATEWAY_AUTH'\nx-engine-task-type = 'ACP_ROUTE_HEADER'",
+        "[llm]\nprovider = 'openai-compatible'\nmodel = 'fixture'\ncontext_window = 32768\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'\n[llm.request_header_env]\nx-api-key = 'ACP_AUTH_HEADER'\nX-Gateway-Auth = 'ACP_GATEWAY_AUTH'\nx-engine-task-type = 'ACP_ROUTE_HEADER'",
         listener.local_addr().unwrap()
     )).unwrap();
     let model = tokio::spawn(async move {
@@ -853,7 +914,7 @@ async fn user_model_stream_does_not_retry_after_publishing_output() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = root.path().join("config.toml");
     std::fs::write(&config, format!(
-        "[llm]\nprovider = 'openai-compatible'\nmodel = 'test-model'\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'",
+        "[llm]\nprovider = 'openai-compatible'\nmodel = 'test-model'\ncontext_window = 32768\napi_base = 'http://{}/v1/chat/completions'\napi_key_env = 'ACP_TEST_KEY'",
         listener.local_addr().unwrap(),
     )).unwrap();
     let mut command = agent_command(root.path(), root.path());
