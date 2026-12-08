@@ -1,11 +1,11 @@
-use crate::error::{map_reqwest_error_raw, open_error_log, ErrorRedactor, LlmError};
+use crate::error::{map_reqwest_error_raw, ErrorRedactor, LlmError};
 use crate::providers::{
     AnthropicProvider, GeminiProvider, OllamaProvider, OpenAiFamilyAuthStyle, OpenAiFamilyProvider,
     ZhipuProvider,
 };
 use agent_contracts::LlmProvider;
 use agent_llm::{ChatMessageExt, LlmRequestExt};
-use agent_types::common::error_log_path;
+use agent_types::common::error_log::{error_log_path, open_error_log};
 use agent_types::{ChatMessage, LlmRequest, StopReason};
 use chrono::Local;
 use std::io::{Read, Write};

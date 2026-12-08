@@ -367,8 +367,40 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
     assert!(done_json["error"].is_null());
 }
 
+/// XIAOO_ERROR_LOG 是进程级输入,同一测试二进制里的用例并行执行。
+/// 触碰它的用例都先持有此锁,避免并行用例读到彼此的临时重定向。
+static ERROR_LOG_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 断言 panic 时也能恢复进程级环境变量(TEMP 目录随用例一起销毁,
+/// 残留的重定向会让后续用例把 error.log 写进已删除的路径)。
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[tokio::test]
-async fn background_errors_and_panics_become_sanitized_done_results() {
+async fn background_errors_and_panics_report_locating_details() {
+    let _serial = ERROR_LOG_ENV_LOCK.lock().await;
+    let log_dir = TempDir::new().expect("error log dir");
+    let log_path = log_dir.path().join("error.log");
+    let _error_log_env = EnvVarGuard::set("XIAOO_ERROR_LOG", &log_path);
     for should_panic in [false, true] {
         let workspace = TempDir::new().expect("workspace");
         let state = McpRuntimeState {
@@ -394,11 +426,47 @@ async fn background_errors_and_panics_become_sanitized_done_results() {
         assert_eq!(done_json["state"], "done");
         assert_eq!(done_json["outcome"], "failed");
         assert!(done_json["usage"].is_null());
-        let error = done_json["error"].as_str().expect("sanitized error");
-        assert!(error.contains("inspect daemon logs"), "{error}");
-        assert!(!error.contains("private backend failure"), "{error}");
-        assert!(!error.contains("intentional background"), "{error}");
+        let error = done_json["error"].as_str().expect("failure error");
+        if should_panic {
+            assert!(
+                error.contains("agent operation terminated unexpectedly"),
+                "{error}"
+            );
+            assert!(!error.contains("intentional background"), "{error}");
+        } else {
+            assert!(error.contains("private backend failure"), "{error}");
+        }
+        assert!(error.contains("details: "), "{error}");
+        assert!(error.contains(&operation_id), "{error}");
     }
+    let log = std::fs::read_to_string(&log_path).expect("error log written");
+    assert!(log.contains("source=mcp_agent_operation"), "{log}");
+    assert!(log.contains("private backend failure"), "{log}");
+    assert!(log.contains("Session ID: mcp_agent_"), "{log}");
+    assert!(log.contains("Current Turn: <not started>"), "{log}");
+}
+
+#[test]
+fn operation_error_log_block_contains_locating_details() {
+    let dir = TempDir::new().expect("error log dir");
+    let path = dir.path().join("error.log");
+    write_operation_error_log(
+        &path,
+        "mcp_op_test",
+        "mcp_agent_test",
+        Some(3),
+        "core runtime execution failed: LLM provider error: HTTP 500",
+    )
+    .expect("error log block written");
+    let log = std::fs::read_to_string(&path).expect("read error log");
+    assert!(log.contains("source=mcp_agent_operation"), "{log}");
+    assert!(log.contains("Operation ID: mcp_op_test"), "{log}");
+    assert!(log.contains("Session ID: mcp_agent_test"), "{log}");
+    assert!(log.contains("Current Turn: 3"), "{log}");
+    assert!(
+        log.contains("core runtime execution failed: LLM provider error: HTTP 500"),
+        "{log}"
+    );
 }
 
 fn session_record(
