@@ -112,6 +112,13 @@ pub(crate) struct SessionSupervisor {
     coordinator: SubagentCoordinator,
     session: Mutex<SessionRecord>,
     pending_joins: Mutex<HashMap<String, PendingJoinWaiter>>,
+    /// Terminals that arrived before their `SuspendWaiter` was applied (the
+    /// target can finish between the join decision and registration); they are
+    /// handed to the waiter at registration instead of being dropped. Entries
+    /// live only until that registration (or the waiter giving up), so the map
+    /// is bounded by joins that never register — the same lifetime the
+    /// coordinator's own join records already have.
+    completed_joins: Mutex<HashMap<String, SubagentTerminalSnapshot>>,
     pending_interactions: Mutex<HashMap<String, PendingInteractionWaiter>>,
     interaction_semaphore: Arc<tokio::sync::Semaphore>,
     root_turn_lock: Mutex<()>,
@@ -161,6 +168,7 @@ impl SessionSupervisor {
             coordinator: SubagentCoordinator::default(),
             session: Mutex::new(session),
             pending_joins: Mutex::new(HashMap::new()),
+            completed_joins: Mutex::new(HashMap::new()),
             pending_interactions: Mutex::new(HashMap::new()),
             interaction_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             root_turn_lock: Mutex::new(()),
@@ -1440,12 +1448,29 @@ impl SessionSupervisor {
 
         let (sender, receiver) = oneshot::channel();
         pending_joins.insert(
-            join_id,
+            join_id.clone(),
             PendingJoinWaiter {
                 sender: Some(sender),
                 receiver: Some(receiver),
             },
         );
+        // Keep `pending_joins` locked while checking `completed_joins`, in the
+        // same order as `wake_waiter`: a wake that runs after this insert must
+        // either see the entry (and send directly) or park the terminal before
+        // this check, never between the two locks.
+        if let Some(terminal) = self.completed_joins.lock().await.remove(&join_id) {
+            if let Some(sender) = pending_joins
+                .get_mut(&join_id)
+                .and_then(|pending_join| pending_join.sender.take())
+            {
+                if sender.send(terminal).is_err() {
+                    tracing::warn!(
+                        join_id = %join_id,
+                        "pending join receiver dropped before replaying an early terminal"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1474,19 +1499,21 @@ impl SessionSupervisor {
         terminal: SubagentTerminalSnapshot,
     ) -> Result<(), SubagentControlError> {
         let mut pending_joins = self.pending_joins.lock().await;
+        // Hold `pending_joins` across the `completed_joins` insert. Checking
+        // and storing must be atomic with respect to `register_pending_join`,
+        // otherwise: wake checks missing -> register inserts and checks
+        // completed (empty) -> wake parks the terminal -> waiter parks forever.
         let pending_join = match pending_joins.get_mut(&join_id) {
             Some(pending_join) => pending_join,
             None => {
-                // The waiter lane already gave up on this join — the
-                // parent turn was cancelled while waiting and the resume
-                // path removed it. Nobody is listening; dropping the wake
-                // is benign (the subagent's terminal is still recorded in
-                // the session state by `mark_subagent_terminal` before
-                // this action runs).
-                tracing::warn!(
+                // No waiter yet: the target can finish between the join
+                // decision and the `SuspendWaiter` action that registers the
+                // waiter. Keep the terminal so registration can hand it over.
+                tracing::debug!(
                     join_id = %join_id,
-                    "pending join missing during wake; waiter already gave up, dropping wake"
+                    "pending join not registered yet; holding its terminal for the waiter"
                 );
+                self.completed_joins.lock().await.insert(join_id, terminal);
                 return Ok(());
             }
         };
@@ -1512,6 +1539,8 @@ impl SessionSupervisor {
 
     async fn remove_pending_join(&self, join_id: &str) {
         self.pending_joins.lock().await.remove(join_id);
+        // A waiter that gives up must not leave a terminal parked for it.
+        self.completed_joins.lock().await.remove(join_id);
     }
 }
 

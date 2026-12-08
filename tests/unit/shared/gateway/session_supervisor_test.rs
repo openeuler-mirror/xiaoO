@@ -192,3 +192,99 @@ impl SessionRuntimeResolver for NoopRuntimeResolver {
         })
     }
 }
+
+/// A target that reaches terminal state after `coordinator.join` decided
+/// `Pending` but before the `SuspendWaiter` action is applied must still
+/// wake the waiter. Otherwise the `WakeWaiter` action is dropped as
+/// "waiter already gave up" and the lane parks on a receiver nobody will
+/// ever send to.
+#[tokio::test]
+async fn wake_arriving_before_pending_join_registration_is_not_lost() {
+    use subagent::{JoinDecision, SubagentRecord, SubagentStatus};
+
+    let supervisor = test_supervisor().await;
+    let waiter = AgentId("waiter-agent".to_string());
+    let target = AgentId("target-agent".to_string());
+
+    {
+        let mut session = supervisor.session.lock().await;
+        session.subagent_state.agents.insert(
+            target.0.clone(),
+            SubagentRecord {
+                agent_id: target.clone(),
+                parent_agent_id: Some(waiter.clone()),
+                description: String::new(),
+                prompt: String::new(),
+                output_schema: None,
+                status: SubagentStatus::Running,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                last_terminal: None,
+            },
+        );
+    }
+
+    // `join_subagent` decides Pending while the target is still running...
+    let decision = {
+        let mut session = supervisor.session.lock().await;
+        supervisor
+            .coordinator
+            .join(
+                &mut session.subagent_state,
+                &JoinSubagentRequest {
+                    session_id: "test-session".to_string(),
+                    waiter_agent_id: waiter.clone(),
+                    target_agent_id: target.clone(),
+                },
+                1,
+            )
+            .expect("join should be accepted")
+    };
+    let (join_id, suspend_actions) = match decision {
+        JoinDecision::Pending { result, actions } => {
+            let join_id = match result {
+                JoinSubagentResult::Pending { join_id } => join_id,
+                other => panic!("expected a pending join, got {other:?}"),
+            };
+            (join_id, actions)
+        }
+        JoinDecision::Immediate { .. } => panic!("target should still be running"),
+    };
+
+    // ...and the target finishes in the window before the pending join is
+    // registered (the action batch is applied after the session lock is
+    // dropped and the snapshot persisted).
+    let terminal = SubagentTerminalSnapshot {
+        status: SubagentTerminalKind::Completed,
+        reply: Some("done".to_string()),
+        error: None,
+        completed_at_ms: 2,
+    };
+    let wake_actions = {
+        let mut session = supervisor.session.lock().await;
+        supervisor
+            .coordinator
+            .on_terminal(&mut session.subagent_state, &target, terminal.clone())
+            .expect("terminal should be recorded")
+    };
+    supervisor
+        .apply_host_actions_internal("test-session", wake_actions)
+        .await
+        .expect("wake action should be applied");
+
+    // The waiter's own action batch lands afterwards.
+    supervisor
+        .apply_host_actions_internal("test-session", suspend_actions)
+        .await
+        .expect("suspend action should be applied");
+
+    let receiver = supervisor
+        .take_join_receiver(join_id.as_str())
+        .await
+        .expect("pending join should be registered");
+    match tokio::time::timeout(Duration::from_millis(100), receiver).await {
+        Ok(Ok(got)) => assert_eq!(got, terminal),
+        Ok(Err(_)) => panic!("wake was dropped: sender vanished before the waiter listened"),
+        Err(_) => panic!("waiter parked forever: a terminal that arrived first was lost"),
+    }
+}
