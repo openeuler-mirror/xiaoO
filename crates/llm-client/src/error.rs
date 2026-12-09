@@ -1,11 +1,8 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use agent_types::common::error_log_path;
+use agent_types::common::error_log::{append_error_log_block, error_log_path};
 pub use agent_types::LlmError;
-use chrono::Local;
 use regex::Regex;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -306,27 +303,6 @@ fn overflow_patterns() -> &'static [Regex] {
 static OVERFLOW_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
 static NO_BODY_OVERFLOW_RE: OnceLock<Regex> = OnceLock::new();
 
-fn create_error_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-fn open_error_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let file = create_error_log(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
-}
-
 /// Structured details of a failed streaming LLM request, written to
 /// error.log by [`write_structured_stream_error_log`] as one complete block.
 ///
@@ -470,52 +446,21 @@ fn write_structured_stream_error_log(
 ) -> Option<PathBuf> {
     let log_path = error_log_path();
 
-    if let Some(parent) = log_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::error!("Failed to create error log directory: {}", e);
-            return None;
-        }
-    }
-
-    let mut file = match open_error_log(&log_path) {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::error!("Failed to write stream error log: {}", e);
-            return None;
-        }
-    };
-
-    // One writeln failure is reported once at the end; per-line `.ok()`
-    // would let a broken pipe fail silently line after line.
-    let mut first_write_error: Option<std::io::Error> = None;
-    macro_rules! line {
-        ($($arg:tt)*) => {
-            if let Err(e) = writeln!(file, $($arg)*) {
-                first_write_error.get_or_insert(e);
-            }
-        };
-    }
-
-    let timestamp = Local::now().to_rfc3339();
-    line!();
-    line!("{}", "=".repeat(60));
-    line!("===== {} source=llm_stream_error =====", timestamp);
-    line!("{}", "=".repeat(60));
-
-    line!();
-    line!("[Basic Info]");
-    line!("URL: {}", report.url);
-    line!("HTTP Status: {}", report.http_status);
-    line!("Timed Out: {}", report.timed_out);
-    line!("Elapsed: {} ms", report.elapsed_ms);
-    line!("Bytes Received: {}", report.bytes_received);
-    line!("Error: {}", report.error_message);
+    let mut lines = vec![
+        "[Basic Info]".to_string(),
+        format!("URL: {}", report.url),
+        format!("HTTP Status: {}", report.http_status),
+        format!("Timed Out: {}", report.timed_out),
+        format!("Elapsed: {} ms", report.elapsed_ms),
+        format!("Bytes Received: {}", report.bytes_received),
+        format!("Error: {}", report.error_message),
+    ];
     if !report.cause_chain.is_empty() {
-        line!("Cause Chain: {}", report.cause_chain);
+        lines.push(format!("Cause Chain: {}", report.cause_chain));
     }
 
-    line!();
-    line!("[Key Headers]");
+    lines.push(String::new());
+    lines.push("[Key Headers]".to_string());
 
     let essential_keys = ["content-type", "transfer-encoding"];
     // Response headers only: x-api-key is a request header, and a
@@ -533,29 +478,35 @@ fn write_structured_stream_error_log(
         let key_str = key.as_str();
         if essential_keys.contains(&key_str) || debug_keys.contains(&key_str) {
             let value_str = value.to_str().unwrap_or("<binary>");
-            line!("  {}: {}", key, redactor.diagnostic(value_str));
+            lines.push(format!("  {}: {}", key, redactor.diagnostic(value_str)));
         }
     }
 
-    line!();
-    line!("[Stream Buffer]");
+    lines.push(String::new());
+    lines.push("[Stream Buffer]".to_string());
     // The count is a wire stat on the raw buffer and stays unmasked; only
     // the rendered text is masked (see StreamErrorReport's sanitization
     // note).
-    line!("Unconsumed bytes: {}", report.unconsumed_line_buffer.len());
+    lines.push(format!(
+        "Unconsumed bytes: {}",
+        report.unconsumed_line_buffer.len()
+    ));
     if !report.unconsumed_line_buffer.is_empty() {
-        line!("{}", redactor.diagnostic(report.unconsumed_line_buffer));
+        lines.push(
+            redactor
+                .diagnostic(report.unconsumed_line_buffer)
+                .into_owned(),
+        );
     }
 
-    line!();
-    line!("{}", "=".repeat(60));
-    line!();
-
-    if let Some(e) = first_write_error {
-        tracing::error!("Failed to write stream error log: {}", e);
-        return None;
+    let body = lines.join("\n");
+    match append_error_log_block(&log_path, "llm_stream_error", &body) {
+        Ok(()) => Some(log_path),
+        Err(e) => {
+            tracing::error!("Failed to write stream error log: {}", e);
+            None
+        }
     }
-    Some(log_path)
 }
 
 #[cfg(test)]

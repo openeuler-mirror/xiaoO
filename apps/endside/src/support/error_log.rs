@@ -1,6 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-
+use xiaoo_shared::append_error_log_block;
 use xiaoo_shared::error_log_path;
 
 const MAX_SUMMARY_CHARS: usize = 220;
@@ -26,22 +24,14 @@ pub(crate) fn record_tui_error(source: &str, error: impl AsRef<str>) -> String {
 
 /// Append a raw entry to the shared error log resolved by
 /// [`agent_types::common::error_log_path`] (re-exported through
-/// `xiaoo_shared`). Exposed so non-error diagnostics (e.g.
-/// `on_tool_completed` parameter dumps) can share the same log file
-/// without going through the user-facing `record_tui_error`.
+/// `xiaoo_shared`). The block frame (banner, `source=` header, permissions)
+/// is owned by the shared writer so every subsystem emits the same block
+/// grammar. Exposed so non-error diagnostics (e.g. `on_tool_completed`
+/// parameter dumps) can share the same log file without going through the
+/// user-facing `record_tui_error`.
 pub(crate) fn append_error_log(source: &str, error: &str) -> std::io::Result<()> {
     let path = error_log_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let timestamp = chrono::Local::now().to_rfc3339();
-    let source = source.split_whitespace().collect::<Vec<_>>().join("_");
-    writeln!(file, "===== {timestamp} source={source} =====")?;
-    writeln!(file, "{error}")?;
-    writeln!(file)?;
-    Ok(())
+    append_error_log_block(&path, source, error)
 }
 
 fn visible_error_summary(error: &str) -> String {

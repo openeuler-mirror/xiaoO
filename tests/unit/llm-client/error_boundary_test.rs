@@ -507,7 +507,7 @@ async fn log_descriptor_is_private_before_writes() {
     let _lock = HOME_LOCK.lock().await;
     let home = Home::new("log_descriptor_is_private_before_writes");
     let path = home.dir.path().join("created.log");
-    let file = crate::error::open_error_log(&path).unwrap();
+    let file = agent_types::common::error_log::open_error_log(&path).unwrap();
     let mode = file.metadata().unwrap().permissions().mode() & 0o777;
     let len = file.metadata().unwrap().len();
     home.record(

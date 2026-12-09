@@ -264,7 +264,7 @@ async fn created_log_is_private_without_chmod() {
     let home = Home::new("created_log_is_private_without_chmod");
     // This entry point only opens the file. Existing-file hardening occurs elsewhere.
     let path = home.dir.path().join("created.log");
-    let file = crate::error::create_error_log(&path).unwrap();
+    let file = agent_types::common::error_log::create_error_log(&path).unwrap();
     let mode = file.metadata().unwrap().permissions().mode() & 0o777;
     home.record(
         &format!(

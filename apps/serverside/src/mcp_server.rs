@@ -31,6 +31,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use xiaoo_api::chat::AgentId;
 use xiaoo_api::events::{LoopEndSummary, LoopEventSink, ToolResultEvent};
+use xiaoo_shared::append_error_log_block;
+use xiaoo_shared::error_log_path;
 use xiaoo_shared::gateway::{
     AppTurnRequest, AppTurnResult, GatewayEntryContext, GatewayEntryKind, SessionControlPlane,
     SessionLifecycleStatus, SessionRecord, SessionService, SessionStore,
@@ -41,6 +43,9 @@ const AGENT_INSTANCE_ID: &str = "agent";
 const AGENT_POLL_AFTER_MS: u64 = 30_000;
 const COMPLETED_OPERATIONS_PER_SESSION: usize = 16;
 const COMPLETED_OPERATION_RETENTION: Duration = Duration::from_secs(10 * 60);
+/// 操作记录缺失或注册表锁中毒时写进错误块的 session 占位;空串会让
+/// "Session ID: " 行在日志里读起来像被截断,而不是"查不到"。
+const UNKNOWN_OPERATION_SESSION_ID: &str = "<unknown>";
 
 #[derive(Clone)]
 struct McpRuntimeState {
@@ -421,15 +426,57 @@ impl AgentOperationRegistry {
         );
     }
 
-    fn complete_failure(&self, operation_id: &str, error: String) {
-        let reply = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.operations.get(operation_id).map(last_operation_text))
-            .flatten()
-            .unwrap_or_default();
-        self.complete(operation_id, reply, "failed".to_string(), None, Some(error));
+    async fn complete_failure(&self, operation_id: &str, error: String) {
+        let (reply, session_id, current_turn) = match self.inner.lock() {
+            Ok(inner) => match inner.operations.get(operation_id) {
+                Some(record) => {
+                    let current_turn = match &record.state {
+                        AgentOperationState::Running(snapshot) => snapshot.current_turn,
+                        AgentOperationState::Done { .. } => None,
+                    };
+                    (
+                        last_operation_text(record),
+                        record.session_id.clone(),
+                        current_turn,
+                    )
+                }
+                None => (None, UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
+            },
+            Err(_) => (None, UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
+        };
+        let log_operation_id = operation_id.to_string();
+        let logged_error = error.clone();
+        let suffix = tokio::task::spawn_blocking(move || {
+            let log_path = error_log_path();
+            write_operation_error_log(
+                &log_path,
+                &log_operation_id,
+                &session_id,
+                current_turn,
+                &logged_error,
+            )
+            .map(|()| {
+                format!(
+                    "; details: {} (operation_id: {})",
+                    log_path.display(),
+                    log_operation_id
+                )
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        let error = match suffix {
+            Some(suffix) => format!("{error}{suffix}"),
+            None => error,
+        };
+        self.complete(
+            operation_id,
+            reply.unwrap_or_default(),
+            "failed".to_string(),
+            None,
+            Some(error),
+        );
     }
 
     fn complete(
@@ -505,6 +552,41 @@ fn last_operation_text(record: &AgentOperationRecord) -> Option<String> {
     match &record.state {
         AgentOperationState::Running(snapshot) => snapshot.last_text.clone(),
         AgentOperationState::Done { reply, .. } => Some(reply.clone()),
+    }
+}
+
+/// 把 MCP agent 操作失败的完整错误链落盘到共享 error.log(块头
+/// `source=mcp_agent_operation`),块框架与权限策略由共享写入器统一,
+/// 与 llm-client 的 `llm_stream_error` 块保持同一约定,运维按
+/// operation_id 检索即可关联 LLM 侧的 x-request-id 等结构化诊断。
+/// 仅在实际写入成功时返回 `Some`,失败话术不会指向一个缺失报告的
+/// 文件。
+fn write_operation_error_log(
+    log_path: &Path,
+    operation_id: &str,
+    session_id: &str,
+    current_turn: Option<u32>,
+    error: &str,
+) -> Option<()> {
+    let mut lines = vec![
+        "[Operation]".to_string(),
+        format!("Operation ID: {operation_id}"),
+        format!("Session ID: {session_id}"),
+    ];
+    lines.push(match current_turn {
+        Some(turn) => format!("Current Turn: {turn}"),
+        None => "Current Turn: <not started>".to_string(),
+    });
+    lines.push(String::new());
+    lines.push("[Error]".to_string());
+    lines.push(error.to_string());
+    let body = lines.join("\n");
+    match append_error_log_block(log_path, "mcp_agent_operation", &body) {
+        Ok(()) => Some(()),
+        Err(e) => {
+            tracing::error!("Failed to write MCP operation error log: {e}");
+            None
+        }
     }
 }
 
@@ -988,15 +1070,13 @@ async fn start_mcp_agent_operation(
         match worker.await {
             Ok(Ok(result)) => operations.complete_success(&operation_id, result),
             Ok(Err(error)) => {
+                let detail = error.to_string();
                 tracing::warn!(
                     operation_id = %operation_id,
-                    error = %error,
+                    error = %detail,
                     "background MCP agent operation failed"
                 );
-                operations.complete_failure(
-                    &operation_id,
-                    "agent operation failed; inspect daemon logs".to_string(),
-                );
+                operations.complete_failure(&operation_id, detail).await;
             }
             Err(error) => {
                 tracing::error!(
@@ -1004,10 +1084,12 @@ async fn start_mcp_agent_operation(
                     error = %error,
                     "background MCP agent operation terminated unexpectedly"
                 );
-                operations.complete_failure(
-                    &operation_id,
-                    "agent operation terminated unexpectedly; inspect daemon logs".to_string(),
-                );
+                operations
+                    .complete_failure(
+                        &operation_id,
+                        "agent operation terminated unexpectedly".to_string(),
+                    )
+                    .await;
             }
         }
     });
