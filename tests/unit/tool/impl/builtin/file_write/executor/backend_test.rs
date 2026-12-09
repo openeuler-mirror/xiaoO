@@ -8,6 +8,15 @@ use crate::r#impl::builtin::test_support::{record_extra_forwarding, BackendTestR
 use crate::r#impl::builtin::BuiltinToolSource;
 use crate::r#impl::ToolRuntimeServices;
 
+fn call(tool_name: &str, input: serde_json::Value) -> FinalToolCall {
+    FinalToolCall {
+        call_id: format!("{tool_name}-call"),
+        tool_name: tool_name.to_string(),
+        input,
+        ..Default::default()
+    }
+}
+
 fn call_with_extra(input: serde_json::Value, extra: serde_json::Value) -> FinalToolCall {
     FinalToolCall {
         call_id: "file-write-call".to_string(),
@@ -31,6 +40,95 @@ fn extra_channel() -> serde_json::Value {
 
 fn tools() -> Vec<DiscoveredTool> {
     BuiltinToolSource::new(ToolRuntimeServices::default()).discover()
+}
+
+/// A `file_write` overwrite followed by a `file_edit` of the same file must not
+/// be rejected as `FILE_MODIFIED`: the mtime changed because this tool wrote
+/// the file, so the recorded read state has to be refreshed after the write.
+#[tokio::test]
+async fn file_edit_after_file_write_is_not_rejected_as_external_change() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_path = temp.path().join("sample.txt");
+    std::fs::write(&file_path, "alpha\nbeta\n").expect("write initial file");
+
+    let backend = operation_backend::local_backend(temp.path().to_path_buf(), None, None, None)
+        .expect("local backend");
+    let runtime = BackendTestRuntime::new(backend);
+    let tools = tools();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.spec.name().0 == name)
+            .expect("tool present")
+    };
+
+    let read_output = find("file_read")
+        .executor
+        .invoke(
+            &call("file_read", json!({ "file_path": "sample.txt" })),
+            &runtime,
+        )
+        .await
+        .expect("file_read execution");
+    assert!(matches!(
+        read_output,
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. }
+        }
+    ));
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let write_output = find("file_write")
+        .executor
+        .invoke(
+            &call(
+                "file_write",
+                json!({ "file_path": "sample.txt", "content": "alpha\nGAMMA\n" }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("file_write execution");
+    assert!(matches!(
+        write_output,
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. }
+        }
+    ));
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let edit_output = find("file_edit")
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "sample.txt",
+                    "old_string": "GAMMA",
+                    "new_string": "gamma"
+                }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("file_edit execution");
+
+    match edit_output {
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. },
+        } => {}
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Error { message },
+        } => panic!("edit after write was rejected as an external change: {message}"),
+        other => panic!("unexpected output: {other:?}"),
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read final file"),
+        "alpha\ngamma\n"
+    );
 }
 
 /// file_write forwards `FinalToolCall.extra` to every mutation-class backend

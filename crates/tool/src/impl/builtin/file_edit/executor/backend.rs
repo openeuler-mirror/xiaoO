@@ -52,6 +52,41 @@ impl FileEditExecutor {
     async fn get_dedup_store(&self) -> tokio::sync::MutexGuard<'_, DedupStateStore> {
         self.dedup_store.lock().await
     }
+
+    /// Refresh the recorded read state after this tool rewrote the file.
+    ///
+    /// `file_edit` consults the "modified since read" guard on every call, and
+    /// the dedup store still carries the mtime observed at the last
+    /// `file_read`. Writing the file changes the mtime, so without this refresh
+    /// the very next edit of the same file is rejected with
+    /// `FILE_MODIFIED` even though the only writer was this tool. Advancing an
+    /// existing record's post-write mtime keeps the guard meaningful for real
+    /// external changes (editors, `git checkout`, other processes) without
+    /// upgrading a partial/no read into a fake complete read.
+    async fn refresh_read_state_after_write(
+        &self,
+        backend: &Arc<dyn agent_contracts::backend::OperationBackend>,
+        resolved: &agent_contracts::backend::BackendPath,
+    ) {
+        let restat = timed_on_backend(
+            backend.as_ref(),
+            "file_edit restat",
+            backend.files().stat(resolved),
+        )
+        .await;
+        let mut store = self.get_dedup_store().await;
+        match restat {
+            Ok(stat) => {
+                store.refresh_read_timestamp(
+                    &resolved.to_string(),
+                    system_time_to_timestamp(stat.modified_at),
+                );
+            }
+            // Could not re-stat the file we just wrote: keep the previous
+            // entry (same behaviour as before this change).
+            Err(_) => {}
+        }
+    }
 }
 
 impl Default for FileEditExecutor {
@@ -189,7 +224,7 @@ impl ToolExecutor for FileEditExecutor {
                 backend.as_ref(),
                 "file_edit write_bytes",
                 backend.files().write_bytes(WriteBytesRequest {
-                    path: resolved,
+                    path: resolved.clone(),
                     content: input.new_string.as_bytes().to_vec(),
                     mode: write_mode,
                     extra: call.extra.clone(),
@@ -199,6 +234,9 @@ impl ToolExecutor for FileEditExecutor {
             .map_err(|e| ToolExecutionError::ExecutionFailed {
                 message: format!("Failed to write file: {}", e),
             })?;
+
+            self.refresh_read_state_after_write(&backend, &resolved)
+                .await;
 
             if let Some(ref lsp) = lsp {
                 spawn_touch_file(lsp, std::path::Path::new(&resolved_str));
@@ -270,7 +308,7 @@ impl ToolExecutor for FileEditExecutor {
             backend.as_ref(),
             "file_edit write_bytes",
             backend.files().write_bytes(WriteBytesRequest {
-                path: resolved,
+                path: resolved.clone(),
                 content: updated_content.as_bytes().to_vec(),
                 mode: write_mode,
                 extra: call.extra.clone(),
@@ -280,6 +318,9 @@ impl ToolExecutor for FileEditExecutor {
         .map_err(|e| ToolExecutionError::ExecutionFailed {
             message: format!("Failed to write file: {}", e),
         })?;
+
+        self.refresh_read_state_after_write(&backend, &resolved)
+            .await;
 
         if let Some(ref lsp) = lsp {
             spawn_touch_file(lsp, std::path::Path::new(&resolved_str));
