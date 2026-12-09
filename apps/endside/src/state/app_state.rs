@@ -526,6 +526,10 @@ pub struct AppState {
     /// Set when the user quits via an interrupt (Ctrl+C / SIGINT / SIGTERM)
     /// so that `App::run` can auto-save the session before shutting down.
     pub quit_via_interrupt: bool,
+    /// Ctrl+C no longer quits on the spot: it opens this confirmation so a
+    /// stray SIGINT cannot throw away an in-flight turn or a half-written
+    /// prompt. Enter (or a second Ctrl+C) confirms, Esc cancels.
+    pub quit_confirm_visible: bool,
     pub provider_dialog: Option<ProviderDialog>,
     pub models_dialog: Option<ModelsDialog>,
     pub sandbox_dialog: Option<SandboxDialog>,
@@ -609,6 +613,7 @@ impl AppState {
             input_mode: InputMode::Editing,
             should_quit: false,
             quit_via_interrupt: false,
+            quit_confirm_visible: false,
             provider_dialog: None,
             models_dialog: None,
             sandbox_dialog: None,
@@ -710,6 +715,7 @@ impl AppState {
         self.session_snapshot_dialog = None;
         self.delete_dialog = None;
         self.api_key_dialog = None;
+        self.quit_confirm_visible = false;
         self.session_messages.clear();
         self.plan_state = None;
         self.plan_panel = PlanPanelState::default();

@@ -581,7 +581,7 @@ Source: `apps/endside/src/input/core.rs`.
 | `Ctrl+P` / `Ctrl+N` | Previous / next input-history entry |
 | `Ctrl+Insert` / `Ctrl+Shift+Insert` | Copy the active selection (input or transcript) |
 | `Ctrl+X` | Cut the selected input text |
-| `Ctrl+C` | Quit (or copy, when a selection is active) |
+| `Ctrl+C` | Open the quit confirmation; with a selection active it copies instead |
 | `Ctrl+T` | Cycle reasoning effort (default/off/high/max) |
 | `Tab` | Cycle agent role / complete slash command / accept file mention |
 | `Up` / `Down` | Input history when the input is empty, else caret movement |
@@ -589,11 +589,29 @@ Source: `apps/endside/src/input/core.rs`.
 | `PageUp` / `PageDown` | Scroll the transcript a page |
 | `Esc` | Clear an active transcript selection |
 
-Sources: submit, soft newline, input history, copy/cut, the `Ctrl+C` /
-`Ctrl+Insert` copy-vs-quit split, `Ctrl+T`, `Tab`, `Up`/`Down`,
+Sources: submit, soft newline, input history, copy/cut, the `Ctrl+C` quit
+confirmation / `Ctrl+Insert` copy split, `Ctrl+T`, `Tab`, `Up`/`Down`,
 `PageUp`/`PageDown` and `Esc` handling all live in
 `apps/endside/src/input/event_key.rs`; `Home`/`End` caret movement lives in
 `apps/endside/src/input/core.rs`.
+
+#### Quit confirmation (`Ctrl+C`)
+
+`Ctrl+C` never quits on the spot: from any screen — the main view, `/connect`,
+the model list, a snapshot list or the `/btw` overlay — it opens a small
+confirmation so a stray SIGINT cannot discard an in-flight turn or a
+half-written prompt.
+
+| Chord | Action |
+|-------|--------|
+| `Enter` | Confirm and quit (the session is auto-saved by the interrupt path) |
+| `Ctrl+C` | Confirm and quit (a second press) |
+| `Esc` | Dismiss the confirmation and stay in the TUI |
+
+While the confirmation is open every other key is ignored, so the screen
+underneath cannot be edited by accident. When a selection is active, `Ctrl+C`
+keeps its copy semantics instead of opening the confirmation (see the protocol
+note above).
 
 #### Provider / model dialog keys (`/connect`)
 

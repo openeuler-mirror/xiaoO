@@ -55,7 +55,7 @@ impl App {
         }
 
         // Copy/quit key split:
-        //   Ctrl+C        → quit unconditionally (SIGINT semantics).
+        //   Ctrl+C        → open the quit confirmation (SIGINT semantics).
         //   Ctrl+Shift+C  → copy the active selection (input or transcript);
         //                   no-op when nothing is selected. Note: most
         //                   terminals (mate-terminal, alacritty, xterm,
@@ -71,23 +71,27 @@ impl App {
         // normalises to Char('c') + CONTROL with the SHIFT modifier lost
         // (crossterm-0.28.1/src/event/sys/unix/parse.rs:106). With a
         // selection active the intent is most likely a copy (Ctrl+Shift+C
-        // collapsed), so copy; without one it quits (Ctrl+C). This applies
-        // to BOTH the raw \x03 branch and the Char('c')+CONTROL branch
-        // below, so behaviour does not differ by terminal class.
-        if key.code == KeyCode::Char('\x03') {
-            if self.copy_active_selection() {
-                return Ok(());
+        // collapsed), so copy; without one it opens the confirmation. This
+        // applies to BOTH the raw \x03 branch and the Char('c')+CONTROL
+        // branch, so behaviour does not differ by terminal class.
+        // Ctrl+C used to quit immediately from every screen. It now opens a
+        // confirmation instead, so a stray SIGINT cannot discard an in-flight
+        // turn or a half-written prompt. Ctrl+Insert / Ctrl+Shift+C still
+        // copy; with a selection active Ctrl+C keeps the copy semantics.
+        if self.state.quit_confirm_visible {
+            match key.code {
+                KeyCode::Enter => self.confirm_quit(),
+                KeyCode::Esc => self.state.quit_confirm_visible = false,
+                _ if is_quit_chord(&key) => self.confirm_quit(),
+                _ => {}
             }
-            self.state.should_quit = true;
-            self.state.quit_via_interrupt = true;
             return Ok(());
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(event::KeyModifiers::CONTROL) {
+        if is_quit_chord(&key) {
             if self.copy_active_selection() {
                 return Ok(());
             }
-            self.state.should_quit = true;
-            self.state.quit_via_interrupt = true;
+            self.state.quit_confirm_visible = true;
             return Ok(());
         }
         // Ctrl+Insert / Ctrl+Shift+Insert: copy the active selection.
@@ -154,6 +158,14 @@ impl App {
             InputMode::ProviderSelection => self.handle_provider_selection_key(key),
             InputMode::CronManagement => self.handle_cron_management_key(key).await,
         }
+    }
+
+    /// Confirm the pending quit confirmation: stop the event loop and mark
+    /// the exit as interrupt-driven so `App::run` auto-saves the session.
+    fn confirm_quit(&mut self) {
+        self.state.quit_confirm_visible = false;
+        self.state.should_quit = true;
+        self.state.quit_via_interrupt = true;
     }
 
     /// Copy the active selection (input box first, then transcript) to the
@@ -2075,6 +2087,14 @@ fn is_history_previous_chord(key: &KeyEvent) -> bool {
 /// `Ctrl+N` → next entry in the input history.
 fn is_history_next_chord(key: &KeyEvent) -> bool {
     is_chord(key, KeyCode::Char('n'), event::KeyModifiers::CONTROL)
+}
+
+/// `Ctrl+C` → open the quit confirmation. Terminals send either the raw
+/// `0x03` control byte or `Char('c')` + CONTROL (see the protocol note in
+/// `handle_key_event`); both mean the same physical key.
+fn is_quit_chord(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('\x03')
+        || is_chord(key, KeyCode::Char('c'), event::KeyModifiers::CONTROL)
 }
 
 /// `Ctrl+Insert` / `Ctrl+Shift+Insert` → copy the selected input text.
