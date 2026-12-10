@@ -60,8 +60,9 @@ use xiaoo_shared::gateway::{
 async fn main() -> Result<()> {
     let _cleanup_guard = ProcessGroupCleanupGuard;
 
-    init_tracing();
     let cli = Cli::parse(env::args().skip(1))?;
+    // 持有到 main 返回：guard 被 drop 时 tracing 才把文件缓冲刷盘。
+    let _log_guard = init_tracing(cli.log_file.clone())?;
     if cli.help {
         print_usage();
         return Ok(());
@@ -501,6 +502,7 @@ async fn main() -> Result<()> {
         no_dashboard: cli.no_dashboard,
         ready_stdio: cli.ready_stdio,
         bearer_token_env: cli.bearer_token_env,
+        log_file: cli.log_file,
     })
     .await
 }
@@ -516,6 +518,23 @@ fn validate_config(config_path: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// Address the MCP auto-initialize middleware should dial for its loopback
+/// handshake: the listener's own resolved address, except that a wildcard
+/// bind (`0.0.0.0` / `::`) is mapped to the matching loopback address so the
+/// internal client always dials an address the listener actually answers on.
+fn loopback_dial_addr(resolved: SocketAddr) -> SocketAddr {
+    let ip = match resolved.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        other => other,
+    };
+    SocketAddr::new(ip, resolved.port())
+}
+
 /// Daemon launch options, mirrored one-to-one from the CLI flags.
 struct DaemonRunOptions {
     config_path: Option<PathBuf>,
@@ -527,6 +546,7 @@ struct DaemonRunOptions {
     no_dashboard: bool,
     ready_stdio: bool,
     bearer_token_env: Option<String>,
+    log_file: Option<PathBuf>,
 }
 
 async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
@@ -540,6 +560,7 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
         no_dashboard,
         ready_stdio,
         bearer_token_env,
+        log_file,
     } = options;
     let config_path = resolve_config_path(config_path)?;
     xiaoo_shared::llm_secrets::init_llm_secrets(&config_path)?;
@@ -699,6 +720,16 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
 
         let channel_runtimes = config.channel_runtimes()?;
         let security_listen_addr = security.listen_addr;
+        // Bind before building the router: the MCP auto-initialize
+        // middleware needs the *resolved* address (the kernel picks the port
+        // for `--port 0`, and a specific non-loopback bind only answers on
+        // that IP), so it must exist before `create_mcp_router`.
+        let listener = tokio::net::TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("failed to bind {listen_addr}"))?;
+        let resolved_addr = listener
+            .local_addr()
+            .context("failed to resolve daemon listener address")?;
         let mut router = if channel_runtimes.is_empty() {
             create_router_with_control_plane_and_auth(
                 session_service.clone(),
@@ -733,6 +764,7 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
             // applied the security layers, and axum layers only wrap routes
             // that already exist — so wrap it with the same Host guard here
             // instead of relying on the merge to inherit it.
+            let local_base_url = format!("http://{}", loopback_dial_addr(resolved_addr));
             let mcp_router = apply_loopback_host_guard(
                 create_mcp_router(
                     mcp_server_config,
@@ -740,6 +772,8 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
                     session_control_plane.clone(),
                     session_store.clone(),
                     rate_limit.clone(),
+                    local_base_url,
+                    log_file.is_some(),
                 ),
                 security_listen_addr,
             );
@@ -767,12 +801,6 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
             tracing::info!("dashboard disabled by config ([http.dashboard].enabled = false)");
         }
 
-        let listener = tokio::net::TcpListener::bind(listen_addr)
-            .await
-            .with_context(|| format!("failed to bind {listen_addr}"))?;
-        let resolved_addr = listener
-            .local_addr()
-            .context("failed to resolve daemon listener address")?;
         tracing::info!(config = %config_path.display(), %resolved_addr, "starting xiaoo daemon");
         if ready_stdio {
             let ready = xiaoo_shared::daemon_protocol::response::DaemonReadyMessage {
@@ -1039,13 +1067,46 @@ fn spawn_telegram_polling_service(
     Ok(())
 }
 
-fn init_tracing() {
+// 初始化全局 tracing 订阅器。启用 `--log-file` 时返回 non-blocking writer
+// 的 guard：调用方必须以局部变量持有到进程退出，guard 被 drop 时后台线程
+// 才会把剩余缓冲刷盘（static 变量在进程退出时不会执行 Drop，会把尾部日志
+// 丢掉）。
+fn init_tracing(
+    log_file: Option<PathBuf>,
+) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+    use tracing_subscriber::fmt::layer;
+    use tracing_subscriber::prelude::*;
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,xiaoo_serverside=debug,xiaoo_shared=debug"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let stderr_layer = layer().with_target(false).with_filter(filter.clone());
+    let subscriber = tracing_subscriber::registry().with(stderr_layer);
+    let Some(path) = log_file else {
+        let _ = subscriber.try_init();
+        return Ok(None);
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create log directory {}", parent.display()))?;
+        }
+    }
+    // Fail fast：`tracing_appender` 内部对写入错误是静默的，这里先探测一次
+    // 可写性，避免进程按“已开启落盘 + 逐请求 access log”的代价运行却一条
+    // 日志都写不出来。
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("failed to open log file {}", path.display()))?;
+    let file_appender = tracing_appender::rolling::never("", &path);
+    let (writer, guard) = tracing_appender::non_blocking(file_appender);
+    let file_layer = layer()
         .with_target(false)
-        .try_init();
+        .with_writer(writer)
+        .with_filter(filter);
+    let _ = subscriber.with(file_layer).try_init();
+    Ok(Some(guard))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1108,6 +1169,7 @@ struct Cli {
     allow_effects: bool,
     memory_queue_action: Option<memory_management::MemoryQueueAction>,
     environment: Option<String>,
+    log_file: Option<PathBuf>,
     help: bool,
 }
 
@@ -1134,6 +1196,7 @@ impl Cli {
         let mut allow_effects = false;
         let mut memory_queue_action = None;
         let mut environment = None;
+        let mut log_file: Option<PathBuf> = None;
         let mut remaining = args.into_iter().collect::<Vec<_>>();
         let action = match remaining.first().map(String::as_str) {
             Some("config") => {
@@ -1218,6 +1281,7 @@ impl Cli {
                         allow_effects,
                         memory_queue_action,
                         environment,
+                        log_file,
                         help: true,
                     });
                 }
@@ -1337,6 +1401,13 @@ impl Cli {
                         .context("missing value for --environment")?;
                     environment = Some(value.clone());
                 }
+                "--log-file" => {
+                    index += 1;
+                    let value = remaining
+                        .get(index)
+                        .context("missing value for --log-file")?;
+                    log_file = Some(PathBuf::from(value));
+                }
                 other => bail!("unknown argument `{other}`"),
             }
             index += 1;
@@ -1361,6 +1432,7 @@ impl Cli {
             allow_effects,
             memory_queue_action,
             environment,
+            log_file,
             help: false,
         })
     }
@@ -1370,7 +1442,7 @@ fn print_usage() {
     eprintln!(
         "Usage: xiaoo-daemon [--config <path>] [--mcp-config <path>] [--host <host>] [--port <port>]\n\
          \x20                  [--dashboard-host <host>] [--dashboard-port <port>]\n\
-         \x20                  [--no-dashboard] [--ready-stdio] [--bearer-token-env <name>]\n\n\
+         \x20                  [--no-dashboard] [--ready-stdio] [--bearer-token-env <name>] [--log-file <path>]\n\n\
          \x20     xiaoo-daemon config validate [--config <path>]\n\n\
          \x20     xiaoo-daemon config schema\n\n\
          \x20     xiaoo-daemon config providers\n\n\
@@ -1407,7 +1479,8 @@ fn print_usage() {
          \x20     xiaoo-daemon protocol schema\n\n\
          Defaults: --host 127.0.0.1 --port 18080\n\
          \x20         --dashboard-host 127.0.0.1 --dashboard-port 28081\n\n\
-         Dashboard port auto-increments on conflict (28081, 28082, ...)."
+         Dashboard port auto-increments on conflict (28081, 28082, ...).\n\
+         --log-file enables file logging and MCP request/response access logging."
     );
 }
 
