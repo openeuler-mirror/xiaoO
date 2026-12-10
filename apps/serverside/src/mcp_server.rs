@@ -1,12 +1,14 @@
 use crate::daemon_config::ResolvedMcpServerConfig;
 use crate::httpserver::rate_limit::RateLimitConfig;
 use axum::{
+    body::{to_bytes, Body, BodyDataStream, Bytes},
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
 };
+use futures_util::stream::Stream;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -22,10 +24,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -747,6 +751,8 @@ pub fn create_mcp_router(
     session_control_plane: Arc<dyn SessionControlPlane>,
     session_store: Arc<dyn SessionStore>,
     rate_limit: Option<RateLimitConfig>,
+    local_base_url: String,
+    enable_access_log: bool,
 ) -> Router {
     let agent_operations = Arc::new(AgentOperationRegistry::default());
     spawn_idle_reaper(
@@ -794,21 +800,63 @@ pub fn create_mcp_router(
         allowed_origins,
     };
 
-    let router = Router::new()
-        .merge(
-            Router::new()
-                .nest_service("/mcp/chatbot", chatbot_service)
-                .layer(middleware::from_fn_with_state(chatbot_auth, authorize_mcp)),
-        )
-        .merge(
-            Router::new()
-                .nest_service("/mcp/agent", agent_service)
-                .layer(middleware::from_fn_with_state(agent_auth, authorize_mcp)),
-        );
+    let auto_init_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let chatbot_auto_init = AutoInitState {
+        client: auto_init_client.clone(),
+        local_base_url: local_base_url.clone(),
+        endpoint_path: "/mcp/chatbot",
+        session_cache: Arc::new(Mutex::new(None)),
+    };
+    let agent_auto_init = AutoInitState {
+        client: auto_init_client,
+        local_base_url,
+        endpoint_path: "/mcp/agent",
+        session_cache: Arc::new(Mutex::new(None)),
+    };
+
+    let chatbot_router = mcp_endpoint_router(
+        Router::new().nest_service("/mcp/chatbot", chatbot_service),
+        chatbot_auto_init,
+        chatbot_auth,
+        enable_access_log,
+    );
+    let agent_router = mcp_endpoint_router(
+        Router::new().nest_service("/mcp/agent", agent_service),
+        agent_auto_init,
+        agent_auth,
+        enable_access_log,
+    );
+
+    let router = Router::new().merge(chatbot_router).merge(agent_router);
     match rate_limit.and_then(|config| config.governor_layer()) {
         Some(layer) => router.layer(layer),
         None => router,
     }
+}
+
+/// 组装单个 MCP 端点的中间件链（从外到内）：鉴权 → 自动握手 → 访问日志 → 服务。
+/// 访问日志放在鉴权层内侧：未授权请求不值得为其缓冲最多 8MB 的请求体，
+/// 401/403 的拒绝记录由 `authorize_mcp` 的 warn 日志承担。
+fn mcp_endpoint_router(
+    endpoint: Router,
+    auto_init: AutoInitState,
+    auth: McpEndpointAuth,
+    enable_access_log: bool,
+) -> Router {
+    let endpoint = if enable_access_log {
+        endpoint.layer(middleware::from_fn(access_log_mcp))
+    } else {
+        endpoint
+    };
+    endpoint
+        .layer(middleware::from_fn_with_state(
+            auto_init,
+            auto_initialize_mcp,
+        ))
+        .layer(middleware::from_fn_with_state(auth, authorize_mcp))
 }
 
 fn spawn_idle_reaper(
@@ -1362,11 +1410,32 @@ async fn authorize_mcp(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if let Some(origin) = request.headers().get(header::ORIGIN) {
-        let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        if !auth.allowed_origins.contains(origin) {
+    let path = request.uri().path().to_string();
+    let has_auth = request.headers().get(header::AUTHORIZATION).is_some();
+
+    // 非 UTF-8 的 Origin 维持硬拒绝（fail closed）：读都读不出来的来源
+    // 不能悄悄混过白名单，且日志要能和“来源不在白名单”区分开。
+    let mut origin: Option<&str> = None;
+    if let Some(raw_origin) = request.headers().get(header::ORIGIN) {
+        let origin_str = match raw_origin.to_str() {
+            Ok(origin_str) => origin_str,
+            Err(_) => {
+                tracing::warn!(
+                    endpoint = %path,
+                    "mcp request rejected: non-utf8 origin header (403)"
+                );
+                return Err(StatusCode::FORBIDDEN);
+            }
+        };
+        if !auth.allowed_origins.contains(origin_str) {
+            tracing::warn!(
+                endpoint = %path,
+                origin = %origin_str,
+                "mcp request rejected: origin not allowed (403)"
+            );
             return Err(StatusCode::FORBIDDEN);
         }
+        origin = Some(origin_str);
     }
 
     let authorized = request
@@ -1378,9 +1447,351 @@ async fn authorize_mcp(
         .map(|token| token == auth.bearer_token.as_ref())
         .unwrap_or(false);
     if !authorized {
+        tracing::warn!(
+            endpoint = %path,
+            has_auth_header = has_auth,
+            origin = ?origin,
+            "mcp request rejected: invalid or missing bearer token (401)"
+        );
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(request).await)
+}
+
+/// 兼容跳过 initialize 的客户端：无 session id 的非 initialize 请求，
+/// 先自动向同端点发一次 initialize 拿 session id，注入请求头后转发。
+///
+/// - 拿到的 session id 会写回响应头，客户端后续请求可复用，也能主动
+///   DELETE 结束会话；
+/// - 最近一次的 session id 按 endpoint 缓存复用：免握手请求不会每个都
+///   新建一个无人回收的 SDK 传输会话（SDK 会话只能由 DELETE 终止），
+///   缓存会话已消失（404）时清缓存重新补握手；
+/// - GET（SSE 流）/DELETE（终止会话）没有“替客户端补握手”的语义，放行；
+/// - 补握手失败时降级为原样转发，由下游返回既有错误。
+#[derive(Clone)]
+struct AutoInitState {
+    client: reqwest::Client,
+    local_base_url: String,
+    endpoint_path: &'static str,
+    session_cache: Arc<Mutex<Option<String>>>,
+}
+
+const AUTO_INIT_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+fn cached_session(state: &AutoInitState) -> Option<String> {
+    state
+        .session_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn store_cached_session(state: &AutoInitState, session_id: &str) {
+    *state
+        .session_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id.to_owned());
+}
+
+fn clear_cached_session(state: &AutoInitState) {
+    *state
+        .session_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+fn with_session_header(mut response: Response, session_id: &HeaderValue) -> Response {
+    response
+        .headers_mut()
+        .insert("mcp-session-id", session_id.clone());
+    response
+}
+
+fn is_initialize_request(body_bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body_bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("method")
+                .and_then(|method| method.as_str())
+                .map(|method| method == "initialize")
+        })
+        .unwrap_or(false)
+}
+
+async fn auto_initialize_mcp(
+    State(state): State<AutoInitState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // 已有 session id → 直接放行
+    if request.headers().get("mcp-session-id").is_some() {
+        return next.run(request).await;
+    }
+
+    // GET/DELETE 语义上不适用自动握手：GET 是客户端主动开的 SSE 流、
+    // DELETE 是终止会话，直接放行由下游返回原有错误。
+    if matches!(*request.method(), Method::GET | Method::DELETE) {
+        return next.run(request).await;
+    }
+
+    let (mut parts, body) = request.into_parts();
+    let body_bytes = match to_bytes(body, AUTO_INIT_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from(format!("failed to read body: {err}")))
+                .expect("valid response");
+        }
+    };
+
+    if is_initialize_request(&body_bytes) {
+        return next
+            .run(Request::from_parts(parts, Body::from(body_bytes)))
+            .await;
+    }
+
+    // 复用缓存的会话；404 说明该会话已被终止（例如客户端 DELETE），
+    // 清缓存后走一遍完整的补握手。
+    if let Some(cached) = cached_session(&state) {
+        if let Ok(session_header) = HeaderValue::from_str(&cached) {
+            let pristine_parts = parts.clone();
+            parts
+                .headers
+                .insert("mcp-session-id", session_header.clone());
+            let request = Request::from_parts(parts, Body::from(body_bytes.clone()));
+            let response = next.clone().run(request).await;
+            if response.status() != StatusCode::NOT_FOUND {
+                return with_session_header(response, &session_header);
+            }
+            tracing::info!(
+                endpoint = state.endpoint_path,
+                "cached auto-initialize session is gone; re-initializing"
+            );
+            clear_cached_session(&state);
+            parts = pristine_parts;
+        } else {
+            clear_cached_session(&state);
+        }
+    }
+
+    let auth_header = parts.headers.get(header::AUTHORIZATION).cloned();
+    let init_url = format!("{}{}", state.local_base_url, state.endpoint_path);
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "auto-init",
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "auto-initialize", "version": "1.0"}
+        }
+    });
+
+    let mut init_req = state
+        .client
+        .post(&init_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body);
+    if let Some(auth) = auth_header {
+        init_req = init_req.header(header::AUTHORIZATION, auth);
+    }
+
+    let session_id = match init_req.send().await {
+        Ok(resp) => resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        Err(err) => {
+            tracing::warn!(%err, endpoint = state.endpoint_path, "auto-initialize request failed");
+            return next
+                .run(Request::from_parts(parts, Body::from(body_bytes)))
+                .await;
+        }
+    };
+
+    match session_id.and_then(|sid| {
+        HeaderValue::from_str(&sid)
+            .ok()
+            .map(|header_value| (sid, header_value))
+    }) {
+        Some((sid, session_header)) => {
+            tracing::info!(endpoint = state.endpoint_path, %sid, "auto-initialize succeeded");
+            store_cached_session(&state, &sid);
+            parts
+                .headers
+                .insert("mcp-session-id", session_header.clone());
+            let request = Request::from_parts(parts, Body::from(body_bytes));
+            with_session_header(next.run(request).await, &session_header)
+        }
+        None => {
+            tracing::warn!(
+                endpoint = state.endpoint_path,
+                "auto-initialize returned no session id"
+            );
+            next.run(Request::from_parts(parts, Body::from(body_bytes)))
+                .await
+        }
+    }
+}
+
+const ACCESS_LOG_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const ACCESS_LOG_PREVIEW_LEN: usize = 2048;
+
+// 截取 UTF-8 字符串到指定字节长度（不切断多字节字符）
+fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
+    if bytes.len() <= max_len {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut end = max_len;
+    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+        end -= 1;
+    }
+    let mut s = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    s.push_str("...(truncated)");
+    s
+}
+
+// 换行转义为字面文本，保证每条 access log 单行
+fn escape_body(s: &str) -> String {
+    s.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+/// 一条 access log 的全部字段。响应体是流式转发的，日志要等流结束才能
+/// 输出，字段先挂起在 tee 流上。
+struct AccessLogPending {
+    method: Method,
+    path: String,
+    jsonrpc_method: Option<String>,
+    has_session: bool,
+    status: StatusCode,
+    start: Instant,
+    req_body_log: String,
+}
+
+/// 响应体的流式 tee：数据帧原样转发，同时把前 ACCESS_LOG_PREVIEW_LEN
+/// 字节累积下来做日志预览；流结束（含出错/被丢弃）时输出访问日志。
+/// 因为从不整体缓冲响应体，SSE 保持流式语义，且任何预览采集的失败都
+/// 不会改写已经生成成功的响应。
+struct AccessLogTee {
+    inner: BodyDataStream,
+    captured: Vec<u8>,
+    pending: Option<AccessLogPending>,
+}
+
+impl AccessLogTee {
+    fn emit(&mut self, outcome: &'static str) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let elapsed = pending.start.elapsed();
+        let resp_body_log = escape_body(&truncate_utf8(&self.captured, ACCESS_LOG_PREVIEW_LEN));
+        tracing::info!(
+            method = %pending.method,
+            path = %pending.path,
+            jsonrpc_method = ?pending.jsonrpc_method,
+            has_session = pending.has_session,
+            status = %pending.status,
+            ?elapsed,
+            req_body = %pending.req_body_log,
+            resp_body = %resp_body_log,
+            outcome,
+            "mcp access log"
+        );
+    }
+}
+
+// BodyDataStream（及其内部的 axum Body）均为 Unpin，无需 pin 投影。
+impl Stream for AccessLogTee {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if this.captured.len() < ACCESS_LOG_PREVIEW_LEN {
+                    let remaining = ACCESS_LOG_PREVIEW_LEN - this.captured.len();
+                    let take = remaining.min(chunk.len());
+                    this.captured.extend_from_slice(&chunk[..take]);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.emit("response stream errored");
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.emit("completed");
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AccessLogTee {
+    fn drop(&mut self) {
+        // 客户端提前断开时 hyper 会直接丢弃响应体，此时也把日志补上。
+        if self.pending.is_some() {
+            self.emit("response stream dropped early");
+        }
+    }
+}
+
+// 记录每个 MCP 请求/响应的 method、path、jsonrpc method、body 预览、状态和耗时。
+// 仅在 `--log-file` 启用时挂载（位于鉴权层内侧）。请求体读取后重组转发；
+// 响应体用流式 tee 转发并采样预览，预览只截前 ACCESS_LOG_PREVIEW_LEN 字节，
+// 不会因响应超过任何上限而失败。
+async fn access_log_mcp(request: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+
+    let (parts, body) = request.into_parts();
+    let (jsonrpc_method, req_body_log, body) = match to_bytes(body, ACCESS_LOG_BODY_LIMIT).await {
+        Ok(bytes) => {
+            let jsonrpc_method = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("method")
+                        .and_then(|method| method.as_str())
+                        .map(str::to_owned)
+                });
+            let log = escape_body(&truncate_utf8(&bytes, ACCESS_LOG_PREVIEW_LEN));
+            (jsonrpc_method, log, Body::from(bytes))
+        }
+        Err(err) => {
+            tracing::warn!(%err, %path, "mcp request body too large to read for access log");
+            return Response::builder()
+                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                .body(Body::from(format!("request body too large: {err}")))
+                .expect("valid response");
+        }
+    };
+    let has_session = parts.headers.get("mcp-session-id").is_some();
+
+    let request = Request::from_parts(parts, body);
+    let response = next.run(request).await;
+
+    let (resp_parts, resp_body) = response.into_parts();
+    let tee = AccessLogTee {
+        inner: resp_body.into_data_stream(),
+        captured: Vec::new(),
+        pending: Some(AccessLogPending {
+            method,
+            path,
+            jsonrpc_method,
+            has_session,
+            status: resp_parts.status,
+            start,
+            req_body_log,
+        }),
+    };
+    Response::from_parts(resp_parts, Body::from_stream(tee))
 }
 
 #[cfg(test)]

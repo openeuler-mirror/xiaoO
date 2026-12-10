@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::Request as HttpRequest;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -559,7 +560,17 @@ fn existing_session_rejects_cross_endpoint_and_workspace_conflict() {
     );
 }
 
+/// 默认测试路由：`local_base_url` 指向一个必然拒绝连接的地址，任何
+/// 意外触发自动握手的用例都会走降级路径而不是悄悄依赖某个本机端口。
 fn test_router(workspace: &Path) -> Router {
+    test_router_with_options(workspace, "http://127.0.0.1:1".to_string(), false)
+}
+
+fn test_router_with_options(
+    workspace: &Path,
+    local_base_url: String,
+    enable_access_log: bool,
+) -> Router {
     let sessions = Arc::new(MockSessions);
     create_mcp_router(
         ResolvedMcpServerConfig {
@@ -575,6 +586,8 @@ fn test_router(workspace: &Path) -> Router {
         sessions,
         Arc::new(InMemorySessionStore::default()),
         None,
+        local_base_url,
+        enable_access_log,
     )
 }
 
@@ -782,6 +795,216 @@ async fn auth_covers_stream_get_and_session_delete() {
         let response = router.clone().oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
     }
+}
+
+#[tokio::test]
+async fn non_utf8_origin_is_rejected_without_bypassing_the_allowlist() {
+    let workspace = TempDir::new().expect("workspace");
+    let router = test_router(workspace.path());
+    let mut request = mcp_post("/mcp/chatbot", Some("chat-token"), initialize_body());
+    request.headers_mut().insert(
+        header::ORIGIN,
+        axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).expect("opaque origin header"),
+    );
+    let response = router.oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// 回归：访问日志层必须位于鉴权层内侧——未授权的超大请求体直接被 401
+/// 拒绝，而不是先按访问日志的 8MB 上限缓冲成 413。
+#[tokio::test]
+async fn access_log_rejects_unauthorized_oversized_bodies_before_buffering() {
+    let workspace = TempDir::new().expect("workspace");
+    let router = test_router_with_options(workspace.path(), "http://127.0.0.1:1".to_string(), true);
+    let oversized = vec![b'x'; 9 * 1024 * 1024];
+    let request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp/chatbot")
+        .header(header::HOST, "localhost")
+        .body(Body::from(oversized))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn access_log_preview_helpers_truncate_and_escape() {
+    // 多字节字符不被切断
+    assert_eq!(
+        super::truncate_utf8("中文abc".as_bytes(), 4),
+        "中...(truncated)"
+    );
+    assert_eq!(super::truncate_utf8("中文abc".as_bytes(), 64), "中文abc");
+    // 换行转义保证单行日志
+    assert_eq!(super::escape_body("a\r\nb"), "a\\r\\nb");
+}
+
+/// 回归（发现 5）：跳过 initialize 的客户端由服务端自动补握手，
+/// session id 写回响应头；后续免握手请求复用同一会话，客户端 DELETE
+/// 会话后，下一次免握手请求透明重建会话。
+#[tokio::test]
+async fn skipped_initialize_is_served_with_a_reusable_auto_session() {
+    let workspace = TempDir::new().expect("workspace");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let address = listener.local_addr().expect("listener address");
+    let router = test_router_with_options(workspace.path(), format!("http://{address}"), true);
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("serve mcp router");
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("test client");
+    let post_tools_list = || {
+        client
+            .post(format!("http://{address}/mcp/agent"))
+            .bearer_auth("agent-token")
+            .header("accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+    };
+
+    // 首个免握手请求：服务端补握手后正常应答，并回写 session id。
+    let first = post_tools_list().send().await.expect("first response");
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let first_session = first
+        .headers()
+        .get("mcp-session-id")
+        .expect("session id written back")
+        .to_str()
+        .expect("session id UTF-8")
+        .to_string();
+    let body = first.bytes().await.expect("first body");
+    let value = parse_mcp_response(&body);
+    assert!(
+        value["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "agent")),
+        "tools/list result: {value}"
+    );
+
+    // 第二个免握手请求复用缓存的会话（同一 session id，没有再建新会话）。
+    let second = post_tools_list().send().await.expect("second response");
+    assert_eq!(second.status(), reqwest::StatusCode::OK);
+    let second_session = second
+        .headers()
+        .get("mcp-session-id")
+        .expect("session id written back")
+        .to_str()
+        .expect("session id UTF-8")
+        .to_string();
+    assert_eq!(second_session, first_session);
+
+    // 客户端主动 DELETE 结束会话后，下一次免握手请求透明重建新会话。
+    let deleted = client
+        .delete(format!("http://{address}/mcp/agent"))
+        .bearer_auth("agent-token")
+        .header("mcp-session-id", &first_session)
+        .send()
+        .await
+        .expect("delete response");
+    assert!(
+        deleted.status().is_success(),
+        "delete terminated the session: {}",
+        deleted.status()
+    );
+    let third = post_tools_list().send().await.expect("third response");
+    assert_eq!(third.status(), reqwest::StatusCode::OK);
+    let third_session = third
+        .headers()
+        .get("mcp-session-id")
+        .expect("session id written back")
+        .to_str()
+        .expect("session id UTF-8")
+        .to_string();
+    assert_ne!(third_session, first_session);
+    let body = third.bytes().await.expect("third body");
+    let value = parse_mcp_response(&body);
+    assert!(
+        value["result"]["tools"].as_array().is_some(),
+        "tools/list result after re-initialize: {value}"
+    );
+}
+
+/// 回归（发现 5）：GET/DELETE 请求不做自动握手——把自动握手的目标指向
+/// 一个计数服务器，GET/DELETE 不应触发任何回环 initialize 拨号。
+#[tokio::test]
+async fn auto_handshake_skips_get_and_delete_methods() {
+    let workspace = TempDir::new().expect("workspace");
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counter = dials.clone();
+    let dial_recorder = Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    });
+    let dial_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dial recorder");
+    let dial_address = dial_listener.local_addr().expect("dial recorder address");
+    tokio::spawn(async move {
+        axum::serve(dial_listener, dial_recorder)
+            .await
+            .expect("serve dial recorder");
+    });
+
+    let router =
+        test_router_with_options(workspace.path(), format!("http://{dial_address}"), false);
+    for method in ["GET", "DELETE"] {
+        let request = HttpRequest::builder()
+            .method(method)
+            .uri("/mcp/chatbot")
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, "Bearer chat-token")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert!(
+            !response.status().is_success(),
+            "{method} without session must not succeed: {}",
+            response.status()
+        );
+    }
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        0,
+        "GET/DELETE must not trigger an auto-initialize dial"
+    );
+
+    // 对照：POST 免握手请求确实会做一次自动握手拨号。
+    let request = mcp_post(
+        "/mcp/chatbot",
+        Some("chat-token"),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let response = router.oneshot(request).await.expect("response");
+    assert!(
+        !response.status().is_success(),
+        "no usable session from the recorder, request must degrade: {}",
+        response.status()
+    );
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        1,
+        "a session-less POST must dial exactly one auto-initialize"
+    );
 }
 
 #[tokio::test]
