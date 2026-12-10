@@ -164,6 +164,12 @@ impl App {
             }
         }
 
+        // Quit confirmation is the topmost modal: Ctrl+C can be pressed from
+        // any screen (including the `/btw` overlay), so paint it last.
+        if self.state.quit_confirm_visible {
+            self.render_quit_confirm_dialog(frame, frame.area());
+        }
+
         // Copy-to-clipboard toasts (success mirrors opencode's
         // toast.show after copy; error informs of unsupported terminals).
         if self.state.copy_notice_active() {

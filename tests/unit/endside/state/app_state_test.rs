@@ -696,6 +696,7 @@ impl super::AppState {
             input_mode: InputMode::Editing,
             should_quit: false,
             quit_via_interrupt: false,
+            quit_confirm_visible: false,
             provider_dialog: None,
             models_dialog: None,
             sandbox_dialog: None,

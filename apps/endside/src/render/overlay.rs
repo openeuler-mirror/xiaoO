@@ -1308,6 +1308,45 @@ impl App {
         }
     }
 
+    pub(crate) fn render_quit_confirm_dialog(&self, frame: &mut Frame, area: Rect) {
+        let dialog_area = fit_popup_rect(area, area.width.clamp(40, 56), 7);
+
+        render_popup_backdrop(frame, dialog_area, area, self.state.theme.background);
+        let block = Block::default()
+            .title(" 退出 xiaoO ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.state.theme.border_active))
+            .style(Style::default().bg(self.state.theme.background))
+            .padding(Padding::horizontal(1));
+
+        let lines: Vec<Line<'_>> = vec![
+            Line::from(Span::styled(
+                "确定退出 xiaoO 吗？当前会话会在退出前自动保存。",
+                Style::default().fg(self.state.theme.foreground),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(
+                    "Enter 退出",
+                    Style::default()
+                        .fg(self.state.theme.foreground)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled("Esc 取消", Style::default().fg(self.state.theme.muted)),
+                Span::raw("  "),
+                Span::styled(
+                    "Ctrl+C 再次确认",
+                    Style::default().fg(self.state.theme.muted),
+                ),
+            ]),
+        ];
+
+        let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+        frame.render_widget(paragraph, dialog_area);
+    }
+
     pub(crate) fn render_api_key_dialog(
         &mut self,
         frame: &mut Frame,

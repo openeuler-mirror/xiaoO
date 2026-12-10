@@ -321,6 +321,94 @@ async fn ctrl_x_without_selection_is_a_noop_through_dispatch() {
     assert!(!app.state.should_quit);
 }
 
+// ── Ctrl+C quit confirmation ────────────────────────────────────────────────
+// Ctrl+C must ask before quitting so a stray SIGINT cannot throw away an
+// in-flight turn or a half-written prompt. Assertions use only observable
+// behaviour (`should_quit` / input state), so the same tests compile against
+// the pre-change tree and fail there.
+
+#[tokio::test]
+async fn ctrl_c_does_not_quit_before_confirmation() {
+    let mut app = test_app();
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .await
+        .expect("dispatch Ctrl+C");
+    assert!(
+        !app.state.should_quit,
+        "Ctrl+C must ask for confirmation instead of quitting"
+    );
+
+    // Esc dismisses the confirmation and keeps the TUI alive.
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::empty()))
+        .await
+        .expect("dispatch Esc");
+    assert!(!app.state.should_quit);
+    assert!(!app.state.quit_via_interrupt);
+
+    // Esc opens a 5ms window where stray sequence remnants are dropped (see
+    // `esc_discard_until`); real key presses are >50ms apart, tests are not.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Once the prompt is closed, typing reaches the input again.
+    app.handle_key_event(KeyEvent::new(
+        KeyCode::Char('k'),
+        event::KeyModifiers::empty(),
+    ))
+    .await
+    .expect("type after cancel");
+    assert_eq!(app.state.chat_state.input.value(), "k");
+}
+
+#[tokio::test]
+async fn enter_confirms_the_pending_quit() {
+    let mut app = test_app();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .await
+        .expect("dispatch Ctrl+C");
+    assert!(!app.state.should_quit);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::empty()))
+        .await
+        .expect("confirm quit");
+
+    assert!(app.state.should_quit);
+    assert!(
+        app.state.quit_via_interrupt,
+        "a confirmed Ctrl+C exit keeps the interrupt auto-save path"
+    );
+}
+
+#[tokio::test]
+async fn second_ctrl_c_confirms_the_pending_quit() {
+    let mut app = test_app();
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    app.handle_key_event(ctrl_c).await.expect("first Ctrl+C");
+    assert!(!app.state.should_quit);
+    app.handle_key_event(ctrl_c).await.expect("second Ctrl+C");
+
+    assert!(app.state.should_quit);
+    assert!(app.state.quit_via_interrupt);
+}
+
+#[tokio::test]
+async fn raw_interrupt_byte_also_asks_before_quitting() {
+    let mut app = test_app();
+    app.handle_key_event(KeyEvent::new(
+        KeyCode::Char('\x03'),
+        event::KeyModifiers::empty(),
+    ))
+    .await
+    .expect("dispatch raw 0x03");
+    assert!(!app.state.should_quit);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::empty()))
+        .await
+        .expect("confirm quit");
+    assert!(app.state.should_quit);
+}
+
 /// Ctrl+Insert and Ctrl+Shift+Insert both copy the selection through the
 /// real dispatch (`is_copy_chord` accepts either modifier set).
 #[tokio::test]
