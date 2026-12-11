@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use agent_contracts::CompressionPipeline;
 use agent_types::CompletionConfig;
-use llm_client::LlmProviderWrapper;
+use llm_client::{LlmProviderWrapper, RetryBudget};
 
 use crate::{
     CompactResult, ContextManager, ContextManagerConfig, ContextThresholds, RoughTokenEstimator,
@@ -33,6 +33,7 @@ pub struct CompactOverrides {
     pub summary_max_tokens: Option<usize>,
     pub summary_preserve_tail: Option<usize>,
     pub summary_llm_max_tokens: Option<usize>,
+    pub summary_llm_attempt_timeout_secs: Option<u64>,
 }
 
 // --- Default constants (single source of truth) -----------------------------
@@ -44,6 +45,15 @@ pub const DEFAULT_SUMMARY_MAX_TOKENS: usize = 1024;
 pub const DEFAULT_SUMMARY_PRESERVE_TAIL: usize = 4;
 pub const DEFAULT_SUMMARY_LLM_MAX_TOKENS: usize = 4096;
 pub const DEFAULT_SUMMARY_TEMPERATURE: f64 = 0.2;
+
+/// Default per-attempt timeout for the background summary LLM call, derived
+/// from [`RetryBudget::background_default_attempt_timeout`].
+pub fn default_summary_llm_attempt_timeout_secs() -> u64 {
+    RetryBudget::background_default_attempt_timeout().as_secs()
+}
+
+/// Sanity ceiling (24h) for `llm_attempt_timeout_secs`.
+pub const MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS: u64 = 86_400;
 
 // --- Estimator tuning (mirrors the original local-CLI values) --------------
 
@@ -96,6 +106,9 @@ pub fn build_context_manager(
             preserve_tail_messages: ov
                 .summary_preserve_tail
                 .unwrap_or(DEFAULT_SUMMARY_PRESERVE_TAIL),
+            llm_attempt_timeout_secs: ov
+                .summary_llm_attempt_timeout_secs
+                .unwrap_or_else(default_summary_llm_attempt_timeout_secs),
         },
     };
 

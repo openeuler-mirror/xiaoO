@@ -1,7 +1,8 @@
 use serde::Serialize;
 use xiaoo_api::llm::{
-    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO, DEFAULT_SUMMARY_LLM_MAX_TOKENS,
-    DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
+    default_summary_llm_attempt_timeout_secs, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO,
+    DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
+    MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
 };
 
 use crate::daemon_config::{CompactConfig, DaemonConfig};
@@ -20,6 +21,7 @@ pub struct EffectiveCompactConfig {
     pub summary_max_tokens: usize,
     pub summary_preserve_tail: usize,
     pub summary_llm_max_tokens: usize,
+    pub summary_llm_attempt_timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +85,24 @@ pub fn compact_issues(config: &CompactConfig) -> Vec<CompactIssue> {
             );
         }
     }
+    if effective.summary_llm_attempt_timeout_secs == 0 {
+        issue(
+            &mut errors,
+            "compact.summary_llm_attempt_timeout_secs",
+            "out_of_range",
+            "该值必须大于 0",
+        );
+    } else if effective.summary_llm_attempt_timeout_secs > MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS {
+        issue(
+            &mut errors,
+            "compact.summary_llm_attempt_timeout_secs",
+            "out_of_range",
+            format!(
+                "该值过大（上限 {}，超过一整天通常意味着单位写错）；慢模型/网关建议 300–600",
+                MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
+            ),
+        );
+    }
     errors
 }
 
@@ -103,6 +123,9 @@ fn effective_config(config: Option<&CompactConfig>) -> EffectiveCompactConfig {
         summary_llm_max_tokens: config
             .and_then(|value| value.summary_llm_max_tokens)
             .unwrap_or(DEFAULT_SUMMARY_LLM_MAX_TOKENS),
+        summary_llm_attempt_timeout_secs: config
+            .and_then(|value| value.summary_llm_attempt_timeout_secs)
+            .unwrap_or_else(default_summary_llm_attempt_timeout_secs),
     }
 }
 
@@ -119,6 +142,10 @@ fn configured_fields(config: &CompactConfig) -> Vec<&'static str> {
         (
             "summary_llm_max_tokens",
             config.summary_llm_max_tokens.is_some(),
+        ),
+        (
+            "summary_llm_attempt_timeout_secs",
+            config.summary_llm_attempt_timeout_secs.is_some(),
         ),
     ] {
         if configured {

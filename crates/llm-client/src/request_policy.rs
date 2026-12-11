@@ -16,15 +16,13 @@ pub(crate) const REQUEST_TOTAL_BUDGET: Duration = Duration::from_secs(180);
 /// (600s) so one hung call cannot consume the whole turn budget.
 pub(crate) const REQUEST_OVERALL_BUDGET: Duration = Duration::from_secs(360);
 
-/// Per-attempt budget for a background non-streaming call. Background
-/// prompts can still be large, so the value stays generous enough for
-/// slow-but-healthy completions, while a hung upstream cannot occupy a
-/// background worker for the foreground budget's minutes.
-pub(crate) const BACKGROUND_REQUEST_TOTAL_BUDGET: Duration = Duration::from_secs(120);
+/// Retry allowance for a background call: exactly two attempts, no overall
+/// budget — the per-attempt timeout and capped backoff bound the wall clock.
+pub(crate) const BACKGROUND_MAX_RETRIES: u32 = 1;
 
-/// Overall budget across all attempts of one background non-streaming call:
-/// two full-length attempts.
-pub(crate) const BACKGROUND_REQUEST_OVERALL_BUDGET: Duration = Duration::from_secs(240);
+/// Default per-attempt timeout for a background non-streaming call; the
+/// `[compact] summary_llm_attempt_timeout_secs` default derives from it.
+pub(crate) const BACKGROUND_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// TCP/TLS connect budget. Connect is fast and never the bottleneck.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -128,25 +126,30 @@ where
         Some(REQUEST_OVERALL_BUDGET),
         MAX_NON_STREAM_RETRIES,
         MAX_NON_STREAM_RETRIES,
+        None,
         || true,
     )
     .await
 }
 
-/// Background variant of [`run`]: off-path callers (compaction, memory
-/// summary) get a much shorter overall budget so a hung upstream cannot hold
-/// a worker for the foreground cap.
-pub(crate) async fn run_background<T, F, Fut>(call: F) -> Result<T, LlmError>
+/// Background variant of [`run`]: two attempts with a caller-supplied
+/// per-attempt budget; backoff is capped at [`MAX_RETRY_BACKOFF`] so the
+/// wall-clock bound stays `2 * attempt_timeout + 5s`.
+pub(crate) async fn run_background_with_budget<T, F, Fut>(
+    call: F,
+    attempt_timeout: Duration,
+) -> Result<T, LlmError>
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, LlmError>>,
 {
     run_with_budget(
         call,
-        Some(BACKGROUND_REQUEST_TOTAL_BUDGET),
-        Some(BACKGROUND_REQUEST_OVERALL_BUDGET),
-        MAX_NON_STREAM_RETRIES,
-        MAX_NON_STREAM_RETRIES,
+        Some(attempt_timeout),
+        None,
+        BACKGROUND_MAX_RETRIES,
+        BACKGROUND_MAX_RETRIES,
+        Some(MAX_RETRY_BACKOFF),
         || true,
     )
     .await
@@ -181,17 +184,20 @@ where
         None,
         MAX_STREAM_RETRIES,
         MAX_STREAM_RATE_LIMIT_RETRIES,
+        None,
         can_retry,
     )
     .await
 }
 
+/// Shared retry loop.
 pub(crate) async fn run_with_budget<T, F, Fut>(
     mut call: F,
     attempt_budget: Option<Duration>,
     overall_budget: Option<Duration>,
     max_retries: u32,
     rate_limit_retries: u32,
+    backoff_cap: Option<Duration>,
     can_retry: impl Fn() -> bool,
 ) -> Result<T, LlmError>
 where
@@ -210,6 +216,7 @@ where
             return Err(LlmError::RetryExhausted {
                 attempts: attempt,
                 message: "request budget exhausted before the next attempt".to_string(),
+                timed_out: false,
             });
         }
         // Keep each attempt inside what is left of the overall budget so one
@@ -252,9 +259,11 @@ where
             return Err(LlmError::RetryExhausted {
                 attempts: attempt.saturating_add(1),
                 message: error.to_string(),
+                timed_out: error.is_timeout(),
             });
         }
         let backoff = retry_backoff(&error, attempt);
+        let backoff = backoff_cap.map_or(backoff, |cap| backoff.min(cap));
         // Sleeping past the overall deadline cannot succeed: report the
         // failure now instead of stalling the caller for nothing.
         if let Some(deadline) = overall_deadline {
@@ -265,6 +274,7 @@ where
                 return Err(LlmError::RetryExhausted {
                     attempts: attempt + 1,
                     message: error.to_string(),
+                    timed_out: error.is_timeout(),
                 });
             }
         }

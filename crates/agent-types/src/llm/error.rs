@@ -45,10 +45,29 @@ pub enum LlmError {
     Timeout,
 
     #[error("LLM request failed after {attempts} attempts: {message}")]
-    RetryExhausted { attempts: u32, message: String },
+    RetryExhausted {
+        attempts: u32,
+        message: String,
+        /// Whether the last attempt failed as a timeout.
+        timed_out: bool,
+    },
 
     #[error("cancelled")]
     Cancelled,
+}
+
+impl LlmError {
+    /// Whether this error is a timeout: `Timeout`, a reqwest timeout surfaced
+    /// as `HttpError` (message prefixed with `"Request timeout: "`), or the
+    /// last error of a `RetryExhausted` chain.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            LlmError::Timeout => true,
+            LlmError::HttpError(message) => message.starts_with("Request timeout: "),
+            LlmError::RetryExhausted { timed_out, .. } => *timed_out,
+            _ => false,
+        }
+    }
 }
 
 impl From<std::io::Error> for LlmError {

@@ -28,7 +28,7 @@ Configuration items covered in this guide:
 | `[llm]` | LLM provider configuration | [View Details](#llm---llm-provider-configuration) |
 | `[subagent]` ⭐ | Predefined subagent roles (all modes) | [View Details](#subagent---predefined-subagent-roles-new) |
 | `[skills]` | Skills configuration (dirs/allow_scripts/disabled/max-listing-description-chars) | [View Details](#skills---skills-configuration) |
-| `[compact]` | Context compression strategy (CLI/Daemon only; TUI ignores this section) | [View Details](#compact---context-compression-strategy) |
+| `[compact]` | Context compression strategy (all modes) | [View Details](#compact---context-compression-strategy) |
 | `[trace]` | Tracing/Observability | [View Details](#trace---tracingobservability) |
 | `[hooker]` | Hooker configuration | [View Details](#hooker---hooker-configuration) |
 | `[operation_backend]` | CLI/TUI operation backend configuration | [View Details](#operation_backend---operation-backend-configuration) |
@@ -643,14 +643,15 @@ For detailed skills usage instructions, please refer to [skill_usage.md](./skill
 
 ## [compact] - Context Compression Strategy
 
-**Applicable to**: CLI ✅ | TUI ❌ | Daemon ✅
+**Applicable to**: CLI ✅ | TUI ✅ | Daemon ✅
 
-> **Note**: TUI does not read `[compact]`; in remote (daemon) mode the daemon
-> builds the compression pipeline from its own `[compact]` section. The
-> `[compact]` section is **optional** in both CLI and Daemon configs: when it
-> is missing, a real `ContextManager` is constructed using built-in default
+> **Note**: the `[compact]` section is **optional** in all three modes: when
+> it is missing, a real `ContextManager` is constructed using built-in default
 > thresholds (0.75 / 0.9). Compression is never silently disabled —
-> omit the section to accept the defaults.
+> omit the section to accept the defaults. In remote (daemon) mode the daemon
+> builds the compression pipeline from its **own** `[compact]` section; the
+> `[compact]` of the connecting TUI is not consulted, so tune the daemon's
+> config file there.
 
 Controls context management strategy for long conversations:
 
@@ -661,7 +662,17 @@ blocking_ratio = 0.9                 # Ratio entering blocking stage
 summary_max_tokens = 1024            # Token budget for summary
 summary_preserve_tail = 4            # Recent messages to preserve after summary
 summary_llm_max_tokens = 4096        # Summary LLM call max_tokens
+summary_llm_attempt_timeout_secs = 120  # Per-attempt timeout for the summary LLM call (2 attempts)
 ```
+
+`summary_llm_attempt_timeout_secs`: when the context window fills up, the
+auto-compact background call asks the model for a structured summary. The call
+runs at most **two attempts, each bounded by this timeout** (worst case
+≈ 2×timeout + ≤5s backoff, even when the upstream is rate-limited). Valid
+range: greater than 0 and at most 86400 (24h) — values beyond that are
+rejected as typos. If your model or gateway is slow and the turn
+fails with `compression error: ... llm error: ... timeout`, increase this
+value (e.g. `300`).
 
 ---
 

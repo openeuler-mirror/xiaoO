@@ -446,6 +446,7 @@ pub(crate) async fn build_runtime_config_from_inputs(
         )
         .await,
         compression_pipeline: None,
+        compact: Some((&inputs.agent_config.compact).into()),
         llm_provider: None,
         trace: inputs
             .agent_config

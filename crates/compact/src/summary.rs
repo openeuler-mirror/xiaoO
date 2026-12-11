@@ -1,17 +1,43 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use agent_contracts::TokenEstimator;
 use agent_llm::{ChatMessageExt, CompletionConfigExt, LlmRequestExt, MessageRoleExt};
-use agent_types::{ChatMessage, CompletionConfig, ContentBlock, LlmRequest, ResponseFormat};
+use agent_types::{
+    ChatMessage, CompletionConfig, ContentBlock, LlmError, LlmRequest, ResponseFormat,
+};
 use llm_client::{LlmProviderWrapper, RetryBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::{CompactError, CompactResult};
 
+/// Floor for the timeout hint's suggested value.
+const MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS: u64 = 300;
+
+/// Timeouts map to the hinted variant; other errors pass through.
+fn map_summary_llm_error(error: LlmError, timeout_secs: u64) -> CompactError {
+    if error.is_timeout() {
+        CompactError::SummaryLlmTimeout {
+            source: error,
+            timeout_secs,
+            attempts: RetryBudget::background_attempts(),
+            suggestion_secs: timeout_secs
+                .saturating_mul(2)
+                .max(MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS)
+                .min(crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS),
+        }
+    } else {
+        CompactError::Llm(error)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SummaryCompressionBudget {
     pub max_summary_tokens: usize,
     pub preserve_tail_messages: usize,
+    /// Per-attempt timeout for the summary LLM call.
+    #[serde(default = "crate::defaults::default_summary_llm_attempt_timeout_secs")]
+    pub llm_attempt_timeout_secs: u64,
 }
 
 impl SummaryCompressionBudget {
@@ -25,6 +51,17 @@ impl SummaryCompressionBudget {
         if self.preserve_tail_messages == 0 {
             return Err(CompactError::InvalidConfiguration {
                 message: "preserve_tail_messages must be greater than zero".to_string(),
+            });
+        }
+
+        if self.llm_attempt_timeout_secs == 0
+            || self.llm_attempt_timeout_secs > crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
+        {
+            return Err(CompactError::InvalidConfiguration {
+                message: format!(
+                    "llm_attempt_timeout_secs must be in 1..={}",
+                    crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
+                ),
             });
         }
 
@@ -126,8 +163,14 @@ pub async fn summarize_messages_with_previous(
         provider.capabilities().supports_json_mode,
     )?;
     let response = provider
-        .complete_with_budget(&request, RetryBudget::Background)
-        .await?;
+        .complete_with_budget(
+            &request,
+            RetryBudget::Background {
+                attempt_timeout: Duration::from_secs(budget.llm_attempt_timeout_secs),
+            },
+        )
+        .await
+        .map_err(|error| map_summary_llm_error(error, budget.llm_attempt_timeout_secs))?;
     let compact_summary = parse_compact_summary_response(response.message.text.as_deref())?;
     let merged_lines = build_summary_lines(
         messages.len(),

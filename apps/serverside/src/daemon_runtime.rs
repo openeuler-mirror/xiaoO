@@ -1278,13 +1278,7 @@ fn build_compression_pipeline(
     // passthrough fallback would leave the agent loop emitting
     // `Pre-check failed` / `context compression triggered` with `removed=0`
     // forever.
-    let overrides = compact.map(|c| CompactOverrides {
-        auto_compact_ratio: c.auto_compact_ratio,
-        blocking_ratio: c.blocking_ratio,
-        summary_max_tokens: c.summary_max_tokens,
-        summary_preserve_tail: c.summary_preserve_tail,
-        summary_llm_max_tokens: c.summary_llm_max_tokens,
-    });
+    let overrides = compact.map(CompactOverrides::from);
     build_context_manager(overrides.as_ref(), Arc::clone(llm_provider))
         .map_err(|e| anyhow::anyhow!("context manager: {e}"))
 }

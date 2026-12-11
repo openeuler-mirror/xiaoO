@@ -442,6 +442,43 @@ kind = "local"
 }
 
 #[test]
+fn tui_parses_and_preserves_compact_section() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[llm]
+provider = "openai"
+model = "gpt-4o"
+
+[compact]
+summary_llm_attempt_timeout_secs = 300
+auto_compact_ratio = 0.7
+"#,
+    )
+    .expect("write config");
+
+    let config = Config::load_from(&path).expect("load config");
+    assert_eq!(config.compact.summary_llm_attempt_timeout_secs, Some(300));
+    assert_eq!(config.compact.auto_compact_ratio, Some(0.7));
+    assert_eq!(config.compact.blocking_ratio, None);
+
+    let persisted = config.save_to(&path).expect("save config");
+    let reparsed = Config::load_from(&path).expect("reload config");
+    assert_eq!(reparsed.compact, config.compact);
+    assert!(persisted.contains("summary_llm_attempt_timeout_secs = 300"));
+
+    let bare = temp.path().join("bare.toml");
+    std::fs::write(&bare, "[llm]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n")
+        .expect("write bare config");
+    let empty = Config::load_from(&bare).expect("load bare config");
+    assert!(empty.compact.is_empty());
+    let saved = empty.save_to(&bare).expect("save bare config");
+    assert!(!saved.contains("[compact]"));
+}
+
+#[test]
 fn imported_json_mcp_servers_are_runtime_only_when_tui_saves() {
     let temp = tempdir().expect("tempdir");
     let config_path = temp.path().join("config.toml");

@@ -1,6 +1,6 @@
 use crate::backend::GatewayBackendConfig;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -72,13 +72,35 @@ impl FlatLlmConnectionTarget for LlmSection {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct CompactSection {
     pub auto_compact_ratio: Option<f64>,
     pub blocking_ratio: Option<f64>,
     pub summary_max_tokens: Option<usize>,
     pub summary_preserve_tail: Option<usize>,
     pub summary_llm_max_tokens: Option<usize>,
+    pub summary_llm_attempt_timeout_secs: Option<u64>,
+}
+
+impl CompactSection {
+    /// True when no key is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Maps `[compact]` onto the shared override struct.
+impl From<&CompactSection> for xiaoo_api::llm::CompactOverrides {
+    fn from(section: &CompactSection) -> Self {
+        Self {
+            auto_compact_ratio: section.auto_compact_ratio,
+            blocking_ratio: section.blocking_ratio,
+            summary_max_tokens: section.summary_max_tokens,
+            summary_preserve_tail: section.summary_preserve_tail,
+            summary_llm_max_tokens: section.summary_llm_max_tokens,
+            summary_llm_attempt_timeout_secs: section.summary_llm_attempt_timeout_secs,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

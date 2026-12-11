@@ -54,15 +54,33 @@ pub struct RequestPolicy {
 /// call's multi-minute overall budget: it would otherwise hold a worker while
 /// a hung upstream runs out the clock. Foreground callers keep the generous
 /// budget needed for slow-but-healthy gateways.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryBudget {
     /// Default for user-facing completions: tolerates slow-but-healthy
     /// gateways at the cost of a longer worst-case wait.
-    #[default]
     Foreground,
-    /// Background work (compaction, memory summary): a much shorter overall
-    /// bound so a hung upstream cannot occupy a worker for minutes.
-    Background,
+    /// Background work: two attempts, each bounded by `attempt_timeout`,
+    /// with no overall budget.
+    Background { attempt_timeout: Duration },
+}
+
+impl RetryBudget {
+    /// Default background profile: 120s per attempt.
+    pub fn background_default() -> Self {
+        Self::Background {
+            attempt_timeout: Self::background_default_attempt_timeout(),
+        }
+    }
+
+    /// The default background per-attempt timeout.
+    pub fn background_default_attempt_timeout() -> Duration {
+        crate::request_policy::BACKGROUND_ATTEMPT_TIMEOUT
+    }
+
+    /// Total attempts a background call runs (initial plus retries).
+    pub fn background_attempts() -> u32 {
+        crate::request_policy::BACKGROUND_MAX_RETRIES.saturating_add(1)
+    }
 }
 
 impl LlmProviderWrapper {
@@ -712,14 +730,19 @@ impl LlmProviderWrapper {
                         policy.overall_timeout,
                         policy.retry_count,
                         policy.retry_count,
+                        None,
                         || true,
                     )
                     .await
                 }
                 None => crate::request_policy::run(|_| self.inner.complete(request)).await,
             },
-            RetryBudget::Background => {
-                crate::request_policy::run_background(|_| self.inner.complete(request)).await
+            RetryBudget::Background { attempt_timeout } => {
+                crate::request_policy::run_background_with_budget(
+                    |_| self.inner.complete(request),
+                    attempt_timeout,
+                )
+                .await
             }
         }
     }
@@ -749,6 +772,7 @@ impl LlmProviderWrapper {
                     None,
                     policy.retry_count,
                     policy.retry_count,
+                    None,
                     can_retry,
                 )
                 .await
@@ -871,7 +895,7 @@ impl LlmProviderWrapper {
         if let (
             Some(policy),
             ScopedCall::Complete {
-                budget: RetryBudget::Background,
+                budget: RetryBudget::Background { .. },
             },
         ) = (self.request_policy, &call)
         {

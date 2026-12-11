@@ -56,6 +56,8 @@ pub struct HostedSessionRuntimeConfig {
     pub request_headers: llm_client::RequestHeadersConfig,
     pub visible_tool_names: Option<Vec<String>>,
     pub compression_pipeline: Option<Arc<dyn CompressionPipeline>>,
+    /// `[compact]` overrides used when `compression_pipeline` is `None`.
+    pub compact: Option<compact::CompactOverrides>,
     pub llm_provider: Option<Arc<LlmProviderWrapper>>,
     pub trace: Value,
     pub hooker: HookerRegistryConfig,
@@ -227,6 +229,22 @@ impl HostedSessionRuntimeResolver {
             }
         }
     }
+
+    /// A caller-supplied pipeline wins; otherwise build a `ContextManager`
+    /// from the caller's `[compact]` overrides. Invalid overrides fail the
+    /// resolve.
+    fn build_compression_pipeline(
+        &self,
+        llm_provider: &Arc<LlmProviderWrapper>,
+    ) -> Result<Arc<dyn CompressionPipeline>, SessionRuntimeResolveError> {
+        if let Some(pipeline) = self.config.compression_pipeline.clone() {
+            return Ok(pipeline);
+        }
+        compact::build_context_manager(self.config.compact.as_ref(), Arc::clone(llm_provider))
+            .map_err(|error| SessionRuntimeResolveError::ResolveFailed {
+                message: format!("invalid [compact] section: {error}"),
+            })
+    }
 }
 
 #[async_trait]
@@ -337,6 +355,8 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             }
         }
 
+        let compression_pipeline = self.build_compression_pipeline(&llm_provider)?;
+
         Ok(ResolvedSessionRuntime {
             descriptor,
             entry_kind: request.entry.kind.clone(),
@@ -357,7 +377,7 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             },
             bindings: self.bindings.clone(),
             trace: self.config.trace.clone(),
-            compression_pipeline: self.config.compression_pipeline.clone(),
+            compression_pipeline: Some(compression_pipeline),
             hooker: self.config.hooker.clone(),
             operation_backend: self.config.operation_backend.clone(),
             backend_workspace_root: self.config.descriptor.workspace_root.clone(),
