@@ -53,6 +53,54 @@ fn assert_max_tokens(response: &Value) {
 }
 
 #[tokio::test]
+async fn prompt_failure_reports_safe_model_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let config = format!(
+        "[limits]\nretry_count = 0\nllm_attempt_timeout_ms = 500\n{}",
+        profile("test", "test-model", &endpoint, "ACP_TEST_KEY")
+    );
+    let (mut agent, session) = start_configured_fixture(root.path(), config, false).await;
+    let provider = tokio::spawn(async move {
+        for (status, request_id) in [(401, "fixture-req"), (400, "isolated-test-token")] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(format!(
+                "HTTP/1.1 {status} Error\r\nX-Request-Id: {request_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+        }
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        std::future::pending::<()>().await;
+    });
+    for (id, expected) in [
+        (
+            3,
+            json!({"httpStatus":401,"requestId":"fixture-req","timedOut":false}),
+        ),
+        (4, json!({"httpStatus":400,"timedOut":false})),
+        (5, json!({"timedOut":true})),
+    ] {
+        let response = agent
+            .request(
+                id,
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":"reply"}]}),
+            )
+            .await;
+        assert_eq!(
+            response["error"]["data"]["modelError"], expected,
+            "{response}"
+        );
+    }
+    provider.abort();
+}
+
+#[tokio::test]
 async fn anthropic_crlf_stream_reports_max_tokens() {
     assert_anthropic_stop(true, "max_tokens").await;
 }

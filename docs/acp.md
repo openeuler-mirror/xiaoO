@@ -139,7 +139,8 @@ totals for the prompt, including reasoning in completion counts where the
 provider includes it. `complete` indicates observed counts for completed
 requests, `partial` indicates an incomplete observation and `unavailable`
 uses null counts. When a prompt fails, usage is attached to the JSON-RPC
-error as `error.data.usage`.
+error as `error.data.usage`. Model failures also report `error.data.modelError`
+with `timedOut` and, when available, `httpStatus` and a redacted `requestId`.
 
 ## Client workspace tools
 
@@ -152,26 +153,29 @@ permission = "ask"
 exclusive_writer = true
 ```
 
-`ask` sends `session/request_permission` for each workspace tool call with
-`allow_once` and `reject_once` options. A rejection or an unanswered request
-fails the call. Use `preauthorized` when the launcher delegates approval
-entirely to a trusted client. The client applies its own policy to every
-callback in both modes. The in-memory tools do not request workspace access.
+`ask` sends `session/request_permission` before each workspace or MCP tool
+call. The request includes the ACP tool kind and offers `allow_once` and
+`reject_once`. In-memory tools run without a separate permission request.
+Selecting `reject_once` ends the prompt with `stopReason: "cancelled"`.
+The denied call is reported as failed without executing, and the idle export
+keeps the completed calls from that prompt. An unanswered request fails the
+call. With `preauthorized`, the client applies its own policy to the delegated
+callbacks, as it does in ask mode.
 
 | Tool | Required client capabilities |
 | --- | --- |
 | `bash`, `glob`, `grep` | `terminal` |
 | `file_read` | `terminal` and `fs.readTextFile` |
 | `file_write`, `file_edit` | `terminal`, `fs.readTextFile`, `fs.writeTextFile`, and launcher setting `exclusive_writer = true` |
-| `todo_write`, `ask_user_question` | Coding mode |
+| `todo_write` | Coding mode |
+| `ask_user_question` | Coding mode with interactive elicitation enabled |
 
 `_org.openeuler.xiaoo/tools/list` accepts `{ "sessionId": "..." }` and
 returns the session's active tool names and sources as
 `{ "tools": [{ "name": "...", "source": "builtin" }] }`.
-Tool progress and todo plans use `session/update`. An actual
-`ask_user_question` call in unattended mode ends the prompt with
-`interaction_required`. For interactive clients, set `allow_interaction = true` in `[delegation]`
-and advertise `clientCapabilities.elicitation.form`. Then select
+Tool progress and todo plans use `session/update`. To add `ask_user_question`
+to the session's tools, set `allow_interaction = true` in `[delegation]`,
+advertise `clientCapabilities.elicitation.form`, and select
 `interaction = interactive` through `session/set_config_option` while idle.
 Questions use standard `elicitation/create` form requests tied to the tool
 call. Use `question_timeout_ms` to set a deadline for an answer.

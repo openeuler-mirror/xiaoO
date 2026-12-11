@@ -12,9 +12,72 @@ pub(crate) use redaction::ErrorRedactor;
 
 use crate::request_policy::RATE_LIMITED_BACKOFF_CAP;
 
+/// Safe transport diagnostics for a failed model call.
+#[derive(Default, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFailure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub timed_out: bool,
+}
+
+tokio::task_local! {
+    static MODEL_FAILURE: std::cell::RefCell<ModelFailure>;
+}
+
+pub(crate) async fn observe_failure<T>(
+    call: impl std::future::Future<Output = Result<T, LlmError>>,
+    observe: &(dyn Fn(Option<ModelFailure>) + Send + Sync),
+) -> Result<T, LlmError> {
+    let (result, mut failure) = MODEL_FAILURE
+        .scope(Default::default(), async {
+            let result = call.await;
+            (result, MODEL_FAILURE.with(|slot| slot.take()))
+        })
+        .await;
+    failure.timed_out |= matches!(&result, Err(LlmError::Timeout));
+    observe(result.is_err().then_some(failure));
+    result
+}
+
+pub(crate) fn begin_model_attempt() {
+    let _ = MODEL_FAILURE.try_with(|slot| slot.replace(ModelFailure::default()));
+}
+
+pub(crate) fn record_model_timeout() {
+    let _ = MODEL_FAILURE.try_with(|slot| slot.borrow_mut().timed_out = true);
+}
+
+pub(crate) fn record_model_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    redactor: &ErrorRedactor,
+) {
+    let _ = MODEL_FAILURE.try_with(|slot| {
+        let request_id = ["x-request-id", "request-id", "x-goog-request-id"]
+            .into_iter()
+            .find_map(|name| headers.get(name)?.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                    && redactor.diagnostic(id).as_ref() == *id
+            });
+        *slot.borrow_mut() = ModelFailure {
+            http_status: Some(status.as_u16()),
+            request_id: request_id.map(str::to_owned),
+            timed_out: false,
+        };
+    });
+}
+
 pub(crate) fn map_reqwest_error_raw(err: reqwest::Error) -> LlmError {
     let cause_chain = render_error_chain(&err);
     if err.is_timeout() {
+        record_model_timeout();
         LlmError::HttpError(format!(
             "Request timeout: {} | cause chain: {}",
             err, cause_chain

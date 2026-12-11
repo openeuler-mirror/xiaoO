@@ -74,6 +74,7 @@ async fn cancelled_mcp_start_finishes_announced_tool() {
         inner: Arc::new(UncalledMcpTool),
         client: client.clone(),
         external: true,
+        admission: None,
     };
     let call = FinalToolCall {
         tool_name: "mcp__fixture__ping".into(),

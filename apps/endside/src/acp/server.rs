@@ -665,7 +665,7 @@ impl Server {
         let tools = match requested_tools(selected).and_then(|tools| {
             session
                 .runtime
-                .turn_tool_names(tools.as_deref())
+                .turn_tool_names(tools.as_deref(), state.interaction)
                 .map_err(|_| invalid("requested tool is outside the session allowlist"))
         }) {
             Ok(tools) => tools,
@@ -704,6 +704,7 @@ impl Server {
             let mut capture = PromptCapture {
                 history,
                 changed_workspace: false,
+                permission_rejected: false,
             };
             let mut result = run_prompt(
                 &task_session,
@@ -716,10 +717,9 @@ impl Server {
             )
             .await;
             let mut state = task_session.state.lock().await;
-            if result
-                .as_ref()
-                .is_ok_and(|response| response.stop_reason != acp::StopReason::Cancelled)
-            {
+            if result.as_ref().is_ok_and(|response| {
+                response.stop_reason != acp::StopReason::Cancelled || capture.permission_rejected
+            }) {
                 state.history = capture.history;
             } else {
                 state.export_blocked |= capture.changed_workspace;
@@ -750,7 +750,7 @@ impl Server {
                 require_idle(&state)?;
                 session
                     .runtime
-                    .turn_tool_names(request.allowed_tools.as_deref())
+                    .turn_tool_names(request.allowed_tools.as_deref(), state.interaction)
                     .map_err(|_| invalid("requested tool is outside the session allowlist"))?
             }
         };
@@ -902,6 +902,8 @@ impl TurnUpdates {
 
 struct TurnOutput {
     updates: TurnUpdates,
+    runtime_cancel: CancellationToken,
+    rejected: Arc<AtomicBool>,
     text: SyncMutex<String>,
     reasoning: SyncMutex<String>,
 }
@@ -959,13 +961,19 @@ impl LoopEventSink for TurnOutput {
         );
     }
 
-    fn on_tool_result(&self, _: &AgentId, _: &ToolResultEvent) {}
+    fn on_tool_result(&self, _: &AgentId, _: &ToolResultEvent) {
+        // The batch finished. The loop records these results before observing cancellation.
+        if self.rejected.load(Ordering::Acquire) {
+            self.runtime_cancel.cancel();
+        }
+    }
     fn on_loop_end(&self, _: &AgentId, _: &LoopEndSummary) {}
 }
 
 struct PromptCapture {
     history: History,
     changed_workspace: bool,
+    permission_rejected: bool,
 }
 
 struct PromptSettings {
@@ -996,17 +1004,25 @@ async fn run_prompt(
         cancel: cancel.clone(),
         delivery_failed: Arc::new(AtomicBool::new(false)),
     };
+    let runtime_cancel = cancel.child_token();
+    let rejected = Arc::new(AtomicBool::new(false));
     let output = Arc::new(TurnOutput {
         updates: updates.clone(),
+        runtime_cancel: runtime_cancel.clone(),
+        rejected: rejected.clone(),
         text: SyncMutex::default(),
         reasoning: SyncMutex::default(),
     });
     let turn_meta = settings.metadata();
     if let Some(delegation) = &session.delegation {
-        delegation.start(cancel.clone(), updates.clone(), settings.interaction);
+        delegation.start(
+            runtime_cancel.clone(),
+            updates.clone(),
+            settings.interaction,
+            rejected.clone(),
+        );
     }
     let task_session = Arc::clone(session);
-    let task_cancel = cancel.clone();
     let task_output = output.clone();
     let turn = tokio::spawn(async move {
         task_session
@@ -1016,7 +1032,7 @@ async fn run_prompt(
                 settings.tools,
                 settings.reasoning,
                 task_output,
-                task_cancel,
+                runtime_cancel,
             )
             .await
     });
@@ -1061,7 +1077,18 @@ async fn run_prompt(
     capture.changed_workspace = changed_workspace;
 
     let error_data = || match turn.as_ref() {
-        Ok((_, usage)) => json!({"usage": usage, "turn": turn_meta}),
+        Ok((_, usage)) => {
+            let mut data = json!({"usage": usage, "turn": turn_meta});
+            if let Some(mut failure) = usage.model_failure.clone() {
+                if failure.request_id.as_ref().is_some_and(|id| {
+                    ControlledSession::contains_configured_credential(&json!(id), &[])
+                }) {
+                    failure.request_id = None;
+                }
+                data["modelError"] = json!(failure);
+            }
+            data
+        }
         Err(_) => json!({"turn": turn_meta}),
     };
     let delivery_interrupted = || {
@@ -1099,12 +1126,16 @@ async fn run_prompt(
         Ok(TurnOutcome::MaxTurnsReached) => acp::StopReason::MaxTurnRequests,
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
+        Err(_) if cancel.is_cancelled() => acp::StopReason::Cancelled,
         Err(_) if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) => {
             return Err(delivery_interrupted());
         }
         Err(_) => return Err(Error::new(-32000, "prompt failed").data(error_data())),
     };
-    if reason != acp::StopReason::Cancelled {
+    capture.permission_rejected = matches!(result, Ok(TurnOutcome::Cancelled))
+        && rejected.load(Ordering::Acquire)
+        && !cancel.is_cancelled();
+    if reason != acp::StopReason::Cancelled || capture.permission_rejected {
         capture
             .history
             .ensure_complete()

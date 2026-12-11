@@ -418,6 +418,10 @@ impl ResponsesProvider {
                     LlmError::HttpError("Responses connection failed".into())
                 }
             })?;
+        let mut redactor = crate::error::ErrorRedactor::new(self.endpoint.as_str(), &self.key);
+        redactor.headers(&self.headers);
+        redactor.headers(response.headers());
+        crate::error::record_model_response(response.status(), response.headers(), &redactor);
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(LlmError::AuthError {

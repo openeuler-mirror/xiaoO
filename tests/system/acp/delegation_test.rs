@@ -3,7 +3,6 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 use tokio::task::JoinHandle;
 
 const ALL_TOOLS: &[&str] = &[
-    "ask_user_question",
     "bash",
     "file_edit",
     "file_read",
@@ -12,7 +11,7 @@ const ALL_TOOLS: &[&str] = &[
     "grep",
     "todo_write",
 ];
-const IN_MEMORY_TOOLS: &[&str] = &["ask_user_question", "todo_write"];
+const IN_MEMORY_TOOLS: &[&str] = &["todo_write"];
 
 async fn scripted_model(
     expected_tools: &'static [&str],
@@ -71,13 +70,26 @@ async fn scripted_model(
 }
 
 async fn reply_with_tool(socket: &mut TcpStream, index: usize, name: &str, args: Value) {
+    reply_with_tools(socket, index, &[(name, args)]).await;
+}
+
+async fn reply_with_tools(socket: &mut TcpStream, index: usize, calls: &[(&str, Value)]) {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(position, (name, args))| {
+            json!({
+                "index": position, "id": format!("call-{}", index + position), "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            })
+        })
+        .collect();
     let chunk = json!({
         "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "scripted",
         "choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {
             "content": "Preparing client call. ",
             "reasoning_content": "fixture reasoning",
-            "tool_calls": [{"index": 0, "id": format!("call-{index}"), "type": "function",
-            "function": {"name": name, "arguments": args.to_string()}}]
+            "tool_calls": calls
         }}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
     });
@@ -393,6 +405,9 @@ async fn controlled_tools_execute_in_the_client_workspace() {
             None,
         ),
     ];
+    let kinds = [
+        "read", "edit", "read", "read", "read", "edit", "search", "search", "search", "execute",
+    ];
     let count = steps.len();
     let (endpoint, model) = scripted_model(ALL_TOOLS, steps, true).await;
     // TOML integers are signed; exercise the largest loadable deadline.
@@ -476,6 +491,7 @@ async fn controlled_tools_execute_in_the_client_workspace() {
             }
             "session/request_permission" => {
                 assert!(announced.contains(params["toolCall"]["toolCallId"].as_str().unwrap()));
+                assert_eq!(params["toolCall"]["kind"], kinds[approvals]);
                 approvals += 1;
                 json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}})
             }
@@ -582,71 +598,101 @@ async fn controlled_tools_execute_in_the_client_workspace() {
 }
 
 #[tokio::test]
-async fn capabilities_and_user_denial_fail_closed_before_callbacks() {
-    let terminal_tools: &[&str] = &["ask_user_question", "bash", "glob", "grep", "todo_write"];
-    for (caps, names, attempted, arguments) in [
-        (json!({}), IN_MEMORY_TOOLS, "bash", json!({"command":"pwd"})),
-        (
-            json!({"fs":{"readTextFile":true}}),
-            IN_MEMORY_TOOLS,
-            "file_read",
-            json!({"file_path":"sentinel.txt"}),
-        ),
-        (
-            json!({"terminal":true,"fs":{"writeTextFile":true}}),
-            terminal_tools,
-            "file_write",
-            json!({"file_path":"sentinel.txt","content":"denied"}),
-        ),
-        (capabilities(), ALL_TOOLS, "bash", json!({"command":"pwd"})),
-    ] {
-        let (endpoint, model) = scripted_model(
-            names,
-            vec![
-                (attempted, arguments, None),
+async fn permission_rejection_stops_dispatch_and_exports_completed_reads() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for (index, path) in ["alpha.txt", "beta.txt"].into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            reply_with_tool(&mut socket, index, "file_read", json!({"file_path":path})).await;
+        }
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        reply_with_tools(
+            &mut socket,
+            2,
+            &[
                 (
-                    "ask_user_question",
-                    json!({"questions": [{"kind": "confirm", "prompt": "Proceed?"}]}),
-                    Some("tool"),
+                    "file_write",
+                    json!({"file_path":"alpha.txt","content":"changed"}),
                 ),
+                ("bash", json!({"command":"touch dispatched.txt"})),
             ],
-            false,
         )
         .await;
-        let mut fixture = Fixture::start(&endpoint, "ask", caps).await;
-        fixture.assert_tools(names).await;
-        fixture.prompt(4).await;
-        let mut denials = 0;
-        loop {
-            let message = fixture.agent.next().await;
-            match message["method"].as_str() {
-                Some("session/update") => (),
-                Some("session/request_permission") if names == ALL_TOOLS => {
-                    denials += 1;
-                    fixture
-                        .answer(
-                            &message,
-                            json!({
-                                "outcome": {"outcome": "selected", "optionId": "reject_once"}
-                            }),
-                        )
-                        .await;
-                }
-                Some(_) => panic!("operation escaped the admission gate: {message}"),
-                None => {
-                    assert_eq!(message["id"], 4);
-                    assert_eq!(
-                        message["error"]["message"], "interaction_required",
-                        "{message}"
-                    );
-                    break;
-                }
-            }
-        }
-        assert_eq!(denials, usize::from(names == ALL_TOOLS));
-        model.await.unwrap();
-        fixture.close().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let mut fixture = Fixture::start(&endpoint, "ask", capabilities()).await;
+    let initial = [
+        ("alpha.txt", "alpha-original"),
+        ("beta.txt", "beta-original"),
+    ];
+    for (name, text) in initial {
+        fs::write(fixture.client.join(name), text).unwrap();
     }
+    fixture.prompt(4).await;
+    let mut rejected = None;
+    loop {
+        let frame = fixture.agent.next().await;
+        let call = &frame["params"]["toolCall"];
+        let result = match frame["method"].as_str() {
+            Some("session/update") => continue,
+            Some("session/request_permission") if rejected.is_none() => {
+                let choice = match call["kind"].as_str() {
+                    Some("read") => "allow_once",
+                    Some("edit") => {
+                        rejected = Some(call["toolCallId"].clone());
+                        "reject_once"
+                    }
+                    _ => panic!("unexpected permission: {frame}"),
+                };
+                json!({"outcome":{"outcome":"selected","optionId":choice}})
+            }
+            Some("terminal/create") if rejected.is_none() => json!({"terminalId":"stat"}),
+            Some("terminal/wait_for_exit") if rejected.is_none() => json!({"exitCode":0}),
+            Some("terminal/output") if rejected.is_none() => json!({
+                "output":"81a4 14 1 1970-01-01 00:00:01.000000000 +0000\n", "truncated":false
+            }),
+            Some("terminal/release") if rejected.is_none() => json!({}),
+            Some("fs/read_text_file") if rejected.is_none() => {
+                let path = fixture.translate(&frame["params"]["path"]);
+                json!({"content":fs::read_to_string(path).unwrap()})
+            }
+            None => {
+                assert_eq!(frame["id"], 4);
+                assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
+                break;
+            }
+            _ => panic!("unexpected callback: {frame}"),
+        };
+        fixture.answer(&frame, result).await;
+    }
+    let state = portable_export(&mut fixture, 5).await["result"]["state"].clone();
+    let messages = state["messages"].to_string();
+    for (name, text) in initial {
+        assert_eq!(fs::read_to_string(fixture.client.join(name)).unwrap(), text);
+        assert!(messages.contains(text));
+    }
+    let history = state["history"].as_array().unwrap();
+    let rejected = rejected.unwrap();
+    assert!(history
+        .iter()
+        .any(|event| event["id"] == rejected && event["status"] == "failed"));
+    assert!(!history
+        .iter()
+        .any(|event| event["id"] == rejected && event["status"] == "in_progress"));
+    assert!(messages.contains("tool was not executed"));
+    assert!(!fixture.client.join("dispatched.txt").exists());
+    model.await.unwrap();
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -1685,7 +1731,6 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
     );
     let model = tokio::spawn(async move {
         for (index, phase) in [
-            "unattended",
             "accept",
             "secret",
             "decline",
@@ -1741,6 +1786,7 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
         rejected["error"]["message"],
         "interactive elicitation is not authorized"
     );
+    unauthorized.assert_tools(IN_MEMORY_TOOLS).await;
     unauthorized.close().await;
 
     let mut fixture = Fixture::configured(&endpoint, "ask", form_caps, |config| {
@@ -1750,8 +1796,8 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
         )
     })
     .await;
+    fixture.assert_tools(IN_MEMORY_TOOLS).await;
     for (index, phase) in [
-        "unattended",
         "accept",
         "secret",
         "decline",
@@ -1804,7 +1850,7 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
                 Some("$/cancel_request") => (),
                 Some("elicitation/create") => {
                     assert!(question.is_none());
-                    assert!(!matches!(phase, "secret" | "unattended"));
+                    assert_ne!(phase, "secret");
                     let params = &frame["params"];
                     assert_eq!(params["sessionId"], fixture.session);
                     assert_eq!(params["toolCallId"], *announced.as_ref().unwrap());
@@ -1870,10 +1916,7 @@ async fn elicitation_requires_a_current_valid_answer_to_resume() {
                 _ => panic!("unexpected frame: {frame}"),
             }
         };
-        assert_eq!(
-            question.is_some(),
-            !matches!(phase, "secret" | "unattended")
-        );
+        assert_eq!(question.is_some(), phase != "secret");
         if phase == "oversized" {
             assert!(!fixture.home.join(".xiaoo/truncated_tool_output").exists());
         }
