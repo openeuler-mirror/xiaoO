@@ -18,6 +18,7 @@ use agent_types::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tool::{BuiltinToolSource, ToolRegistryBuilderImpl};
 
 pub use agent_contracts::backend::{
@@ -65,7 +66,10 @@ pub(crate) fn registry(
     capabilities: ClientOperationCapabilities,
     client: Arc<dyn ControlledToolClient>,
     mcp: &ControlledMcpSet,
+    ask_permission: bool,
 ) -> anyhow::Result<Arc<dyn ToolRegistry>> {
+    // Finish an ask-mode tool before admitting the next member of a parallel batch.
+    let admission = ask_permission.then(|| Arc::new(Mutex::new(())));
     let tools: Vec<_> = source
         .discover()
         .into_iter()
@@ -79,6 +83,7 @@ pub(crate) fn registry(
                     inner: tool.executor,
                     client: client.clone(),
                     external,
+                    admission: admission.clone(),
                 }),
             }
         })
@@ -101,6 +106,7 @@ struct ControlledExecutor {
     inner: Arc<dyn ToolExecutor>,
     client: Arc<dyn ControlledToolClient>,
     external: bool,
+    admission: Option<Arc<Mutex<()>>>,
 }
 
 #[async_trait]
@@ -114,6 +120,24 @@ impl ToolExecutor for ControlledExecutor {
         call: &FinalToolCall,
         runtime: &dyn RuntimeView,
     ) -> Result<ToolExecutorOutput, ToolExecutionError> {
+        let _admission = match &self.admission {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
+        let admission_error = |error: OperationError| {
+            if runtime
+                .cancel_token()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                ToolExecutionError::Cancelled {
+                    message: "prompt cancelled".into(),
+                }
+            } else {
+                ToolExecutionError::PermissionDenied {
+                    message: error.to_string(),
+                }
+            }
+        };
         if call.tool_name == "ask_user_question" {
             return self
                 .client
@@ -122,28 +146,13 @@ impl ToolExecutor for ControlledExecutor {
                 .map(|output| ToolExecutorOutput::Completed {
                     raw_outcome: RawToolOutcome::Success { output },
                 })
-                .map_err(|_| ToolExecutionError::Cancelled {
-                    message: "question was not answered".into(),
-                });
+                .map_err(admission_error);
         }
         let id = self
             .client
             .start_tool(&call.tool_name, &call.input)
             .await
-            .map_err(|error| {
-                if runtime
-                    .cancel_token()
-                    .is_some_and(|token| token.is_cancelled())
-                {
-                    ToolExecutionError::Cancelled {
-                        message: "prompt cancelled".into(),
-                    }
-                } else {
-                    ToolExecutionError::PermissionDenied {
-                        message: error.to_string(),
-                    }
-                }
-            })?;
+            .map_err(admission_error)?;
         let mut result = if self.external {
             if self.client.begin_mcp_call().is_err() {
                 self.client.finish_tool(&id, &call.tool_name, None);

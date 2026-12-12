@@ -99,7 +99,7 @@ async fn producer_panic_drains_updates_and_preserves_the_confirmed_write() {
         cancel: cancel.clone(),
         delivery_failed: Arc::default(),
     };
-    delegation.start(cancel.clone(), updates.clone(), false);
+    delegation.start(cancel.clone(), updates.clone(), false, Arc::default());
     let producer = tokio::spawn({
         let delegation = Arc::clone(&delegation);
         async move {

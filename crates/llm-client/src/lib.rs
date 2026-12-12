@@ -21,7 +21,7 @@ pub use agent_types::{ChatMessage, ContentBlock, MessageRole};
 pub use agent_types::{
     CompletionConfig, LlmRequest, ReasoningEffort, ResponseFormat, Tool, ToolChoice,
 };
-pub use error::LlmError;
+pub use error::{LlmError, ModelFailure};
 
 pub use auth::{AuthCredential, AuthPool, AuthState, InMemoryAuthPool};
 pub use auth::{AuthStore, AuthStoreError, InMemoryAuthStore};

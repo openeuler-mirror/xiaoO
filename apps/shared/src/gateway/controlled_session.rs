@@ -24,7 +24,9 @@ use agent_types::hook::{HookerDefaultMode, HookerRegistryConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk};
 use async_trait::async_trait;
 use hook::{framework::HookerRegistryBuilderImpl, HookerRegistryBuilder};
-use llm_client::{LlmProviderWrapper, RequestHeadersConfig, ResponsesContinuation, ResponsesState};
+use llm_client::{
+    LlmProviderWrapper, ModelFailure, RequestHeadersConfig, ResponsesContinuation, ResponsesState,
+};
 use operation_backend::ClientBackend;
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -43,7 +45,7 @@ use crate::backend::{BackendError, BackendManager};
 use super::controlled_delegation::{
     registry, restrict, ClientOperationCapabilities, ControlledToolClient,
 };
-use super::controlled_limits::{ControlledLimits, DelegationConfig};
+use super::controlled_limits::{ControlledLimits, DelegationConfig, Permission};
 pub use super::controlled_limits::{ControlledModelProfile, ControlledRole};
 use super::controlled_mcp::ControlledMcpSet;
 use super::controlled_state::{decode_plan, encode_plan, PortableContext};
@@ -150,7 +152,7 @@ impl ControlledModelProfile {
         let responses = provider.responses_state();
         let metered = Arc::new(MeteredProvider {
             inner: provider.inner(),
-            usage,
+            usage: usage.clone(),
         });
         let policy = limits.request_policy(self);
         let provider = if user_budget.is_some() {
@@ -164,7 +166,12 @@ impl ControlledModelProfile {
         ResolvedModel {
             name: self.model.clone(),
             token_budget: user_budget.cloned().unwrap_or_else(|| self.token_budget()),
-            provider: Arc::new(provider),
+            provider: Arc::new(provider.with_failure_observer(Arc::new(move |failure| {
+                usage
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .model_failure = failure;
+            }))),
             responses,
         }
     }
@@ -254,6 +261,7 @@ struct TurnUsage {
     output: usize,
     reported: bool,
     incomplete: bool,
+    model_failure: Option<ModelFailure>,
 }
 
 impl TurnUsage {
@@ -268,6 +276,7 @@ impl TurnUsage {
             input_tokens: self.reported.then_some(self.input),
             output_tokens: self.reported.then_some(self.output),
             status,
+            model_failure: interrupted.then(|| self.model_failure.clone()).flatten(),
         }
     }
 }
@@ -279,6 +288,8 @@ pub struct ControlledTurnUsage {
     input_tokens: Option<usize>,
     output_tokens: Option<usize>,
     status: &'static str,
+    #[serde(skip)]
+    pub model_failure: Option<ModelFailure>,
 }
 
 struct MeteredProvider {
@@ -573,7 +584,13 @@ impl ControlledSession {
             profile,
             limits,
             backend,
-            registry(&builtins, capabilities, client, mcp)?,
+            registry(
+                &builtins,
+                capabilities,
+                client,
+                mcp,
+                matches!(delegation.permission, Permission::Ask),
+            )?,
             role,
             initial,
         )
@@ -821,7 +838,11 @@ impl ControlledSession {
         names
     }
 
-    pub fn turn_tool_names(&self, requested: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+    pub fn turn_tool_names(
+        &self,
+        requested: Option<&[String]>,
+        interaction: bool,
+    ) -> anyhow::Result<Vec<String>> {
         let mut tools = self.tool_names();
         if let Some(requested) = requested {
             anyhow::ensure!(
@@ -829,6 +850,9 @@ impl ControlledSession {
                 "requested tool is outside the session allowlist"
             );
             tools.retain(|name| requested.contains(name));
+        }
+        if !interaction {
+            tools.retain(|name| name != "ask_user_question");
         }
         Ok(tools)
     }
@@ -896,10 +920,6 @@ impl ControlledSession {
         }
         let usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
         let usage = usage.report(result.is_err() || matches!(result, Ok(TurnOutcome::Cancelled)));
-        let result = match result {
-            Err(_) if cancel.is_cancelled() => Ok(TurnOutcome::Cancelled),
-            result => result,
-        };
         (result, usage)
     }
 

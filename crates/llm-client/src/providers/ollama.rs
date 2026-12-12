@@ -116,6 +116,7 @@ impl LlmProvider for OllamaProvider {
             if !status.is_success() {
                 let headers = response.headers().clone();
                 redactor.headers(&headers);
+                crate::error::record_model_response(status, &headers, &redactor);
                 let resp_body = response.text().await.unwrap_or_default();
                 return Err(map_api_status_error(
                     status,
@@ -179,6 +180,7 @@ impl LlmProvider for OllamaProvider {
             let status = response.status();
             let headers = response.headers().clone();
             redactor.headers(&headers);
+            crate::error::record_model_response(status, &headers, &redactor);
             if !status.is_success() {
                 let error_body =
                     crate::request_policy::read_error_body_with_deadline(response).await?;

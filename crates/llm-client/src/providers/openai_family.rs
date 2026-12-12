@@ -192,6 +192,7 @@ impl OpenAiFamilyProvider {
         let status = response.status();
         let headers = response.headers().clone();
         redactor.headers(&headers);
+        crate::error::record_model_response(status, &headers, &redactor);
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -255,6 +256,7 @@ impl OpenAiFamilyProvider {
         let status = response.status();
         let headers = response.headers().clone();
         redactor.headers(&headers);
+        crate::error::record_model_response(status, &headers, &redactor);
 
         if !status.is_success() {
             let error_body = crate::request_policy::read_error_body_with_deadline(response).await?;
@@ -439,6 +441,7 @@ impl OpenAiFamilyProvider {
         call: &EndpointCall<'_>,
         redactor: &mut ErrorRedactor,
     ) -> Result<LlmResponse, LlmError> {
+        crate::error::begin_model_attempt();
         match call {
             EndpointCall::Complete => self.try_single_endpoint(url, request, redactor).await,
             EndpointCall::Stream(on_chunk) => {

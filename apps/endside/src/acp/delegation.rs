@@ -42,6 +42,7 @@ struct ActiveTurn {
     tasks: TaskTracker,
     calls: Mutex<HashSet<acp::ToolCallId>>,
     question: AtomicBool,
+    rejected: Arc<AtomicBool>,
     interaction: bool,
     changed_workspace: AtomicBool,
     mcp_calls: AtomicUsize,
@@ -72,7 +73,13 @@ impl Delegation {
         self.uncertain.load(Ordering::Acquire)
     }
 
-    pub fn start(&self, cancel: CancellationToken, updates: TurnUpdates, interaction: bool) {
+    pub fn start(
+        &self,
+        cancel: CancellationToken,
+        updates: TurnUpdates,
+        interaction: bool,
+        rejected: Arc<AtomicBool>,
+    ) {
         let mut active = self
             .active
             .lock()
@@ -84,6 +91,7 @@ impl Delegation {
             tasks: TaskTracker::new(),
             calls: Mutex::default(),
             question: AtomicBool::default(),
+            rejected,
             interaction,
             changed_workspace: AtomicBool::default(),
             mcp_calls: AtomicUsize::default(),
@@ -200,6 +208,9 @@ fn definitive_rejection(error: &Error) -> bool {
 impl ControlledToolClient for Delegation {
     async fn start_tool(&self, name: &str, input: &Value) -> Result<String, OperationError> {
         let turn = self.turn()?;
+        if turn.rejected.load(Ordering::Acquire) {
+            return Err(transport("tool skipped after permission rejection"));
+        }
         let identifier = uuid::Uuid::new_v4().to_string();
         let id = acp::ToolCallId::new(identifier.clone());
         turn.updates
@@ -212,54 +223,70 @@ impl ControlledToolClient for Delegation {
             .unwrap_or_else(|error| error.into_inner())
             .insert(id.clone());
 
-        if !matches!(name, "todo_write" | "ask_user_question") {
-            let allowed = match self.config.permission {
-                Permission::Deny => false,
-                Permission::Preauthorized => true,
-                Permission::Ask => {
-                    // The client must receive the tool announcement before its approval request.
-                    turn.updates.flush().await.map_err(|_| cancelled())?;
-                    let request = acp::RequestPermissionRequest::new(
-                        self.session.clone(),
-                        acp::ToolCallUpdate::new(
-                            id.clone(),
-                            acp::ToolCallUpdateFields::new().raw_input(input.clone()),
+        let allowed = match (name, self.config.permission) {
+            ("todo_write" | "ask_user_question", _) | (_, Permission::Preauthorized) => true,
+            (_, Permission::Deny) => false,
+            (_, Permission::Ask) => {
+                // The client must receive the tool announcement before its approval request.
+                turn.updates.flush().await.map_err(|_| cancelled())?;
+                let request = acp::RequestPermissionRequest::new(
+                    self.session.clone(),
+                    acp::ToolCallUpdate::new(
+                        id.clone(),
+                        acp::ToolCallUpdateFields::new()
+                            .kind(kind(name))
+                            .raw_input(input.clone()),
+                    ),
+                    vec![
+                        acp::PermissionOption::new(
+                            "allow_once",
+                            "Allow once",
+                            acp::PermissionOptionKind::AllowOnce,
                         ),
-                        vec![
-                            acp::PermissionOption::new(
-                                "allow_once",
-                                "Allow once",
-                                acp::PermissionOptionKind::AllowOnce,
-                            ),
-                            acp::PermissionOption::new(
-                                "reject_once",
-                                "Reject once",
-                                acp::PermissionOptionKind::RejectOnce,
-                            ),
-                        ],
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = turn.cancel.cancelled() => false,
-                        result = async {
-                            wait_until(
-                                deadline(self.config.permission_timeout()),
-                                self.connection.send_request(request).block_task(),
-                            ).await
-                        } => {
-                            matches!(result, Ok(Ok(response)) if matches!(
-                                &response.outcome,
-                                acp::RequestPermissionOutcome::Selected(selected)
-                                    if selected.option_id.to_string() == "allow_once"
-                            ))
-                        },
-                    }
+                        acp::PermissionOption::new(
+                            "reject_once",
+                            "Reject once",
+                            acp::PermissionOptionKind::RejectOnce,
+                        ),
+                    ],
+                );
+                tokio::select! {
+                    biased;
+                    _ = turn.cancel.cancelled() => false,
+                    result = async {
+                        wait_until(
+                            deadline(self.config.permission_timeout()),
+                            self.connection.send_request(request).block_task(),
+                        ).await
+                    } => {
+                        let selected = match result {
+                            Ok(Ok(response)) => match response.outcome {
+                                acp::RequestPermissionOutcome::Selected(selected) => {
+                                    Some(selected.option_id)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match selected.as_ref().map(|id| id.0.as_ref()) {
+                            Some("allow_once") => true,
+                            Some("reject_once") => {
+                                turn.rejected.store(true, Ordering::Release);
+                                false
+                            }
+                            _ => false,
+                        }
+                    },
                 }
-            };
-            if !allowed {
-                self.finish_tool(&identifier, name, None);
-                return Err(denied());
             }
+        };
+        if !allowed {
+            self.finish_tool(&identifier, name, None);
+            return Err(if turn.rejected.load(Ordering::Acquire) {
+                transport("client rejected permission; tool was not executed")
+            } else {
+                denied()
+            });
         }
         if turn.cancel.is_cancelled() {
             return Err(cancelled());

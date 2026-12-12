@@ -1,4 +1,5 @@
 //! Shared retry policy for streaming and non-streaming LLM calls.
+use crate::error::{begin_model_attempt, record_model_timeout};
 use crate::LlmError;
 use futures::{Stream, StreamExt};
 use rand::Rng;
@@ -204,6 +205,7 @@ where
         let remaining = overall_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            record_model_timeout();
             if attempt == 0 {
                 return Err(LlmError::Timeout);
             }
@@ -224,17 +226,24 @@ where
             (Some(attempt), None) => Some(attempt),
             (None, remaining) => remaining,
         };
+        begin_model_attempt();
         let error = match budget {
             Some(budget) => match tokio::time::timeout(budget, call(attempt)).await {
                 Ok(Ok(response)) => return Ok(response),
                 Ok(Err(error)) => error,
-                Err(_) => LlmError::Timeout,
+                Err(_) => {
+                    record_model_timeout();
+                    LlmError::Timeout
+                }
             },
             None => match call(attempt).await {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             },
         };
+        if matches!(error, LlmError::Timeout) {
+            record_model_timeout();
+        }
         if !is_retryable(&error) || !can_retry() {
             return Err(error);
         }
@@ -304,6 +313,7 @@ where
         Ok(Ok(response)) => Ok(response),
         Ok(Err(error)) => Err(map_error(error)),
         Err(_) => {
+            record_model_timeout();
             tracing::warn!(
                 phase = "response_head",
                 timeout_secs = STREAM_FIRST_CHUNK_TIMEOUT.as_secs(),
@@ -328,6 +338,7 @@ where
     match tokio::time::timeout(deadline, stream.next()).await {
         Ok(item) => Ok(item),
         Err(_) => {
+            record_model_timeout();
             let phase = if bytes_received == 0 {
                 "first_body"
             } else {
@@ -354,7 +365,10 @@ pub(crate) async fn read_error_body_with_deadline(
     match tokio::time::timeout(STREAM_FIRST_CHUNK_TIMEOUT, response.text()).await {
         Ok(Ok(body)) => Ok(body),
         Ok(Err(_)) => Ok(String::new()),
-        Err(_) => Err(LlmError::Timeout),
+        Err(_) => {
+            record_model_timeout();
+            Err(LlmError::Timeout)
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::error::{observe_failure, ModelFailure};
 use crate::provider_registry::ProtocolFamily;
 use agent_contracts::runtime::RuntimeView;
 use agent_contracts::trace::{TraceOutcome, TraceSpanHandle, TraceSpanKind};
@@ -24,6 +25,8 @@ use super::trace::{
     stream_trace_fields, trace_outcome_for_error, update_trace_span, StreamTraceStats,
 };
 
+type FailureObserver = Arc<dyn Fn(Option<ModelFailure>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct LlmProviderWrapper {
     inner: Arc<dyn LlmProvider>,
@@ -37,6 +40,7 @@ pub struct LlmProviderWrapper {
     responses: Option<crate::providers::responses::ResponsesState>,
     request_policy: Option<RequestPolicy>,
     use_default_request_transport: bool,
+    failure_observer: Option<FailureObserver>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +89,7 @@ impl LlmProviderWrapper {
             responses: None,
             request_policy: None,
             use_default_request_transport: false,
+            failure_observer: None,
         }
     }
 
@@ -126,6 +131,7 @@ impl LlmProviderWrapper {
             responses: self.responses.clone(),
             request_policy: self.request_policy,
             use_default_request_transport: self.use_default_request_transport,
+            failure_observer: self.failure_observer.clone(),
         }
     }
 
@@ -149,6 +155,21 @@ impl LlmProviderWrapper {
         self.request_policy = Some(policy);
         self.use_default_request_transport = true;
         self
+    }
+
+    pub fn with_failure_observer(mut self, observer: FailureObserver) -> Self {
+        self.failure_observer = Some(observer);
+        self
+    }
+
+    async fn observe<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, LlmError>>,
+    ) -> Result<T, LlmError> {
+        match &self.failure_observer {
+            Some(observer) => observe_failure(call, observer.as_ref()).await,
+            None => call.await,
+        }
     }
 
     pub fn request_policy(&self) -> Option<RequestPolicy> {
@@ -946,7 +967,8 @@ impl LlmProviderWrapper {
         let outcome = match (output_validation, call) {
             (Err(error), _) => ScopedCallOutcome::Response(Err(error)),
             (Ok(()), ScopedCall::Complete { budget }) => {
-                let completion = self.complete_with_retry(effective_request_ref, budget);
+                let completion =
+                    self.observe(self.complete_with_retry(effective_request_ref, budget));
                 match self.completion_cancel.as_ref() {
                     Some(cancel) => tokio::select! {
                         biased;
@@ -983,7 +1005,7 @@ impl LlmProviderWrapper {
                 // of being discarded for a synthesized partial.
                 tokio::select! {
                     biased;
-                    result = self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk, can_retry) => match result {
+                    result = self.observe(self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk, can_retry)) => match result {
                         // A provider-side Cancelled is treated like the user
                         // cancellation here: both skip error hooks.
                         Err(LlmError::Cancelled) => ScopedCallOutcome::Cancelled,
