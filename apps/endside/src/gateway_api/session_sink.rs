@@ -184,6 +184,14 @@ impl ChannelToolEventSink {
 }
 
 impl ToolEventSink for ChannelToolEventSink {
+    fn scoped_progress(&self, agent_id: &xiaoo_api::chat::AgentId, call_id: &str, message: &str) {
+        let _ = self.updates_tx.send(SessionTurnUpdate::ToolProgress {
+            agent_id: agent_id.clone(),
+            call_id: call_id.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+
     fn emit(&self, event: ToolLifecycleEvent) {
         // Pre-execution baseline capture (see `capture_baseline_update`):
         // must be sent BEFORE the `Tool` update below so the TUI injects

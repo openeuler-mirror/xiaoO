@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -17,7 +17,21 @@ use crate::error::McpError;
 use crate::transport::McpTransport;
 use crate::types::{InboundMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>;
+enum Reply {
+    Progress(Option<String>),
+    Response(JsonRpcResponse),
+}
+
+type PendingMap = Arc<std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<Reply>>>>;
+
+// Also unregister when the caller drops the request future.
+struct Pending<'a>(&'a PendingMap, u64);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
 
 pub struct StdioTransport {
     stdin: Mutex<Option<tokio::process::ChildStdin>>,
@@ -101,7 +115,7 @@ impl StdioTransport {
         })?;
         let stderr = child.stderr.take();
 
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending = PendingMap::default();
 
         // Reader loop: parse each stdout line as JSON-RPC and dispatch.
         tokio::spawn(reader_loop(stdout, Arc::clone(&pending)));
@@ -189,6 +203,7 @@ impl StdioTransport {
         method: &str,
         params: Option<Value>,
         cancel: Option<&CancellationToken>,
+        progress: super::Progress<'_>,
     ) -> Result<Value, McpError> {
         if cancel.is_some_and(|token| token.is_cancelled()) {
             return Err(McpError::Cancelled);
@@ -202,32 +217,46 @@ impl StdioTransport {
         };
         let line = serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
 
-        let (tx, rx) = oneshot::channel::<JsonRpcResponse>();
-        {
-            let mut map = self.pending.lock().await;
-            map.insert(id, tx);
-        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let pending = Pending(&self.pending, id);
+        self.write_line(&line).await?;
 
-        if let Err(e) = self.write_line(&line).await {
-            let mut map = self.pending.lock().await;
-            map.remove(&id);
-            return Err(e);
-        }
-
-        let wait = timeout(std::time::Duration::from_millis(self.timeout_ms), rx);
+        let wait = async {
+            let period = std::time::Duration::from_millis(self.timeout_ms);
+            let mut deadline = tokio::time::Instant::now() + period;
+            loop {
+                let reply = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .map_err(|_| McpError::Timeout {
+                        timeout_ms: self.timeout_ms,
+                    })?
+                    .ok_or(McpError::Disconnected)?;
+                match reply {
+                    Reply::Response(response) => return Ok(response),
+                    Reply::Progress(message) => {
+                        if let Some(report) = progress {
+                            deadline = tokio::time::Instant::now() + period;
+                            if let Some(message) = message {
+                                report(&message);
+                            }
+                        }
+                    }
+                }
+            }
+        };
         let outcome = match cancel {
             Some(token) => tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(McpError::Cancelled),
-                result = wait => map_wait_result(result, self.timeout_ms),
+                result = wait => result,
             },
-            None => map_wait_result(wait.await, self.timeout_ms),
+            None => wait.await,
         };
-
+        drop(pending);
         let resp = match outcome {
             Ok(resp) => resp,
             Err(error) => {
-                self.pending.lock().await.remove(&id);
                 if matches!(error, McpError::Cancelled) {
                     self.send_cancelled_notification(id).await;
                 }
@@ -243,21 +272,6 @@ impl StdioTransport {
         }
         resp.result
             .ok_or_else(|| McpError::Protocol("empty result".to_string()))
-    }
-}
-
-/// Map the nested `timeout(oneshot)` result onto the transport error model.
-fn map_wait_result(
-    result: Result<
-        Result<JsonRpcResponse, tokio::sync::oneshot::error::RecvError>,
-        tokio::time::error::Elapsed,
-    >,
-    timeout_ms: u64,
-) -> Result<JsonRpcResponse, McpError> {
-    match result {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(_)) => Err(McpError::Disconnected),
-        Err(_) => Err(McpError::Timeout { timeout_ms }),
     }
 }
 
@@ -299,12 +313,18 @@ async fn reader_loop(stdout: tokio::process::ChildStdout, pending: PendingMap) {
                                 continue;
                             }
                         };
-                        let mut map = pending.lock().await;
+                        let mut map = pending.lock().unwrap();
                         if let Some(tx) = map.remove(&id) {
-                            let _ = tx.send(resp);
+                            let _ = tx.send(Reply::Response(resp));
                         }
                     }
-                    InboundMessage::Notification(_) => {}
+                    InboundMessage::Notification(notification) => {
+                        if let Some((id, message)) = super::parse_progress(&notification) {
+                            if let Some(tx) = pending.lock().unwrap().get(&id) {
+                                let _ = tx.send(Reply::Progress(message.map(str::to_owned)));
+                            }
+                        }
+                    }
                 }
             }
             Ok(None) => break,
@@ -314,6 +334,7 @@ async fn reader_loop(stdout: tokio::process::ChildStdout, pending: PendingMap) {
             }
         }
     }
+    pending.lock().unwrap().clear();
 }
 
 /// Write one framed message, bounding both the write and the flush.
@@ -352,7 +373,8 @@ impl McpTransport for StdioTransport {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
-        self.send_request_inner(id, method, params, None).await
+        self.send_request_inner(id, method, params, None, None)
+            .await
     }
 
     async fn send_request_cancellable(
@@ -362,7 +384,23 @@ impl McpTransport for StdioTransport {
         params: Option<Value>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, McpError> {
-        self.send_request_inner(id, method, params, cancel).await
+        self.send_request_inner(id, method, params, cancel, None)
+            .await
+    }
+
+    async fn send_request_with_progress(
+        &self,
+        id: u64,
+        params: Value,
+        cancel: Option<&CancellationToken>,
+        progress: &(dyn for<'m> Fn(&'m str) + Sync),
+    ) -> Result<Value, McpError> {
+        self.send_request_inner(id, "tools/call", Some(params), cancel, Some(progress))
+            .await
+    }
+
+    fn initialize_protocol_version(&self) -> &'static str {
+        "2025-11-25"
     }
 
     async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {

@@ -64,6 +64,20 @@ impl App {
             return Ok(());
         }
 
+        let progress = &mut self.state.render_state.tool_progress;
+        if mouse_in_rect(mouse_event.column, mouse_event.row, progress.area) {
+            match mouse_event.kind {
+                MouseEventKind::ScrollUp => {
+                    progress.scroll = progress.scroll.saturating_sub(MOUSE_WHEEL_SCROLL_LINES);
+                    return Ok(());
+                }
+                MouseEventKind::ScrollDown => {
+                    progress.scroll = progress.scroll.saturating_add(MOUSE_WHEEL_SCROLL_LINES);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.handle_transcript_mouse(mouse_event);
         self.handle_input_mouse(mouse_event);
         Ok(())

@@ -171,7 +171,35 @@ impl GatewayRuntime {
                         );
                     }
                 }
+                SessionTurnUpdate::ToolProgress {
+                    agent_id,
+                    call_id,
+                    message,
+                } => {
+                    let progress = &mut state.render_state.tool_progress;
+                    let key = (agent_id, call_id);
+                    if progress.running.contains(&key) {
+                        if progress.owner.as_ref() != Some(&key) {
+                            progress.scroll = 0;
+                        }
+                        progress.owner = Some(key);
+                        progress.message = message;
+                    }
+                }
                 SessionTurnUpdate::Tool { agent_id, update } => {
+                    let progress = &mut state.render_state.tool_progress;
+                    let key = (agent_id.clone(), update.call_id.clone());
+                    if update.status == ToolExecutionStatus::Running {
+                        progress.running.insert(key);
+                    } else {
+                        progress.running.remove(&key);
+                        if update.status == ToolExecutionStatus::Failed
+                            && progress.owner.as_ref() == Some(&key)
+                        {
+                            progress.message.clear();
+                            progress.owner = None;
+                        }
+                    }
                     if is_root_stream_agent(&agent_id, state) {
                         self.apply_tool_update(state, update, Some(agent_id.0));
                     } else {
@@ -282,6 +310,9 @@ impl GatewayRuntime {
             }
         }
 
+        if self.stream_rx.is_none() {
+            state.render_state.tool_progress = Default::default();
+        }
         let had_reveal_buffer = !self.stream_reveal_buffer.is_empty();
         self.reveal_stream_chars(state);
         changed |= had_reveal_buffer;
@@ -301,6 +332,7 @@ impl GatewayRuntime {
     }
 
     pub fn cancel_streaming(&mut self, state: &mut AppState) {
+        state.render_state.tool_progress = Default::default();
         if self.remote.is_some() {
             self.cancel_remote_turn(state.session_id.clone());
         }

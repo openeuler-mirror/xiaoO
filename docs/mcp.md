@@ -201,6 +201,15 @@ If no `tools` map is configured for a role, all MCP tools are visible by default
 - **Errors**: if the server returns `is_error: true`, the tool result is marked as an error for the agent; JSON-RPC-level errors surface as a failed tool execution.
 - **Cancellation**: when the turn is cancelled, an in-flight `tools/call` is abandoned — the transport sends `notifications/cancelled` for that request id, stops waiting, and drops any response that arrives afterwards. MCP cancellation is advisory: a server may still finish side effects it has already started.
 
+### Tool progress
+
+With MCP 2025-11-25 over stdio or Streamable HTTP, each matching
+`notifications/progress` restarts the call's `timeout_ms` interval.
+The local TUI shows the latest multiline message above the input box.
+Scroll over it with the mouse wheel to see longer messages. A successful
+call leaves its last frame visible until another update or the end of the
+turn. Progress stays out of conversation history.
+
 ## Lifecycle
 
 - Connections are lazily established on the first session resolve and cached for the lifetime of the resolver — subsequent sessions reuse the live connections.
@@ -210,7 +219,7 @@ If no `tools` map is configured for a role, all MCP tools are visible by default
 ## Limitations (current)
 
 - Retries are deliberately narrow. Tool calls are **not** retried or
-  backed off: a single `timeout_ms` bounds each request. The one exception is
+  backed off. The one exception is
   `initialize`, which is retried once when the server answers 429 with
   `Retry-After` (`crates/mcp/src/transport/streamable_http.rs`). Streamable HTTP SSE streams also resume after
   a drop, honouring the server's `retry` field as the delay before reconnecting

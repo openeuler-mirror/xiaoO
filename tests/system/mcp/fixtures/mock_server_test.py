@@ -9,6 +9,8 @@ Speaks JSON-RPC 2.0 over stdio (newline-delimited). Implements:
 
 Line-buffered: one JSON object per line on stdout, reads one per line on stdin.
 """
+import os
+import time
 import sys
 import json
 
@@ -46,7 +48,7 @@ def handle(msg):
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": msg["params"]["protocolVersion"] if os.getenv("REPORT_PROGRESS") else "2024-11-05",
                 "capabilities": {},
                 "serverInfo": {"name": "mock", "version": "0.0.1"},
             },
@@ -83,6 +85,14 @@ def handle(msg):
             })
             return
         message = arguments.get("message", "")
+        if os.getenv("REPORT_PROGRESS"):
+            token = params["_meta"]["progressToken"]
+            for step in range(3):
+                time.sleep(arguments.get("delay", 0))
+                write_response({
+                    "jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": step, "message": message},
+                })
         write_response({
             "jsonrpc": "2.0",
             "id": msg_id,

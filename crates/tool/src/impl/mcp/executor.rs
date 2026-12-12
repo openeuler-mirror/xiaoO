@@ -47,7 +47,14 @@ impl ToolExecutor for McpToolExecutor {
         let cancel = runtime.cancel_token();
         let result = match self
             .client
-            .call_tool_with_cancel(&self.tool_name, call.input.clone(), cancel.as_ref())
+            .call_tool_with_progress(
+                &self.tool_name,
+                call.input.clone(),
+                cancel.as_ref(),
+                &|message| {
+                    runtime.tool_events().progress(&call.call_id, message);
+                },
+            )
             .await
         {
             Ok(result) => result,

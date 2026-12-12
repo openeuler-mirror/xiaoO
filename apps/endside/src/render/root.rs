@@ -80,7 +80,29 @@ impl App {
         self.render_header(frame, chunks[0]);
         #[cfg(debug_assertions)]
         let _t1 = std::time::Instant::now();
-        self.render_chat(frame, body_chunks[0]);
+        let mut chat = body_chunks[0];
+        let progress = &mut self.state.render_state.tool_progress;
+        progress.area = Rect::default();
+        if !progress.message.is_empty() {
+            let text = sanitize_terminal_text(&progress.message);
+            let lines: Vec<_> = text
+                .lines()
+                .flat_map(|line| {
+                    super::wrap_line_to_visual_lines(&line.to_owned().into(), chat.width)
+                })
+                .collect();
+            let height = lines.len().min(usize::from(chat.height / 2));
+            progress.scroll = progress.scroll.min(lines.len() - height);
+            chat.height -= height as u16;
+            progress.area = Rect::new(chat.x, chat.bottom(), chat.width, height as u16);
+            let visible = &lines[progress.scroll..progress.scroll + height];
+            frame.render_widget(
+                Paragraph::new(visible.to_vec())
+                    .style(Style::default().fg(self.state.theme.accent)),
+                progress.area,
+            );
+        }
+        self.render_chat(frame, chat);
         #[cfg(debug_assertions)]
         let _t2 = std::time::Instant::now();
         let input_chunk = chunks[2];
