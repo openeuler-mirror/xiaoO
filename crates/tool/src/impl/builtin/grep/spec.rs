@@ -71,11 +71,11 @@ impl GrepToolSpec {
                 },
                 "head_limit": {
                     "type": "number",
-                    "description": "Limit output to first N lines/entries. Defaults to 250 when unspecified. Hard-capped at 2000: values above 2000, and 0 (unlimited), are silently capped at 2000 with a `truncated` flag in the output metadata when the cap is hit. Prefer narrowing `path`/`glob` to reduce the match count rather than raising this; use `offset` to page through large result sets."
+                    "description": "Limit output to first N lines/entries. Defaults to 250 when unspecified. Hard-capped at 2000: values above 2000, and 0 (unlimited), are silently capped at 2000 with a `truncated` flag in the output metadata when the cap is hit. Prefer narrowing `path`/`glob` to reduce the match count rather than raising this; use `offset` to page through large result sets. Note: in content/count mode `head_limit` and `offset` share the same 2000-entry hard window — paging beyond 2000 entries total returns a truncated (possibly empty) result rather than a deeper scan, so narrow `path`/`glob` for very large match sets."
                 },
                 "offset": {
                     "type": "number",
-                    "description": "Skip first N lines/entries before applying head_limit. Defaults to 0."
+                    "description": "Skip first N lines/entries before applying head_limit. Defaults to 0. Counts toward the same 2000-entry hard window as `head_limit` in content/count mode: an offset at or beyond the window returns an empty result, flagged `truncated` when matches were cut off at the cap."
                 },
                 "multiline": {
                     "type": "boolean",
@@ -95,7 +95,7 @@ impl GrepToolSpec {
             description: "Search file contents using ripgrep (rg). Prefer narrowing the search via `path`/`glob` over raising `head_limit` — output is hard-capped at 2000 entries to bound disk and memory, and large match sets are usually a signal to refine the pattern.".to_string(),
             input_schema: InputSchemaRef { schema },
             output_contract: OutputContract {
-                description: "Output from GrepTool. Fields: `mode`, `num_files`/`num_lines`/`num_matches` (aggregate counts of the SHOWN subset only — not totals when `partial: true`), `filenames`/`content` (the shown subset), `applied_limit` (the cap value, present iff the result was truncated), `applied_offset` (skip count, present iff > 0), `partial` (true iff the result was capped at `applied_limit`; in that case, aggregate fields reflect only the shown subset and the caller should NOT treat them as totals — use `offset` to page or narrow `path`/`glob` to reduce matches).".to_string(),
+                description: "Output from GrepTool. Fields: `mode`, `num_files`/`num_lines`/`num_matches` (aggregate counts of the SHOWN subset only — not totals when `partial: true`), `filenames`/`content` (the shown subset), `applied_limit` (the cap value, present iff the result was truncated; normally the requested `head_limit`, but the 2000-entry shared window when `head_limit + offset` exceeded it — paging is exhausted once `applied_offset` reaches that value, so narrow `path`/`glob` instead of paging further), `applied_offset` (skip count, present iff > 0), `partial` (true iff the result was capped at `applied_limit`; in that case, aggregate fields reflect only the shown subset and the caller should NOT treat them as totals — use `offset` to page within the shared 2000-entry window (content/count mode; offsets beyond it return nothing) or narrow `path`/`glob` to reduce matches).".to_string(),
             },
             effect_profile: EffectProfile {
                 reads_filesystem: true,

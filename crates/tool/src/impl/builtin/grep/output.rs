@@ -15,6 +15,11 @@ pub struct GrepOutput {
     pub num_lines: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_matches: Option<usize>,
+    /// The cap that actually truncated the result, present iff the result
+    /// was truncated. Usually the requested `head_limit`, but the 2000-entry
+    /// window when the content/count `head_limit + offset` window hit
+    /// `ABSOLUTE_HARD_CAP` — a paging loop should stop once `applied_offset`
+    /// reaches it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,7 +28,8 @@ pub struct GrepOutput {
     /// aggregate fields (`num_matches`, `num_files`, `num_lines`) reflect
     /// ONLY the shown subset, not the full match set. The caller should
     /// NOT treat the aggregates as totals — use `offset` to page through
-    /// the rest, or narrow `path`/`glob` to reduce the match count.
+    /// the rest (within the 2000-entry hard window in content/count mode)
+    /// or narrow `path`/`glob` to reduce the match count.
     ///
     /// Always set together with `applied_limit: Some(_)`; `false` (or
     /// absent) means the aggregates are complete.

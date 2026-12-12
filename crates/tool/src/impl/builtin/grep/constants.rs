@@ -15,12 +15,17 @@ pub const DEFAULT_HEAD_LIMIT: u32 = 250;
 
 /// Absolute upper bound on collected grep output, regardless of the
 /// `head_limit` value the caller passes — including `head_limit: 0`
-/// (documented as "unlimited"). See the module docs for the
-/// defense-in-depth rationale.
-///
-/// Matches opencode's `MAX_LINES = 2000`. Callers needing more should
-/// narrow `path`/`glob` or page via `offset`.
+/// (documented as "unlimited"). In Content/Count modes the cap covers the
+/// whole `head_limit + offset` collection window (see `content_window`),
+/// so `offset` pages only *within* the window. Matches opencode's
+/// `MAX_LINES = 2000`; callers needing more should narrow `path`/`glob`.
 pub const ABSOLUTE_HARD_CAP: u32 = 2_000;
+
+/// Ceiling for any collector window: `ABSOLUTE_HARD_CAP` entries plus the
+/// one sentinel line that lets truncation detection tell "exactly N
+/// results" from "more than N". Bounds collected memory regardless of the
+/// `head_limit`/`offset` the caller passes.
+pub const MAX_COLLECTION_WINDOW: u32 = ABSOLUTE_HARD_CAP + 1;
 
 /// Cap on per-line output length emitted by `rg` (via `--max-columns`).
 /// Lines longer than this are replaced by rg with a placeholder.

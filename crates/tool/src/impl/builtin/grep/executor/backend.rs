@@ -15,8 +15,8 @@ use async_trait::async_trait;
 
 use super::super::validation::backend as validation;
 use super::constants::{
-    default_timeout_ms, max_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT, RG_MAX_COLUMNS,
-    VCS_DIRECTORIES_TO_EXCLUDE,
+    default_timeout_ms, max_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT,
+    MAX_COLLECTION_WINDOW, RG_MAX_COLUMNS, VCS_DIRECTORIES_TO_EXCLUDE,
 };
 use super::input::{GrepInput, OutputMode};
 use super::output::GrepOutput;
@@ -58,6 +58,18 @@ fn resolve_head_limit(input: &GrepInput) -> u32 {
     } else {
         raw
     }
+}
+
+/// Content/Count collection window: `head_limit + offset + 1`, clamped to
+/// `MAX_COLLECTION_WINDOW`. `resolve_head_limit` bounds `head_limit` but
+/// not `offset` — this clamp is what keeps a huge `offset` from growing
+/// the collector and the per-file `--max-count`/`-m` cap. Raw `offset`
+/// still flows to the downstream `skip(offset)`.
+fn content_window(head_limit: u32, offset: u32) -> u32 {
+    head_limit
+        .saturating_add(offset)
+        .saturating_add(1)
+        .min(MAX_COLLECTION_WINDOW)
 }
 
 fn terminate_options(mut args: Vec<String>) -> Vec<String> {
@@ -135,27 +147,17 @@ impl GrepExecutor {
                 args.push("--count-matches".to_string());
             }
             OutputMode::Content => {
-                // `--max-count` is a *per-file* cap in rg, not a global one.
-                // It bounds the pathological single-file case (e.g. a
-                // minified bundle with millions of matches) so rg doesn't
-                // stream such a file's worth of output forever. The global
-                // cap is enforced by `run_rg`'s streaming sink + early
-                // kill, which terminates rg as soon as
-                // `head_limit + offset + 1` lines have been collected
-                // across all files (no stream-level `offset` skip — see
-                // `BoundedLineCollector`). The per-file cap uses the same
-                // `head_limit + offset + 1` value; the +1-sentinel and
-                // offset-inclusion rationale lives on
-                // `BoundedLineCollector::for_head_limit`. Including
-                // `offset` per-file matters here for a different reason:
-                // without it, paging with `offset > 0` through a file
-                // with many matches would silently return matches from
-                // later files instead of the desired range.
-                // `resolve_head_limit` already mapped `0` / above-cap
-                // values to `ABSOLUTE_HARD_CAP`, so this branch always
-                // passes a finite, sane value here.
+                // `--max-count` is a *per-file* cap in rg, not a global one:
+                // it bounds the pathological single-file case (e.g. a
+                // minified bundle with millions of matches). The global cap
+                // is `run_rg`'s streaming sink + early kill; the +1-sentinel
+                // and `offset`-inclusion rationale lives on
+                // `BoundedLineCollector::for_head_limit`, the window clamp
+                // on `content_window`. Without `offset` in the per-file cap,
+                // paging through a file with many matches would silently
+                // return matches from later files.
                 if head_limit > 0 {
-                    let per_file_cap = head_limit.saturating_add(offset).saturating_add(1);
+                    let per_file_cap = content_window(head_limit, offset);
                     args.push("--max-count".to_string());
                     args.push(per_file_cap.to_string());
                 }
@@ -280,18 +282,15 @@ impl GrepExecutor {
         offset: u32,
         output_mode: OutputMode,
     ) -> Result<(Vec<String>, bool), RgError> {
-        // Stream rg's stdout line-by-line through a BoundedLineCollector.
-        // The collector stops asking for more after `head_limit + offset + 1`
-        // lines — it never pre-skips `offset` at the stream level (the skip
-        // is applied exactly once, downstream in `apply_head_limit`) — at
-        // which point the backend kills the rg
-        // process group. This bounds both memory (we never hold more than
-        // `head_limit + offset + 1` lines) and CPU (rg stops producing
-        // once we've collected enough), the upstream throttle a
-        // fully-buffered `output.stdout` path lacks.
+        // Stream rg's stdout line-by-line through a BoundedLineCollector
+        // capped at the collection window (no stream-level `offset` skip —
+        // that happens exactly once, downstream in `apply_head_limit`);
+        // once the window fills, the backend kills the rg process group.
+        // This bounds both memory and CPU, the throttle a fully-buffered
+        // `output.stdout` path lacks.
         //
         // For `FilesWithMatches` the cap is widened to
-        // `ABSOLUTE_HARD_CAP + 1` (and stream-level `offset` skip is
+        // `MAX_COLLECTION_WINDOW` (and stream-level `offset` skip is
         // disabled) so the downstream mtime top-K sort sees the full
         // match set — see `BoundedLineCollector::for_rg_mode`.
         //
@@ -305,8 +304,7 @@ impl GrepExecutor {
         // Backends without an `exec_streaming` override fall back to the
         // trait default: full-buffer `exec()` then iterate lines through
         // the sink. They lose the early-kill benefit but still bound the
-        // `Vec<String>` returned here, so callers never receive oversized
-        // output buffers.
+        // `Vec<String>` returned here.
         let collector = Arc::new(BoundedLineCollector::for_rg_mode(
             head_limit,
             offset,
@@ -398,20 +396,12 @@ impl GrepExecutor {
                 args.push("-c".to_string());
             }
             OutputMode::Content => {
-                // `-m NUM` is per-file in grep, same as rg's `--max-count`.
-                // See `build_rg_args` for the rationale (bound the
-                // pathological single-file case; global cap is enforced
-                // downstream by `run_rg`'s streaming sink). `offset` is
-                // included in the per-file cap so paging with
-                // `offset > 0` through a file with many matches returns
-                // the correct range rather than silently falling through to
-                // later files. The grep fallback path streams through the
-                // same `BoundedLineCollector` (see `run_grep`), so the
-                // global sink cap applies there too; `-m` additionally
-                // bounds the per-file work before lines even reach the
-                // sink.
+                // `-m NUM` is per-file in grep, same as rg's `--max-count`
+                // — see `build_rg_args` for the rationale. The fallback
+                // streams through the same `BoundedLineCollector`, so the
+                // global sink cap applies there too.
                 if head_limit > 0 {
-                    let per_file_cap = head_limit.saturating_add(offset).saturating_add(1);
+                    let per_file_cap = content_window(head_limit, offset);
                     args.push("-m".to_string());
                     args.push(per_file_cap.to_string());
                 }
@@ -638,7 +628,7 @@ impl GrepExecutor {
         match output_mode {
             OutputMode::Content => {
                 let (limited_lines, applied_limit) =
-                    Self::apply_head_limit(lines, head_limit, offset);
+                    Self::content_page(lines, head_limit, offset, collector_capped);
                 let num_lines = limited_lines.len();
 
                 let mut output = GrepOutput::new(OutputMode::Content)
@@ -656,7 +646,7 @@ impl GrepExecutor {
             }
             OutputMode::Count => {
                 let (limited_lines, applied_limit) =
-                    Self::apply_head_limit(lines, head_limit, offset);
+                    Self::content_page(lines, head_limit, offset, collector_capped);
 
                 let mut total_matches = 0usize;
                 let mut file_count = 0usize;
@@ -838,6 +828,37 @@ impl GrepExecutor {
     ) -> bool {
         head_limit > 0 && (total_matches > want_k || collector_capped)
     }
+
+    /// Content/Count paging + truncation flag. `apply_head_limit`'s +1
+    /// sentinel cannot see the `content_window` clamp — deep paging (an
+    /// `offset` that consumes most of the clamped window, or exceeds it)
+    /// can leave `remaining <= head_limit` or an empty page while matches
+    /// exist beyond the window — so OR the collector's early-stop signal
+    /// in, mirroring `files_with_matches_truncated`. When the window was
+    /// clamped (`head_limit + offset > ABSOLUTE_HARD_CAP`), the reported
+    /// limit is the binding cap `ABSOLUTE_HARD_CAP` rather than the page
+    /// size, so a paging loop can tell "page truncated, keep paging"
+    /// apart from "window exhausted, narrow `path`/`glob`".
+    fn content_page(
+        lines: Vec<String>,
+        head_limit: u32,
+        offset: u32,
+        collector_capped: bool,
+    ) -> (Vec<String>, Option<u32>) {
+        let (limited, sentinel_limit) = Self::apply_head_limit(lines, head_limit, offset);
+        let applied_limit = match sentinel_limit {
+            Some(limit) => Some(limit),
+            None if collector_capped => {
+                if head_limit.saturating_add(offset) > ABSOLUTE_HARD_CAP {
+                    Some(ABSOLUTE_HARD_CAP)
+                } else {
+                    Some(head_limit)
+                }
+            }
+            None => None,
+        };
+        (limited, applied_limit)
+    }
 }
 
 fn search_timeout(command: &str, timeout_ms: Option<u64>) -> String {
@@ -925,8 +946,8 @@ struct BoundedCollectorState {
 }
 
 /// [`LineSink`] that bounds collected stdout to a fixed number of lines.
-/// `max_keep` is `head_limit + offset + 1` for Content/Count, or
-/// `ABSOLUTE_HARD_CAP + 1` for FilesWithMatches. Never pre-skips `offset`
+/// `max_keep` is `content_window(head_limit, offset)` for Content/Count, or
+/// `MAX_COLLECTION_WINDOW` for FilesWithMatches. Never pre-skips `offset`
 /// at the stream level — pagination is applied downstream by
 /// `apply_head_limit`, so skipping here too would double-skip.
 struct BoundedLineCollector {
@@ -942,35 +963,28 @@ impl BoundedLineCollector {
         }
     }
 
-    /// `max_keep = head_limit + offset + 1`. The +1 sentinel lets
+    /// `max_keep = content_window(head_limit, offset)`. The +1 sentinel lets
     /// `apply_head_limit` detect truncation; `offset` is included so
     /// downstream `skip(offset).take(limit)` works in one pass.
-    /// `saturating_add` guards against overflow on huge `offset`.
     fn for_head_limit(head_limit: u32, offset: u32) -> Self {
+        // Defensive: `head_limit: 0` is remapped by `resolve_head_limit`
+        // before reaching here; mirror it so a future caller can't shrink
+        // the window.
         let effective_head_limit = if head_limit == 0 {
-            // Defensive: `call_inner` resolves `head_limit: 0` to
-            // `ABSOLUTE_HARD_CAP` before reaching here, so this branch
-            // is only hit if a future caller forgets. Mirror the remap
-            // so the defensive path is consistent with the canonical one.
             ABSOLUTE_HARD_CAP
         } else {
             head_limit
         };
-        let max_keep = (effective_head_limit as usize)
-            .saturating_add(offset as usize)
-            .saturating_add(1);
-        Self::new(max_keep)
+        Self::new(content_window(effective_head_limit, offset) as usize)
     }
 
-    /// FilesWithMatches: widen to `ABSOLUTE_HARD_CAP + 1` so the
+    /// FilesWithMatches: widen to `MAX_COLLECTION_WINDOW` so the
     /// downstream mtime top-K sort sees the full match set. Capping at
     /// `head_limit + 1` would truncate rg's traversal-order prefix
     /// before mtime ranking.
     fn for_rg_mode(head_limit: u32, offset: u32, output_mode: OutputMode) -> Self {
         match output_mode {
-            OutputMode::FilesWithMatches => {
-                Self::new((ABSOLUTE_HARD_CAP as usize).saturating_add(1))
-            }
+            OutputMode::FilesWithMatches => Self::new(MAX_COLLECTION_WINDOW as usize),
             OutputMode::Content | OutputMode::Count => Self::for_head_limit(head_limit, offset),
         }
     }
