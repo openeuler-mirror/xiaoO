@@ -1,12 +1,8 @@
 use anyhow::{bail, Context, Result};
 use crossterm::cursor::SetCursorStyle;
-use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-};
+use crossterm::event::{EnableBracketedPaste, EnableMouseCapture};
 use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
+use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -26,6 +22,7 @@ mod render;
 mod services;
 mod state;
 mod support;
+mod terminal_lifecycle;
 
 pub(crate) use gateway_api::runtime as gateway_runtime;
 pub(crate) use gateway_api::session as session_gateway;
@@ -56,6 +53,7 @@ const CLI_SWITCH: &str = "--cli";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    terminal_lifecycle::install_terminal_panic_hook();
     let args: Vec<_> = env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "acp") {
         return acp::run(args.into_iter().skip(2)).await;
@@ -279,8 +277,15 @@ async fn run_tui(
         ),
     );
 
+    let phase = terminal_lifecycle::TuiSignalPhase::new();
     enable_raw_mode().context("failed to enable terminal raw mode")?;
+    // Guard-owned from here on: any exit path below restores via `Drop`.
+    let _terminal_guard = terminal_lifecycle::TerminalGuard;
+    // Spawn before anything below can block (App init, remote
+    // auto-connect): outside the loop, each SIGINT/SIGTERM force-exits.
+    let mut interrupt_rx = terminal_lifecycle::spawn_interrupt_watchdog(phase.clone());
     execute!(io::stdout(), EnterAlternateScreen).context("failed to enter alternate screen")?;
+    terminal_lifecycle::mark_escape_modes_active();
     // FrameBackend stages each frame and hands it to the tty in a single
     // write — see app/frame_backend.rs for why the stock CrosstermBackend
     // over stdout splits frames and makes the caret flicker.
@@ -336,14 +341,12 @@ async fn run_tui(
         }
     }
 
-    let result = app.run(&mut terminal).await;
-
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
-    let _ = execute!(io::stdout(), DisableMouseCapture);
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    let _ = execute!(io::stdout(), SetCursorStyle::DefaultUserShape);
-    let _ = disable_raw_mode();
-
+    let result = app
+        .run(&mut terminal, phase.clone(), &mut interrupt_rx)
+        .await;
+    // Covers `?` paths inside the loop that skip the in-run mark;
+    // idempotent. The guard restores the terminal right after this.
+    phase.mark_loop_done();
     result
 }
 

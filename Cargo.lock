@@ -5185,6 +5185,7 @@ dependencies = [
  "crossterm",
  "dirs 6.0.0",
  "futures-util",
+ "libc",
  "mockito",
  "ratatui",
  "reqwest",
