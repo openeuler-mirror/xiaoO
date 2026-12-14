@@ -44,6 +44,10 @@ textwrap = "0.16"
 xiaoo-api = { path = "../../crates/xiaoo-api" }            # runtime SDK 门面（冻结面）
 xiaoo-shared = { path = "../shared" }                      # 应用装配门面
 
+[target.'cfg(unix)'.dependencies]
+# terminal_lifecycle.rs flips the ISIG/VQUIT termios bits by hand; crossterm offers no toggle.
+libc = "0.2"
+
 [build-dependencies]
 semver = "1"
 

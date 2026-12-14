@@ -13,6 +13,7 @@ use xiaoo_shared::config_identity::ConfigFileIdentity;
 use crate::app_state::AppState;
 use crate::config::Config;
 use crate::gateway_runtime::GatewayRuntime;
+use crate::terminal_lifecycle::{recv_forwarded_interrupt, InterruptKind, TuiSignalPhase};
 
 pub struct App {
     pub(crate) state: AppState,
@@ -77,9 +78,14 @@ impl App {
         })
     }
 
+    /// Run the TUI event loop until the user quits. While it runs the
+    /// watchdog (`terminal_lifecycle`) forwards SIGINT/SIGTERM here as
+    /// quit confirmations; after it exits, the next one force-quits.
     pub async fn run(
         &mut self,
         terminal: &mut Terminal<impl ratatui::backend::Backend>,
+        phase: TuiSignalPhase,
+        interrupt_rx: &mut tokio::sync::mpsc::Receiver<InterruptKind>,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         tracing::debug!("PERF_PROBES_ACTIVE");
@@ -137,16 +143,7 @@ impl App {
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         corruption_recovery_interval.tick().await;
 
-        #[cfg(unix)]
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        #[cfg(unix)]
-        if sigterm.is_none() {
-            tracing::warn!(
-                "Failed to register SIGTERM handler, graceful shutdown on SIGTERM unavailable"
-            );
-        }
-
+        phase.enter_loop();
         loop {
             #[cfg(unix)]
             if let Err(error) = self
@@ -221,117 +218,57 @@ impl App {
                 needs_redraw = true;
                 handled_event = Some(event);
             } else {
-                #[cfg(unix)]
-                {
-                    tokio::select! {
-                        _ = sleep_until(next_wake) => {
-                            // Delay-semantics deadline advance — see the
-                            // `next_animation_frame` setup comment above.
-                            // Spinner frames are wall-clock derived; only
-                            // `is_loading` needs the forced redraw (the
-                            // reveal drain and stream updates drive their
-                            // own redraws via `poll_stream_updates`).
-                            if active_refresh {
-                                next_animation_frame += animation_period;
-                                if self.state.chat_state.is_loading {
-                                    needs_redraw = true;
-                                }
-                            }
-                        }
-                        maybe_event = event_stream.next().fuse() => {
-                            if let Some(Ok(event)) = maybe_event {
-                                self.handle_event(event.clone()).await?;
-                                needs_redraw = true;
-                                handled_event = Some(event);
-                            }
-                        }
-                        outcome = self.model_fetch_rx.recv() => {
-                            if let Some((session, outcome)) = outcome {
-                                self.apply_model_fetch_outcome(session, outcome);
-                            }
-                            needs_redraw = true;
-                        }
-                        _ = heartbeat_interval.tick() => {
-                            needs_redraw = self.run_heartbeat_tick().await || needs_redraw;
-                        }
-                        _ = clock_refresh_interval.tick() => {
-                            // Light diff redraw; see the interval setup above.
-                            if !self.state.chat_state.is_loading {
+                tokio::select! {
+                    _ = sleep_until(next_wake) => {
+                        // Delay-semantics deadline advance — see the
+                        // `next_animation_frame` setup comment above.
+                        // Spinner frames are wall-clock derived; only
+                        // `is_loading` needs the forced redraw (the
+                        // reveal drain and stream updates drive their
+                        // own redraws via `poll_stream_updates`).
+                        if active_refresh {
+                            next_animation_frame += animation_period;
+                            if self.state.chat_state.is_loading {
                                 needs_redraw = true;
                             }
-                        }
-                        _ = corruption_recovery_interval.tick() => {
-                            // Full-frame rewrite; see the interval setup above.
-                            if !self.state.chat_state.is_loading {
-                                terminal.swap_buffers();
-                                needs_redraw = true;
-                            }
-                        }
-                        _ = tokio::signal::ctrl_c() => {
-                            tracing::info!("Received SIGINT (Ctrl+C), initiating graceful shutdown");
-                            self.state.should_quit = true;
-                            self.state.quit_via_interrupt = true;
-                        }
-                        _ = async {
-                            match &mut sigterm {
-                                Some(s) => s.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            tracing::info!("Received SIGTERM, initiating graceful shutdown");
-                            self.state.should_quit = true;
-                            self.state.quit_via_interrupt = true;
                         }
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    tokio::select! {
-                        _ = sleep_until(next_wake) => {
-                            // Same sleep-branch semantics as the unix
-                            // select! above (Delay advance; only `is_loading`
-                            // forces a redraw).
-                            if active_refresh {
-                                next_animation_frame += animation_period;
-                                if self.state.chat_state.is_loading {
-                                    needs_redraw = true;
-                                }
-                            }
+                    maybe_event = event_stream.next().fuse() => {
+                        if let Some(Ok(event)) = maybe_event {
+                            self.handle_event(event.clone()).await?;
+                            needs_redraw = true;
+                            handled_event = Some(event);
                         }
-                        maybe_event = event_stream.next().fuse() => {
-                            if let Some(Ok(event)) = maybe_event {
-                                self.handle_event(event.clone()).await?;
-                                needs_redraw = true;
-                                handled_event = Some(event);
-                            }
+                    }
+                    outcome = self.model_fetch_rx.recv() => {
+                        if let Some((session, outcome)) = outcome {
+                            self.apply_model_fetch_outcome(session, outcome);
                         }
-                        outcome = self.model_fetch_rx.recv() => {
-                            if let Some((session, outcome)) = outcome {
-                                self.apply_model_fetch_outcome(session, outcome);
-                            }
+                        needs_redraw = true;
+                    }
+                    _ = heartbeat_interval.tick() => {
+                        needs_redraw = self.run_heartbeat_tick().await || needs_redraw;
+                    }
+                    _ = clock_refresh_interval.tick() => {
+                        // Light diff redraw; see the interval setup above.
+                        if !self.state.chat_state.is_loading {
                             needs_redraw = true;
                         }
-                        _ = heartbeat_interval.tick() => {
-                            needs_redraw = self.run_heartbeat_tick().await || needs_redraw;
+                    }
+                    _ = corruption_recovery_interval.tick() => {
+                        // Full-frame rewrite; see the interval setup above.
+                        if !self.state.chat_state.is_loading {
+                            terminal.swap_buffers();
+                            needs_redraw = true;
                         }
-                        _ = clock_refresh_interval.tick() => {
-                            // Light diff redraw; see the interval setup above.
-                            if !self.state.chat_state.is_loading {
-                                needs_redraw = true;
-                            }
-                        }
-                        _ = corruption_recovery_interval.tick() => {
-                            // Full-frame rewrite; see the interval setup above.
-                            if !self.state.chat_state.is_loading {
-                                terminal.swap_buffers();
-                                needs_redraw = true;
-                            }
-                        }
-                        _ = tokio::signal::ctrl_c() => {
-                            tracing::info!("Received SIGINT (Ctrl+C), initiating graceful shutdown");
-                            self.state.should_quit = true;
-                            self.state.quit_via_interrupt = true;
-                        }
+                    }
+                    which = recv_forwarded_interrupt(interrupt_rx) => {
+                        tracing::info!(
+                            "Received {}, initiating graceful shutdown",
+                            which.label()
+                        );
+                        self.state.should_quit = true;
+                        self.state.quit_via_interrupt = true;
                     }
                 }
             }
@@ -391,6 +328,10 @@ impl App {
                 }
             }
         }
+        // Nobody polls the interrupt channel from here on: flip the phase
+        // so the next interrupt force-quits. `?` paths skip this; run_tui
+        // repeats it after `run` returns (idempotent).
+        phase.mark_loop_done();
         // If the user interrupted the runtime (Ctrl+C / SIGINT / SIGTERM),
         // persist the session to its rolling automatic slot. Manual
         // checkpoints are never written by this shutdown path.
