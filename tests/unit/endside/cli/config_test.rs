@@ -180,6 +180,7 @@ api_key_env = 42
 
 [compact]
 summary_max_tokens = 128
+summary_llm_attempt_timeout_secs = 300
 
 [trace]
 enabled = true
@@ -213,7 +214,9 @@ enabled = true
     ] {
         assert!(config.llm.is_none());
         assert!(config.request_headers_error.is_none());
-        assert_eq!(config.compact.unwrap().summary_max_tokens, Some(128));
+        let compact = config.compact.unwrap();
+        assert_eq!(compact.summary_max_tokens, Some(128));
+        assert_eq!(compact.summary_llm_attempt_timeout_secs, Some(300));
         assert_eq!(config.trace.unwrap()["enabled"], true);
         assert!(config.skills.is_some());
         assert!(config.hooker.is_some());

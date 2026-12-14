@@ -619,7 +619,7 @@ async fn explicit_output_ceiling_reaches_streaming_and_background_completion_ret
             provider.complete_stream(&request, &|_| {}).await
         } else {
             provider
-                .complete_with_budget(&request, crate::RetryBudget::Background)
+                .complete_with_budget(&request, crate::RetryBudget::background_default())
                 .await
         };
         assert_eq!(response.unwrap().message.text.as_deref(), Some("ok"));

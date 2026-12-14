@@ -1,7 +1,9 @@
 use xiaoo_shared::append_error_log_block;
 use xiaoo_shared::error_log_path;
 
-const MAX_SUMMARY_CHARS: usize = 220;
+// Above the ~285-char compression-timeout hint chain so the [compact]
+// guidance survives the summary cut.
+const MAX_SUMMARY_CHARS: usize = 400;
 
 pub(crate) fn record_tui_error(source: &str, error: impl AsRef<str>) -> String {
     let error = error.as_ref();

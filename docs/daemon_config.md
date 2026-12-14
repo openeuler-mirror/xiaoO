@@ -714,12 +714,16 @@ file_read = true
 glob = true
 grep = true
 
-# Context compression (CLI/Daemon only; TUI ignores [compact]).
+# Context compression (common configuration; all modes honor [compact]).
 # This section is OPTIONAL: omit it to use the built-in defaults
 # (auto_compact=0.75 / blocking=0.9). Compression is never
 # silently disabled — a missing section yields a real ContextManager.
+# summary_llm_attempt_timeout_secs bounds each of the two summary-LLM
+# attempts (default 120; must be > 0 and <= 86400) — raise it for slow
+# models/gateways.
 [compact]
 auto_compact_ratio = 0.75
+# summary_llm_attempt_timeout_secs = 120
 
 # Tracing (common configuration)
 [trace]

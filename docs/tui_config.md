@@ -19,10 +19,13 @@ TUI supports all common configurations and has the following specific configurat
 | `[agent]` | Agent role configuration (Tab key multi-role switching) |
 | `[agents]` | Agent identity list (`default_agent_id` + `[[agents.list]]` sender ids) |
 
-> **Note**: TUI does not read the `[compact]` section. Adaptive context
-> compression is only wired into CLI and Daemon. If a TUI conversation grows
-> past the provider context window, switch to CLI/Daemon or start a new
-> session. See `config_file_guide.md` for details.
+> **Note**: the TUI reads the `[compact]` section like CLI/Daemon. Adaptive
+> context compression runs in all three modes; when the section is missing,
+> built-in defaults apply. In remote mode (`[tui.remote]`) the compression
+> pipeline is built from the **daemon's** `[compact]` section — the local
+> `[compact]` is not sent to the daemon. If a turn fails with
+> `compression error: ... llm error: ... timeout` on a slow gateway, raise
+> `summary_llm_attempt_timeout_secs`. See `config_file_guide.md` for details.
 >
 > **Note**: Keybindings are **hard-coded** and cannot be changed through the
 > configuration file. There is no keymap table, no `[keymap]`/`[keys]` section,
@@ -688,12 +691,14 @@ file_read = true
 glob = true
 grep = true
 
-# Context compression (common configuration; CLI/Daemon only — TUI ignores [compact]).
-# In remote (daemon) mode the daemon resolves [compact] from its own config;
-# the section is OPTIONAL and defaults to auto_compact=0.75 / blocking=0.9
+# Context compression (common configuration; all modes honor [compact]).
+# The section is OPTIONAL and defaults to auto_compact=0.75 / blocking=0.9
 # when omitted. Compression is never silently disabled.
+# summary_llm_attempt_timeout_secs bounds each of the two summary-LLM
+# attempts (default 120) — raise it for slow models/gateways.
 # [compact]
 # auto_compact_ratio = 0.75
+# summary_llm_attempt_timeout_secs = 120
 
 # Tracing (common configuration)
 [trace]
@@ -796,12 +801,10 @@ The TUI argument parser accepts **only** `--config` / `-c`, `--mcp-config`,
 **A**: TUI supports:
 - ✅ Common configurations it actually parses: llm (including the
   `[[llm.models]]` ordered array form), subagent, skills, trace, hooker
-- ❌ `[compact]` — **not read by the TUI**; it is CLI/Daemon only (see the note above)
+- ✅ `[compact]` — honored by the TUI since it gained a `compact` field
+  (`apps/endside/src/support/config.rs`); the resolver builds the
+  compression pipeline from it
 - ✅ TUI-specific configurations (`tui`, `tui.remote`, `lsp`, `agent`, `agents`)
-
-The TUI `Config` struct has no `compact` field
-(`apps/endside/src/support/config.rs`), so a `[compact]` section in a
-TUI-parsed file has no effect in local TUI mode.
 
 ### Q: How do multiple model connections (`[[llm.models]]`) work in the TUI?
 

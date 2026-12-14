@@ -9,9 +9,10 @@ pub mod summary;
 
 pub use compaction::{CompactionBoundary, CompactionResult, PartialDirection};
 pub use defaults::{
-    build_context_manager, default_token_estimator, CompactOverrides, DEFAULT_AUTO_COMPACT_RATIO,
-    DEFAULT_BLOCKING_RATIO, DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_PRESERVE_TAIL, DEFAULT_SUMMARY_TEMPERATURE,
+    build_context_manager, default_summary_llm_attempt_timeout_secs, default_token_estimator,
+    CompactOverrides, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO,
+    DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
+    DEFAULT_SUMMARY_TEMPERATURE, MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
 };
 pub use envelope::{ContextBreakdown, ContextEnvelope, ContextSection};
 pub use estimator::{RoughTokenEstimator, RoughTokenEstimatorConfig};
@@ -40,6 +41,15 @@ pub enum CompactError {
     Io(#[from] std::io::Error),
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
+    /// Summary LLM timeout: keeps the `llm error: {source}` prefix and hints
+    /// at the configurable timeout.
+    #[error("llm error: {source}. summary LLM attempt timeout is {timeout_secs}s ({attempts} attempts); increase [compact] summary_llm_attempt_timeout_secs (e.g. {suggestion_secs}) in the config file for slow models/gateways")]
+    SummaryLlmTimeout {
+        source: LlmError,
+        timeout_secs: u64,
+        attempts: u32,
+        suggestion_secs: u64,
+    },
 }
 
 pub type CompactResult<T> = Result<T, CompactError>;

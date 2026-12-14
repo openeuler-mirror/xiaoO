@@ -162,23 +162,13 @@ impl LlmProvider for SummaryProvider {
     }
 }
 
-async fn compact_with_capability(
-    json: bool,
-    response: &str,
+async fn compact_with_provider(
+    provider: Arc<dyn LlmProvider>,
+    overrides: Option<&CompactOverrides>,
 ) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
-    let provider = SummaryProvider {
-        capabilities: ProviderCapabilities {
-            supports_streaming: false,
-            supports_tool_calls: false,
-            supports_json_mode: json,
-            max_context_window: 4096,
-            model_name: "summary-model".into(),
-        },
-        response: response.into(),
-    };
     let pipeline = build_context_manager(
-        None,
-        Arc::new(LlmProviderWrapper::new(Arc::new(provider), None, None)),
+        overrides,
+        Arc::new(LlmProviderWrapper::new(provider, None, None)),
     )
     .unwrap();
     let mut messages = vec![ChatMessage::user("original task")];
@@ -197,6 +187,26 @@ async fn compact_with_capability(
     pipeline
         .compress(&messages, &policy, &Default::default())
         .await
+}
+
+async fn compact_with_capability(
+    json: bool,
+    response: &str,
+) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
+    compact_with_provider(
+        Arc::new(SummaryProvider {
+            capabilities: ProviderCapabilities {
+                supports_streaming: false,
+                supports_tool_calls: false,
+                supports_json_mode: json,
+                max_context_window: 4096,
+                model_name: "summary-model".into(),
+            },
+            response: response.into(),
+        }),
+        None,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -296,5 +306,86 @@ async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
             .to_string()
             .contains("history_limit must be greater than zero"),
         "{error}"
+    );
+}
+
+/// The attempt timeout defaults to 120s, and budgets serialized before the
+/// field existed backfill the default.
+#[test]
+fn attempt_timeout_defaults_to_120_secs() {
+    assert_eq!(default_summary_llm_attempt_timeout_secs(), 120);
+    let legacy = serde_json::json!({
+        "max_summary_tokens": 1024,
+        "preserve_tail_messages": 4,
+    });
+    let budget: crate::SummaryCompressionBudget =
+        serde_json::from_value(legacy).expect("legacy budget must deserialize");
+    assert_eq!(budget.llm_attempt_timeout_secs, 120);
+}
+
+/// Zero timeout is rejected before any LLM call.
+#[test]
+fn zero_attempt_timeout_is_rejected() {
+    let overrides = CompactOverrides {
+        summary_llm_attempt_timeout_secs: Some(0),
+        ..Default::default()
+    };
+    let error = build_context_manager(Some(&overrides), wrapper())
+        .err()
+        .expect("zero attempt timeout must be rejected");
+    assert!(
+        error.to_string().contains("llm_attempt_timeout_secs"),
+        "{error}"
+    );
+}
+
+/// A stalled summary provider surfaces the timeout hint: the `llm error:`
+/// prefix, the retry-exhausted source, and the `[compact]` knob.
+#[tokio::test(start_paused = true)]
+async fn stalled_summary_provider_surfaces_timeout_hint() {
+    struct StalledProvider;
+
+    #[async_trait]
+    impl LlmProvider for StalledProvider {
+        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            std::future::pending().await
+        }
+
+        async fn complete_stream(
+            &self,
+            _: &LlmRequest,
+            _: &(dyn Fn(StreamChunk) + Send + Sync),
+        ) -> Result<LlmResponse, LlmError> {
+            unreachable!("summary must use non-streaming completion")
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
+            CAPS.get_or_init(|| ProviderCapabilities {
+                supports_streaming: false,
+                supports_tool_calls: false,
+                supports_json_mode: false,
+                max_context_window: 4096,
+                model_name: "stalled".into(),
+            })
+        }
+    }
+
+    let overrides = CompactOverrides {
+        summary_llm_attempt_timeout_secs: Some(1),
+        ..Default::default()
+    };
+    let error = compact_with_provider(Arc::new(StalledProvider), Some(&overrides))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("llm error: LLM request failed after 2 attempts: timeout"),
+        "{text}"
+    );
+    assert!(text.contains("summary LLM attempt timeout is 1s"), "{text}");
+    assert!(
+        text.contains("[compact] summary_llm_attempt_timeout_secs"),
+        "{text}"
     );
 }

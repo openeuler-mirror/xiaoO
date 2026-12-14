@@ -48,9 +48,10 @@ pub use agent_contracts::{CompressionPipeline, LlmProvider, ProviderCapabilities
 
 #[doc(inline)]
 pub use compact::{
-    build_context_manager, CompactOverrides, ContextThresholds, DEFAULT_AUTO_COMPACT_RATIO,
-    DEFAULT_BLOCKING_RATIO, DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_PRESERVE_TAIL,
+    build_context_manager, default_summary_llm_attempt_timeout_secs, CompactOverrides,
+    ContextThresholds, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO,
+    DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
+    MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
 };
 
 // ---- Token budget and compaction policy ----

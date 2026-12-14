@@ -839,30 +839,71 @@ fn access_log_preview_helpers_truncate_and_escape() {
     assert_eq!(super::escape_body("a\r\nb"), "a\\r\\nb");
 }
 
-/// 回归（发现 5）：跳过 initialize 的客户端由服务端自动补握手，
-/// session id 写回响应头；后续免握手请求复用同一会话，客户端 DELETE
-/// 会话后，下一次免握手请求透明重建会话。
+/// 回环代理：把 auto-initialize 拨号转发给真实 listener，并记录拨号次数
+/// 与 session id，供测试观测补握手行为。
+#[derive(Clone)]
+struct AutoInitDialProxy {
+    real_base: String,
+    http: reqwest::Client,
+    dials: Arc<AtomicUsize>,
+    sessions: Arc<Mutex<Vec<String>>>,
+}
+
+async fn forward_auto_init_dial(
+    State(proxy): State<AutoInitDialProxy>,
+    request: Request,
+) -> Response {
+    proxy.dials.fetch_add(1, Ordering::SeqCst);
+    let (parts, body) = request.into_parts();
+    let body_bytes = to_bytes(body, super::AUTO_INIT_BODY_LIMIT)
+        .await
+        .expect("proxy request body");
+    let mut forwarded = proxy
+        .http
+        .post(format!("{}{}", proxy.real_base, parts.uri.path()))
+        .body(body_bytes.to_vec());
+    for (name, value) in parts.headers.iter() {
+        // Host 与 Content-Length 由 reqwest 按目标 URL/体重写，不转发。
+        let name = name.as_str();
+        if name == "host" || name == "content-length" {
+            continue;
+        }
+        forwarded = forwarded.header(name.to_owned(), value.clone());
+    }
+    let response = forwarded.send().await.expect("forward auto-init dial");
+    let session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let status = StatusCode::from_u16(response.status().as_u16()).expect("forwarded status");
+    let mut builder = Response::builder().status(status);
+    if let Some(session_id) = session_id {
+        proxy
+            .sessions
+            .lock()
+            .expect("proxy sessions mutex")
+            .push(session_id.clone());
+        builder = builder.header("mcp-session-id", session_id);
+    }
+    builder.body(Body::empty()).expect("proxy response")
+}
+
+/// 免握手路径的响应不得携带 session id。
+fn assert_no_session_header(response: &reqwest::Response) {
+    assert!(
+        response.headers().get("mcp-session-id").is_none(),
+        "session id must not be written back to skip-initialize clients"
+    );
+}
+
+/// 回归（发现 5）：跳过 initialize 的客户端由服务端自动补握手并正常
+/// 服务；session id 不回写响应头，缓存会话被复用，会话消失后透明重建。
 #[tokio::test]
 async fn skipped_initialize_is_served_with_a_reusable_auto_session() {
-    let workspace = TempDir::new().expect("workspace");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind loopback listener");
-    let address = listener.local_addr().expect("listener address");
-    let router = test_router_with_options(workspace.path(), format!("http://{address}"), true);
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .expect("serve mcp router");
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .expect("test client");
-    let post_tools_list = || {
-        client
-            .post(format!("http://{address}/mcp/agent"))
+    async fn serve_tools_list(client: &reqwest::Client, url: &str) {
+        let response = client
+            .post(url)
             .bearer_auth("agent-token")
             .header("accept", "application/json, text/event-stream")
             .json(&serde_json::json!({
@@ -871,42 +912,83 @@ async fn skipped_initialize_is_served_with_a_reusable_auto_session() {
                 "method": "tools/list",
                 "params": {}
             }))
-    };
+            .send()
+            .await
+            .expect("tools/list response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_no_session_header(&response);
+        let body = response.bytes().await.expect("tools/list body");
+        let value = parse_mcp_response(&body);
+        assert!(
+            value["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "agent")),
+            "tools/list result: {value}"
+        );
+    }
 
-    // 首个免握手请求：服务端补握手后正常应答，并回写 session id。
-    let first = post_tools_list().send().await.expect("first response");
-    assert_eq!(first.status(), reqwest::StatusCode::OK);
-    let first_session = first
-        .headers()
-        .get("mcp-session-id")
-        .expect("session id written back")
-        .to_str()
-        .expect("session id UTF-8")
-        .to_string();
-    let body = first.bytes().await.expect("first body");
-    let value = parse_mcp_response(&body);
-    assert!(
-        value["result"]["tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "agent")),
-        "tools/list result: {value}"
+    let workspace = TempDir::new().expect("workspace");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let address = listener.local_addr().expect("listener address");
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("test client");
+    let dials = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let proxy = AutoInitDialProxy {
+        real_base: format!("http://{address}"),
+        http: client.clone(),
+        dials: dials.clone(),
+        sessions: sessions.clone(),
+    };
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy listener");
+    let proxy_address = proxy_listener.local_addr().expect("proxy address");
+    let proxy_router = Router::new()
+        .route("/mcp/agent", axum::routing::post(forward_auto_init_dial))
+        .with_state(proxy);
+    tokio::spawn(async move {
+        axum::serve(proxy_listener, proxy_router)
+            .await
+            .expect("serve proxy");
+    });
+
+    let router =
+        test_router_with_options(workspace.path(), format!("http://{proxy_address}"), true);
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("serve mcp router");
+    });
+
+    let agent_url = format!("http://{address}/mcp/agent");
+
+    // 首个免握手请求：补握手后正常应答，session id 不回写响应头。
+    serve_tools_list(&client, &agent_url).await;
+
+    // 第二个免握手请求复用缓存会话：没有新拨号、没有新会话。
+    serve_tools_list(&client, &agent_url).await;
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        1,
+        "cached session must be reused without a new auto-initialize dial"
     );
 
-    // 第二个免握手请求复用缓存的会话（同一 session id，没有再建新会话）。
-    let second = post_tools_list().send().await.expect("second response");
-    assert_eq!(second.status(), reqwest::StatusCode::OK);
-    let second_session = second
-        .headers()
-        .get("mcp-session-id")
-        .expect("session id written back")
-        .to_str()
-        .expect("session id UTF-8")
-        .to_string();
-    assert_eq!(second_session, first_session);
-
-    // 客户端主动 DELETE 结束会话后，下一次免握手请求透明重建新会话。
+    // 缓存会话被终止（外部 DELETE、daemon 重启等）后，下一次免握手请求
+    // 透明重建：拨号次数 +1、新会话 id 与旧的不同。
+    let first_session = sessions
+        .lock()
+        .expect("sessions mutex")
+        .first()
+        .cloned()
+        .expect("first auto-init session captured");
     let deleted = client
-        .delete(format!("http://{address}/mcp/agent"))
+        .delete(&agent_url)
         .bearer_auth("agent-token")
         .header("mcp-session-id", &first_session)
         .send()
@@ -917,21 +999,16 @@ async fn skipped_initialize_is_served_with_a_reusable_auto_session() {
         "delete terminated the session: {}",
         deleted.status()
     );
-    let third = post_tools_list().send().await.expect("third response");
-    assert_eq!(third.status(), reqwest::StatusCode::OK);
-    let third_session = third
-        .headers()
-        .get("mcp-session-id")
-        .expect("session id written back")
-        .to_str()
-        .expect("session id UTF-8")
-        .to_string();
-    assert_ne!(third_session, first_session);
-    let body = third.bytes().await.expect("third body");
-    let value = parse_mcp_response(&body);
-    assert!(
-        value["result"]["tools"].as_array().is_some(),
-        "tools/list result after re-initialize: {value}"
+    serve_tools_list(&client, &agent_url).await;
+    let sessions = sessions.lock().expect("sessions mutex");
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        2,
+        "a gone cached session must trigger exactly one re-initialize dial"
+    );
+    assert_ne!(
+        sessions[1], sessions[0],
+        "rebuild must create a new session"
     );
 }
 

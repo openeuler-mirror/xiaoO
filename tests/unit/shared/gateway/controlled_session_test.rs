@@ -172,7 +172,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
     };
 
     wrapper
-        .complete_with_budget(&request, llm_client::RetryBudget::Background)
+        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
         .await
         .expect("the second attempt succeeds after the wrapper deadline drops the first");
     assert_eq!(provider.attempts.load(Ordering::Relaxed), 2);
@@ -476,7 +476,7 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
     provider.complete(&request).await.unwrap();
     assert!(started.elapsed() >= std::time::Duration::from_secs(180));
     provider
-        .complete_with_budget(&request, llm_client::RetryBudget::Background)
+        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
         .await
         .unwrap();
     assert_eq!(

@@ -809,12 +809,14 @@ pub fn create_mcp_router(
         local_base_url: local_base_url.clone(),
         endpoint_path: "/mcp/chatbot",
         session_cache: Arc::new(Mutex::new(None)),
+        handshake_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     let agent_auto_init = AutoInitState {
         client: auto_init_client,
         local_base_url,
         endpoint_path: "/mcp/agent",
         session_cache: Arc::new(Mutex::new(None)),
+        handshake_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     let chatbot_router = mcp_endpoint_router(
@@ -1461,12 +1463,13 @@ async fn authorize_mcp(
 /// 兼容跳过 initialize 的客户端：无 session id 的非 initialize 请求，
 /// 先自动向同端点发一次 initialize 拿 session id，注入请求头后转发。
 ///
-/// - 拿到的 session id 会写回响应头，客户端后续请求可复用，也能主动
-///   DELETE 结束会话；
-/// - 最近一次的 session id 按 endpoint 缓存复用：免握手请求不会每个都
-///   新建一个无人回收的 SDK 传输会话（SDK 会话只能由 DELETE 终止），
-///   缓存会话已消失（404）时清缓存重新补握手；
-/// - GET（SSE 流）/DELETE（终止会话）没有“替客户端补握手”的语义，放行；
+/// - session id 不写回响应头：此类客户端不能被假定会处理 404 并重新
+///   握手，会话生命周期由本中间件全权管理；
+/// - session id 按 endpoint 缓存复用，免握手请求不会各自新建无人回收的
+///   SDK 会话；缓存会话已消失（404）时清缓存补握手；
+/// - 补握手按 endpoint 串行化（拿锁后双检缓存），否则并发拨号各建会话，
+///   只有最后一个进缓存，其余泄漏；
+/// - GET（SSE 流）/DELETE（终止会话）没有补握手语义，放行；
 /// - 补握手失败时降级为原样转发，由下游返回既有错误。
 #[derive(Clone)]
 struct AutoInitState {
@@ -1474,6 +1477,8 @@ struct AutoInitState {
     local_base_url: String,
     endpoint_path: &'static str,
     session_cache: Arc<Mutex<Option<String>>>,
+    /// 串行化补握手拨号，避免并发拨号各自建会话泄漏。
+    handshake_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const AUTO_INIT_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -1500,13 +1505,6 @@ fn clear_cached_session(state: &AutoInitState) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-fn with_session_header(mut response: Response, session_id: &HeaderValue) -> Response {
-    response
-        .headers_mut()
-        .insert("mcp-session-id", session_id.clone());
-    response
-}
-
 fn is_initialize_request(body_bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body_bytes)
         .ok()
@@ -1517,6 +1515,73 @@ fn is_initialize_request(body_bytes: &[u8]) -> bool {
                 .map(|method| method == "initialize")
         })
         .unwrap_or(false)
+}
+
+/// 向同端点发一次 initialize；成功返回 (session id, 合法头值)，失败返回
+/// None 由调用方降级转发。
+async fn dial_initialize(
+    client: &reqwest::Client,
+    init_url: &str,
+    auth_header: Option<HeaderValue>,
+    endpoint: &'static str,
+) -> Option<(String, HeaderValue)> {
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "auto-init",
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "auto-initialize", "version": "1.0"}
+        }
+    });
+    let mut init_req = client
+        .post(init_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body);
+    if let Some(auth) = auth_header {
+        init_req = init_req.header(header::AUTHORIZATION, auth);
+    }
+    let session = match init_req.send().await {
+        Ok(resp) => resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|sid| HeaderValue::from_str(sid).ok().map(|h| (sid.to_owned(), h))),
+        Err(err) => {
+            tracing::warn!(%err, endpoint, "auto-initialize request failed");
+            return None;
+        }
+    };
+    if session.is_none() {
+        tracing::warn!(endpoint, "auto-initialize returned no usable session id");
+    }
+    session
+}
+
+/// 补握手临界区内的“取或建会话”：拿锁后双检缓存（排除本请求刚 404 掉
+/// 的失效 id），命中则复用，否则拨号重建。锁只覆盖取或建会话，不覆盖
+/// 向下游的转发；返回可直接注入的会话头值。
+async fn acquire_auto_session(
+    state: &AutoInitState,
+    stale_session: Option<&str>,
+    auth_header: Option<HeaderValue>,
+) -> Option<HeaderValue> {
+    let _guard = state.handshake_lock.lock().await;
+    if let Some(session_header) = cached_session(state)
+        .filter(|cached| stale_session != Some(cached.as_str()))
+        .and_then(|cached| HeaderValue::from_str(&cached).ok())
+    {
+        return Some(session_header);
+    }
+    clear_cached_session(state);
+    let init_url = format!("{}{}", state.local_base_url, state.endpoint_path);
+    let (sid, session_header) =
+        dial_initialize(&state.client, &init_url, auth_header, state.endpoint_path).await?;
+    tracing::info!(endpoint = state.endpoint_path, %sid, "auto-initialize succeeded");
+    store_cached_session(state, &sid);
+    Some(session_header)
 }
 
 async fn auto_initialize_mcp(
@@ -1552,90 +1617,33 @@ async fn auto_initialize_mcp(
             .await;
     }
 
-    // 复用缓存的会话；404 说明该会话已被终止（例如客户端 DELETE），
-    // 清缓存后走一遍完整的补握手。
+    // 复用缓存会话；404（会话被终止等）记下失效 id，进临界区补握手。
+    let mut stale_session: Option<String> = None;
     if let Some(cached) = cached_session(&state) {
         if let Ok(session_header) = HeaderValue::from_str(&cached) {
             let pristine_parts = parts.clone();
-            parts
-                .headers
-                .insert("mcp-session-id", session_header.clone());
+            parts.headers.insert("mcp-session-id", session_header);
             let request = Request::from_parts(parts, Body::from(body_bytes.clone()));
             let response = next.clone().run(request).await;
             if response.status() != StatusCode::NOT_FOUND {
-                return with_session_header(response, &session_header);
+                return response;
             }
             tracing::info!(
                 endpoint = state.endpoint_path,
                 "cached auto-initialize session is gone; re-initializing"
             );
-            clear_cached_session(&state);
             parts = pristine_parts;
-        } else {
-            clear_cached_session(&state);
         }
+        stale_session = Some(cached);
     }
 
     let auth_header = parts.headers.get(header::AUTHORIZATION).cloned();
-    let init_url = format!("{}{}", state.local_base_url, state.endpoint_path);
-    let init_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "auto-init",
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {"name": "auto-initialize", "version": "1.0"}
-        }
-    });
-
-    let mut init_req = state
-        .client
-        .post(&init_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .json(&init_body);
-    if let Some(auth) = auth_header {
-        init_req = init_req.header(header::AUTHORIZATION, auth);
+    let session_header = acquire_auto_session(&state, stale_session.as_deref(), auth_header).await;
+    if let Some(session_header) = session_header {
+        parts.headers.insert("mcp-session-id", session_header);
     }
-
-    let session_id = match init_req.send().await {
-        Ok(resp) => resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-        Err(err) => {
-            tracing::warn!(%err, endpoint = state.endpoint_path, "auto-initialize request failed");
-            return next
-                .run(Request::from_parts(parts, Body::from(body_bytes)))
-                .await;
-        }
-    };
-
-    match session_id.and_then(|sid| {
-        HeaderValue::from_str(&sid)
-            .ok()
-            .map(|header_value| (sid, header_value))
-    }) {
-        Some((sid, session_header)) => {
-            tracing::info!(endpoint = state.endpoint_path, %sid, "auto-initialize succeeded");
-            store_cached_session(&state, &sid);
-            parts
-                .headers
-                .insert("mcp-session-id", session_header.clone());
-            let request = Request::from_parts(parts, Body::from(body_bytes));
-            with_session_header(next.run(request).await, &session_header)
-        }
-        None => {
-            tracing::warn!(
-                endpoint = state.endpoint_path,
-                "auto-initialize returned no session id"
-            );
-            next.run(Request::from_parts(parts, Body::from(body_bytes)))
-                .await
-        }
-    }
+    next.run(Request::from_parts(parts, Body::from(body_bytes)))
+        .await
 }
 
 const ACCESS_LOG_BODY_LIMIT: usize = 8 * 1024 * 1024;

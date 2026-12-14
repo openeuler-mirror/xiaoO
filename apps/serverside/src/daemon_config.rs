@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xiaoo_api::chat::{HookerRegistryConfig, ReasoningEffort};
 use xiaoo_api::llm::{
-    apply_global_settings, FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry,
-    RateLimitSection, RequestHeadersConfig,
+    apply_global_settings, CompactOverrides, FlatLlmConnection, FlatLlmConnectionTarget,
+    LlmModelEntry, RateLimitSection, RequestHeadersConfig,
 };
 use xiaoo_shared::backend::GatewayBackendConfig;
 use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
@@ -475,6 +475,22 @@ pub struct CompactConfig {
     pub summary_preserve_tail: Option<usize>,
     #[serde(default)]
     pub summary_llm_max_tokens: Option<usize>,
+    #[serde(default)]
+    pub summary_llm_attempt_timeout_secs: Option<u64>,
+}
+
+/// Maps `[compact]` onto the shared override struct.
+impl From<&CompactConfig> for CompactOverrides {
+    fn from(config: &CompactConfig) -> Self {
+        Self {
+            auto_compact_ratio: config.auto_compact_ratio,
+            blocking_ratio: config.blocking_ratio,
+            summary_max_tokens: config.summary_max_tokens,
+            summary_preserve_tail: config.summary_preserve_tail,
+            summary_llm_max_tokens: config.summary_llm_max_tokens,
+            summary_llm_attempt_timeout_secs: config.summary_llm_attempt_timeout_secs,
+        }
+    }
 }
 
 /// Top-level `[lsp]` section.

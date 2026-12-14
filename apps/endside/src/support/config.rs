@@ -1,4 +1,5 @@
 use crate::backend::GatewayBackendConfig;
+use crate::cli::config::CompactSection;
 use crate::provider_defaults::default_api_key_env_for_provider;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,9 @@ pub struct Config {
     pub mcp: McpSection,
     #[serde(default)]
     pub memory_automation: MemoryAutomationConfig,
+    /// `[compact]` context-compression settings.
+    #[serde(default, skip_serializing_if = "CompactSection::is_empty")]
+    pub compact: CompactSection,
     /// Effective MCP servers after adding optional `.mcp.json` entries. This
     /// is runtime-only so TUI config saves never copy imported servers into
     /// `config.toml`.

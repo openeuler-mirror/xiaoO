@@ -63,6 +63,7 @@ dirs = ["~/.xiaoo/skills"]
 # Context compression (optional)
 [compact]
 auto_compact_ratio = 0.75
+# summary_llm_attempt_timeout_secs = 120  # per-attempt timeout for the summary LLM call (2 attempts)
 
 # Tracing (optional)
 [trace]

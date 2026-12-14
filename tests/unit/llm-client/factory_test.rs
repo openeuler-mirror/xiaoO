@@ -1162,14 +1162,18 @@ mod wrapper_tests {
         ));
         assert_eq!(start.elapsed(), foreground);
 
+        // The background budget is independent of the foreground policy.
+        let attempt_timeout = Duration::from_secs(2);
         let start = tokio::time::Instant::now();
         let result = provider
-            .complete_with_budget(&request, crate::RetryBudget::Background)
+            .complete_with_budget(&request, crate::RetryBudget::Background { attempt_timeout })
             .await;
         assert!(matches!(result, Err(LlmError::RetryExhausted { .. })));
-        assert_eq!(
-            start.elapsed(),
-            crate::request_policy::BACKGROUND_REQUEST_OVERALL_BUDGET
+        // 2 attempts x 2s + a backoff below the 5s transport-error cap.
+        let elapsed = start.elapsed();
+        assert!(
+            (2 * attempt_timeout..2 * attempt_timeout + Duration::from_secs(5)).contains(&elapsed),
+            "{elapsed:?}"
         );
     }
 

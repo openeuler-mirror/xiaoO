@@ -565,6 +565,7 @@ async fn run_once(
             config.visible_tools.clone()
         },
         compression_pipeline: Some(compression_pipeline),
+        compact: None,
         llm_provider: Some(llm_provider),
         hooker: config.hooker.clone(),
         lsp_registry: None,

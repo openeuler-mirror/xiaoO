@@ -157,6 +157,7 @@ pub fn config_schema() -> Value {
                 field("summary_max_tokens", "integer", false),
                 field("summary_preserve_tail", "integer", false),
                 field("summary_llm_max_tokens", "integer", false),
+                field("summary_llm_attempt_timeout_secs", "integer", false),
             ]),
             section("memory_automation", "长期记忆", "object", &[
                 field_default("enabled", "boolean", false, json!(false)),
