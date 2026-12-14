@@ -123,29 +123,23 @@ fn leading_dash_pattern_is_guarded() {
 }
 
 /// Content mode caps results with `--max-count` (rg) / `-m` (grep fallback)
-/// using one shared formula: `resolve_head_limit(head_limit) + offset + 1` —
-/// the +1 sentinel lets callers tell "exactly head_limit results" and
-/// "truncated" apart, and `offset` is included so paging works. `head_limit`
-/// is silently remapped when omitted (→250) or out of range (0 or
-/// > ABSOLUTE_HARD_CAP → 2000).
+/// using one shared formula: `resolve_head_limit(head_limit) + offset + 1`,
+/// clamped to `ABSOLUTE_HARD_CAP + 1`. `head_limit` is silently remapped
+/// when omitted (→250) or out of range (0 or > ABSOLUTE_HARD_CAP → 2000).
 #[test]
 fn content_mode_max_count_formula_is_shared_by_rg_and_grep() {
     // (head_limit, offset, expected cap)
-    let cases: [(Option<u32>, Option<u32>, u32); 7] = [
-        // Default head_limit=250 → +1 sentinel.
-        (None, None, 251),
-        // User-supplied `head_limit` is honored.
-        (Some(50), None, 51),
-        // `head_limit == 0` (unlimited) → silently capped at ABSOLUTE_HARD_CAP=2000.
-        (Some(0), None, 2_001),
-        // `head_limit > ABSOLUTE_HARD_CAP` → capped at ABSOLUTE_HARD_CAP.
-        (Some(50_000), None, 2_001),
-        // head_limit=50 + offset=30 + 1 sentinel = 81.
-        (Some(50), Some(30), 81),
-        // Default head_limit=250 + offset=30 → 281.
-        (None, Some(30), 281),
-        // head_limit=0 → 2000, plus offset=5000 → 7001.
-        (Some(0), Some(5_000), 7_001),
+    let cases: [(Option<u32>, Option<u32>, u32); 10] = [
+        (None, None, 251),                 // default 250 + sentinel
+        (Some(50), None, 51),              // explicit head_limit honored
+        (Some(0), None, 2_001),            // 0 (unlimited) → 2000
+        (Some(50_000), None, 2_001),       // above cap → 2000
+        (Some(50), Some(30), 81),          // 50 + 30 + sentinel
+        (None, Some(30), 281),             // default 250 + 30 + sentinel
+        (Some(0), Some(5_000), 2_001),     // 7001 clamps to 2001
+        (Some(1_990), Some(5), 1_996),     // just under the clamp
+        (Some(50), Some(1_960), 2_001),    // 2011 clamps to 2001
+        (Some(50), Some(u32::MAX), 2_001), // saturating offset clamps to 2001
     ];
     for (head_limit, offset, expected) in cases {
         let mut grep_input = input("needle");
@@ -160,9 +154,7 @@ fn content_mode_max_count_formula_is_shared_by_rg_and_grep() {
             "rg: head_limit={head_limit:?} offset={offset:?} → --max-count {expected}"
         );
 
-        // The grep fallback path gets `-m` (per-file cap) mirroring rg's
-        // `--max-count`, with the same +1 sentinel semantics and the same
-        // ABSOLUTE_HARD_CAP remap for head_limit=0 or above the cap.
+        // The grep fallback mirrors rg with `-m`.
         let grep_args = GrepExecutor::build_grep_args(&grep_input, ".");
         assert!(
             has_pair(&grep_args, "-m", &expected),
@@ -185,28 +177,6 @@ fn rg_non_content_modes_skip_max_count() {
             "{mode:?} must not emit --max-count"
         );
     }
-}
-
-/// `saturating_add` prevents overflow on huge `offset`.
-#[test]
-fn rg_content_mode_max_count_saturates_on_huge_offset() {
-    let mut input = input("needle");
-    input.output_mode = Some(OutputMode::Content);
-    input.head_limit = Some(50);
-    input.offset = Some(u32::MAX);
-    let args = GrepExecutor::build_rg_args(&input, ".");
-    // Should contain --max-count with some value (saturated, not
-    // wrapped to a small number). Just verify it's present and the
-    // value is >= head_limit + 1.
-    let max_count = args
-        .windows(2)
-        .find(|w| w[0] == "--max-count")
-        .map(|w| w[1].parse::<u64>().unwrap_or(0))
-        .expect("--max-count must be present");
-    assert!(
-        max_count >= 51,
-        "saturated --max-count must be >= head_limit+1=51, got {max_count}"
-    );
 }
 
 /// Collector accepts `head_limit + 1` lines then returns `false`.
@@ -343,6 +313,55 @@ fn collector_plus_apply_head_limit_no_double_skip_for_offset() {
     assert_eq!(applied_limit, Some(head_limit), "truncation flag must fire");
 }
 
+/// Fill the collector to `MAX_COLLECTION_WINDOW` and verify the next line
+/// is rejected — i.e. the collector window is capped and it "stopped early".
+fn fill_to_window_cap(collector: &BoundedLineCollector) {
+    for i in 0..MAX_COLLECTION_WINDOW {
+        assert!(
+            collector.on_line(&format!("L{i}")),
+            "line {i} must be accepted before the cap"
+        );
+    }
+    assert!(!collector.on_line("L-overflow"), "window cap reached");
+}
+
+/// The collector window is clamped to `MAX_COLLECTION_WINDOW` regardless
+/// of `offset` — collected memory must not grow with `offset`.
+#[test]
+fn bounded_collector_window_is_capped_regardless_of_offset() {
+    for offset in [5_000u32, u32::MAX] {
+        fill_to_window_cap(&BoundedLineCollector::for_head_limit(50, offset));
+    }
+}
+
+/// Window-clamped pages: the +1 sentinel cannot see the `content_window`
+/// clamp (an `offset` that consumes or exceeds the window leaves
+/// `remaining <= head_limit` or an empty page), so the collector's
+/// early-stop signal must flag truncation — reporting the window cap
+/// `ABSOLUTE_HARD_CAP`, not the page size, so a deep-paging loop can tell
+/// the window is exhausted.
+#[test]
+fn content_window_clamp_reports_truncation() {
+    // (head_limit, offset, expected shown lines); window clamps to 2001.
+    for (head_limit, offset, shown) in [(50u32, 5_000u32, 0usize), (250, 1_900, 101)] {
+        let collector = BoundedLineCollector::for_head_limit(head_limit, offset);
+        fill_to_window_cap(&collector);
+        let (limited, applied) =
+            GrepExecutor::content_page(collector.into_lines(), head_limit, offset, true);
+        assert_eq!(limited.len(), shown, "offset={offset}");
+        assert_eq!(
+            applied,
+            Some(ABSOLUTE_HARD_CAP),
+            "clamped window must flag truncation at the window cap"
+        );
+    }
+    // Collector did not cap → the page genuinely has nothing left.
+    assert_eq!(
+        GrepExecutor::content_page(Vec::new(), 50, 5_000, false).1,
+        None
+    );
+}
+
 /// `\r` is stripped from each line.
 #[test]
 fn bounded_collector_strips_carriage_returns() {
@@ -353,27 +372,16 @@ fn bounded_collector_strips_carriage_returns() {
     assert_eq!(lines, vec!["hello", "world"]);
 }
 
-/// FilesWithMatches widens cap to `ABSOLUTE_HARD_CAP + 1` so the
-/// downstream mtime top-K sort sees the full match set.
+/// FilesWithMatches widens cap to `MAX_COLLECTION_WINDOW` (not
+/// `head_limit + 1`) so the downstream mtime top-K sort sees the full
+/// match set.
 #[test]
 fn for_rg_mode_files_with_matches_uses_wide_cap() {
-    // head_limit=250 (default), offset=0, FilesWithMatches →
-    // collector should accept up to ABSOLUTE_HARD_CAP + 1 = 2001
-    // lines, not head_limit + 1 = 251.
-    let collector = BoundedLineCollector::for_rg_mode(250, 0, OutputMode::FilesWithMatches);
-    for i in 0..2_001 {
-        assert!(
-            collector.on_line(&format!("file-{i}")),
-            "line {} should be accepted before hitting the wide cap",
-            i
-        );
-    }
-    assert!(
-        !collector.on_line("file-2001-overflow"),
-        "line 2002 must be rejected — ABSOLUTE_HARD_CAP+1 cap reached"
-    );
-    let lines = collector.into_lines();
-    assert_eq!(lines.len(), 2_001);
+    fill_to_window_cap(&BoundedLineCollector::for_rg_mode(
+        250,
+        0,
+        OutputMode::FilesWithMatches,
+    ));
 }
 
 /// FilesWithMatches doesn't pre-skip `offset` — downstream top-K

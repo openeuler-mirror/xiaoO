@@ -91,6 +91,9 @@ pub struct GrepInput {
     pub head_limit: Option<u32>,
 
     /// Skip first N lines/entries before applying head_limit. Defaults to 0.
+    /// In content/count modes `head_limit + offset` is hard-capped at
+    /// `ABSOLUTE_HARD_CAP`: paging beyond the window yields a truncated
+    /// partial/empty result, not a deeper scan.
     #[serde(default)]
     pub offset: Option<u32>,
 
