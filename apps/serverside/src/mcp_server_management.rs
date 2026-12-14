@@ -3,7 +3,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::daemon_config::DaemonConfig;
+use crate::daemon_config::{
+    mcp_timeout_secs, resolve_mcp_session_keepalive, DaemonConfig,
+    MCP_REAPER_INTERVAL_DEFAULT_SECS, MCP_TIMEOUT_DEFAULT_SECS, MCP_TIMEOUT_FLOOR_SECS,
+};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct McpServerIssue {
@@ -41,6 +44,7 @@ pub struct McpServerReport {
     pub enabled: bool,
     pub valid: bool,
     pub idle_timeout_secs: u64,
+    pub session_keepalive_secs: u64,
     pub reaper_interval_secs: u64,
     pub allowed_origins: Vec<String>,
     pub backend_kind: String,
@@ -68,8 +72,28 @@ pub fn mcp_server_report(config: &DaemonConfig) -> McpServerReport {
         normalized(source.chatbot.workspace.as_deref()).unwrap_or("~/.xiaoo/mcp-chatbot-empty");
     let workspace_path = PathBuf::from(shellexpand::tilde(workspace).into_owned());
     let workspace_state = workspace_state(&workspace_path);
-    let idle_timeout_secs = source.idle_timeout_secs.unwrap_or(600);
-    let reaper_interval_secs = source.reaper_interval_secs.unwrap_or(30);
+    // 复用 resolve 的校验与派生规则；越界时展示原始配置值并记 issue。
+    let (idle_timeout_secs, idle_out_of_range) =
+        match mcp_timeout_secs(source.idle_timeout_secs, "idle_timeout_secs") {
+            Ok(effective) => (effective, false),
+            Err(_) => (
+                source.idle_timeout_secs.unwrap_or(MCP_TIMEOUT_DEFAULT_SECS),
+                true,
+            ),
+        };
+    let (session_keepalive_secs, keepalive_out_of_range) =
+        match resolve_mcp_session_keepalive(source.session_keepalive_secs, idle_timeout_secs) {
+            Ok((effective, _)) => (effective, false),
+            Err(_) => (
+                source
+                    .session_keepalive_secs
+                    .unwrap_or(MCP_TIMEOUT_DEFAULT_SECS),
+                true,
+            ),
+        };
+    let reaper_interval_secs = source
+        .reaper_interval_secs
+        .unwrap_or(MCP_REAPER_INTERVAL_DEFAULT_SECS);
     let backend_kind = config
         .server_operation_backend()
         .map(|backend| backend.kind)
@@ -97,12 +121,22 @@ pub fn mcp_server_report(config: &DaemonConfig) -> McpServerReport {
                 "MCP Agent 只支持 local 运行后端",
             );
         }
-        if idle_timeout_secs == 0 {
+        if idle_out_of_range {
             issue(
                 &mut errors,
                 "mcp_server.idle_timeout_secs",
                 "out_of_range",
-                "idle_timeout_secs 必须大于 0",
+                format!("idle_timeout_secs 必须为 0（无超时）或不小于 {MCP_TIMEOUT_FLOOR_SECS}"),
+            );
+        }
+        if keepalive_out_of_range {
+            issue(
+                &mut errors,
+                "mcp_server.session_keepalive_secs",
+                "out_of_range",
+                format!(
+                    "session_keepalive_secs 必须为 0（无超时）或不小于 {MCP_TIMEOUT_FLOOR_SECS}"
+                ),
             );
         }
         if reaper_interval_secs == 0 {
@@ -166,6 +200,7 @@ pub fn mcp_server_report(config: &DaemonConfig) -> McpServerReport {
         enabled: source.enabled,
         valid: errors.is_empty(),
         idle_timeout_secs,
+        session_keepalive_secs,
         reaper_interval_secs,
         allowed_origins,
         backend_kind,

@@ -516,7 +516,8 @@ The daemon can expose its own MCP endpoint to external clients. This is
 ```toml
 [mcp_server]
 enabled = false                     # Optional; default false
-idle_timeout_secs = 600             # Optional; default 600
+idle_timeout_secs = 600             # Optional; default 600; 0 = no timeout
+session_keepalive_secs = 600        # Optional; default 600; 0 = no timeout
 reaper_interval_secs = 30           # Optional; default 30
 allowed_origins = []                # Optional CORS allow-list
 
@@ -532,13 +533,43 @@ agent_role = "code-reviewer"        # Optional fixed role; MCP clients cannot ov
 | Field | Type | Description |
 |-------|------|-------------|
 | `enabled` | boolean | Serve the MCP endpoint (default `false`) |
-| `idle_timeout_secs` | integer | Idle session timeout |
+| `idle_timeout_secs` | integer | Application-layer idle runtime timeout in seconds; default 600, minimum 300 or 0 (no timeout, WARN) |
+| `session_keepalive_secs` | integer | MCP protocol session idle timeout in seconds; default 600, minimum 300 or 0 (no timeout, WARN); no upper limit |
 | `reaper_interval_secs` | integer | Interval for reaping idle sessions |
 | `allowed_origins` | string array | Allowed CORS origins |
 | `chatbot.bearer_token_env` | secret env | Bearer token for the chatbot surface |
 | `chatbot.workspace` | path | Workspace for chatbot sessions |
 | `agent.bearer_token_env` | secret env | Bearer token for the agent surface |
 | `agent.agent_role` | string | Fixed `[agent.<role_id>]` preset for `/mcp/agent` sessions |
+
+The two timeouts govern different lifecycles with different activity
+signals. `idle_timeout_secs` reaps the **local runtime** (backend process)
+after a turn ends with no follow-up; a later call rebuilds the backend
+transparently and the application session record survives the reaping.
+`session_keepalive_secs` expires the **MCP protocol session** after that
+long without any message; the next request carrying the old
+`mcp-session-id` gets a 404 and a spec-compliant client re-initializes
+automatically.
+
+The daemon keeps protocol lifetime >= application lifetime: the effective
+keep-alive is `max(session_keepalive_secs, idle_timeout_secs)` (raised with
+an INFO log when needed), so the protocol session never dies before the
+runtime it serves. The 300-second floor on both knobs protects in-flight
+requests whose LLM stays silent longer than the keep-alive (no progress
+notifications to reset the timer). Neither knob has an upper bound, so
+explicit values above 604800 are valid on either side of the alignment
+rule.
+
+Both knobs accept `0` as an explicit "no timeout" sentinel. With
+`session_keepalive_secs = 0` protocol sessions never expire (client-held
+`mcp-session-id` values stay valid); with `idle_timeout_secs = 0` idle
+local runtimes are never released. When `idle_timeout_secs = 0` and the
+keep-alive is finite, the effective keep-alive is also raised to
+no-expiry (WARN). Zero trades unbounded resource growth for convenience:
+orphaned protocol sessions from silently dropped connections (HTTP/2
+`RST_STREAM`, proxy timeouts) and idle resident backends accumulate, and
+both records are still lost on daemon restart. The daemon logs a WARN at
+startup for every zero value.
 
 Sources: `apps/serverside/src/daemon_config.rs` (`McpServerConfig`,
 `McpChatbotConfig`, `McpAgentConfig`). Note that `agent_role` references an
