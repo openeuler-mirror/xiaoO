@@ -638,6 +638,62 @@ fn bash_rule_matches_prefix_and_parent_path() {
 }
 
 #[test]
+fn bash_rule_granted_for_read_does_not_authorize_write() {
+    let rules = BashSandboxApprovalRules::default();
+    let read_denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "macos_seatbelt".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: "/Users/me/docs/a.txt".to_string(),
+    };
+
+    rules.add("cat \"/Users/me/docs/a.txt\"", &read_denial);
+
+    let write_denial = SandboxPolicyDenial {
+        capability: SandboxPermissionCapability::Write,
+        path: "/Users/me/docs/b.txt".to_string(),
+        ..read_denial.clone()
+    };
+    assert!(
+        rules.matches("cat \"/Users/me/docs/b.txt\"", &read_denial),
+        "the read rule must still cover reads inside the granted root"
+    );
+    assert!(
+        !rules.matches("cat \"/Users/me/docs/b.txt\"", &write_denial),
+        "a read approval must not silently authorize writes in the same root"
+    );
+}
+
+#[test]
+fn bash_rule_granted_for_write_does_not_authorize_read() {
+    let rules = BashSandboxApprovalRules::default();
+    let write_denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "macos_seatbelt".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Write,
+        path: "/Users/me/docs/a.txt".to_string(),
+    };
+
+    rules.add("tee \"/Users/me/docs/a.txt\"", &write_denial);
+
+    let read_denial = SandboxPolicyDenial {
+        capability: SandboxPermissionCapability::Read,
+        path: "/Users/me/docs/b.txt".to_string(),
+        ..write_denial.clone()
+    };
+    assert!(
+        rules.matches("tee \"/Users/me/docs/b.txt\"", &write_denial),
+        "the write rule must still cover writes inside the granted root"
+    );
+    assert!(
+        !rules.matches("tee \"/Users/me/docs/b.txt\"", &read_denial),
+        "a write approval must not silently authorize reads in the same root"
+    );
+}
+
+#[test]
 fn does_not_treat_timeout_as_silent_denial() {
     let result = ExecResult {
         stdout: vec![],

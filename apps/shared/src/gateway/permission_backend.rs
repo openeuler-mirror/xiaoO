@@ -519,6 +519,11 @@ struct BashSandboxApprovalRules {
 struct BashSandboxApprovalRule {
     command_prefix: String,
     granted_root: PathBuf,
+    /// Capability the operator actually approved. A rule must never widen
+    /// itself to another capability: approving read access for a directory
+    /// says nothing about writing in it, and the interactive prompt asks
+    /// separately when a command needs both.
+    capability: SandboxPermissionCapability,
 }
 
 impl BashSandboxApprovalRules {
@@ -545,7 +550,8 @@ impl BashSandboxApprovalRules {
             .lock()
             .map(|rules| {
                 rules.iter().any(|rule| {
-                    command.starts_with(rule.command_prefix.as_str())
+                    rule.capability == denial.capability
+                        && command.starts_with(rule.command_prefix.as_str())
                         && path_is_within(path, rule.granted_root.as_path())
                 })
             })
@@ -567,6 +573,7 @@ impl BashSandboxApprovalRule {
         Some(Self {
             command_prefix,
             granted_root,
+            capability: denial.capability,
         })
     }
 }
