@@ -100,21 +100,14 @@ impl SessionService for TerminalErrorSessions {
     }
 }
 
-async fn wait_for_done(
-    operations: &AgentOperationRegistry,
-    operation_id: &str,
-) -> AgentOperationOutput {
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        loop {
-            let status = operations.status(operation_id).expect("operation status");
-            if matches!(&status.detail, AgentOperationDetail::Done { .. }) {
-                break status;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("operation should finish")
+/// 生产 `poll` 在轮询窗口内只返回 `Wait`，进度用例直接读注册表记录。
+fn running_output(operations: &McpOperationRegistry, operation_id: &str) -> McpOperationOutput {
+    let inner = operations.inner.lock().expect("registry lock");
+    inner
+        .operations
+        .get(operation_id)
+        .expect("operation record")
+        .output()
 }
 
 #[test]
@@ -139,11 +132,12 @@ fn empty_supplied_session_id_is_rejected() {
 }
 
 #[test]
-fn output_schema_uses_portable_nonnegative_integers_for_usage() {
-    let schema = serde_json::to_value(schemars::schema_for!(McpTurnOutput))
-        .expect("output schema should serialize");
+fn operation_schema_has_only_portable_integer_types() {
+    let schema = serde_json::to_value(schemars::schema_for!(McpOperationOutput))
+        .expect("operation schema should serialize");
     let schema_text = schema.to_string();
     assert!(!schema_text.contains("uint64"), "{schema_text}");
+    assert!(!schema_text.contains("uint32"), "{schema_text}");
 
     for field in [
         "prompt_tokens",
@@ -164,25 +158,17 @@ fn output_schema_uses_portable_nonnegative_integers_for_usage() {
 }
 
 #[test]
-fn agent_operation_schema_has_only_portable_integer_types() {
-    let schema = serde_json::to_value(schemars::schema_for!(AgentOperationOutput))
-        .expect("agent operation schema should serialize");
-    let schema_text = schema.to_string();
-    assert!(!schema_text.contains("uint64"), "{schema_text}");
-    assert!(!schema_text.contains("uint32"), "{schema_text}");
-}
-
-#[test]
 fn agent_progress_keeps_only_latest_root_turn_text() {
-    let operations = Arc::new(AgentOperationRegistry::default());
+    let operations = Arc::new(McpOperationRegistry::default());
     let (operation_id, _cancel, _initial) = operations
         .register(
+            McpEndpoint::Agent,
             "mcp_agent_progress".to_string(),
             PathBuf::from("/tmp"),
             true,
         )
         .expect("register operation");
-    let sink = AgentOperationProgressSink::new(operations.clone(), operation_id.clone());
+    let sink = McpOperationProgressSink::new(operations.clone(), operation_id.clone());
     let root = AgentId("core".to_string());
     let subagent = AgentId("subagent-1".to_string());
 
@@ -202,8 +188,8 @@ fn agent_progress_keeps_only_latest_root_turn_text() {
         },
     );
 
-    let first = serde_json::to_value(operations.status(&operation_id).expect("running status"))
-        .expect("serialize status");
+    let first =
+        serde_json::to_value(running_output(&operations, &operation_id)).expect("serialize status");
     assert_eq!(first["snapshot"]["current_turn"], 1);
     assert_eq!(first["snapshot"]["last_text"], "first complete");
     let first_text = first.to_string();
@@ -214,56 +200,78 @@ fn agent_progress_keeps_only_latest_root_turn_text() {
     assert!(!first_text.contains("bash"), "{first_text}");
 
     sink.on_turn_start(&root, 2);
-    let before_new_text = serde_json::to_value(
-        operations
-            .status(&operation_id)
-            .expect("second turn status"),
-    )
-    .expect("serialize status");
+    let before_new_text =
+        serde_json::to_value(running_output(&operations, &operation_id)).expect("serialize status");
     assert_eq!(before_new_text["snapshot"]["current_turn"], 2);
     assert_eq!(before_new_text["snapshot"]["last_text"], "first complete");
 
     sink.on_assistant_message(&root, "second turn");
-    let second = serde_json::to_value(operations.status(&operation_id).expect("updated status"))
-        .expect("serialize status");
+    let second =
+        serde_json::to_value(running_output(&operations, &operation_id)).expect("serialize status");
     assert_eq!(second["snapshot"]["last_text"], "second turn");
 }
 
 #[test]
 fn registry_rejects_busy_session_and_retains_latest_sixteen_results() {
-    let operations = AgentOperationRegistry::default();
+    let operations = McpOperationRegistry::default();
     let workspace = PathBuf::from("/tmp");
     let (active_id, _cancel, _initial) = operations
-        .register("mcp_agent_retention".to_string(), workspace.clone(), true)
+        .register(
+            McpEndpoint::Agent,
+            "mcp_agent_retention".to_string(),
+            workspace.clone(),
+            true,
+        )
         .expect("first operation");
     let busy = operations
-        .register("mcp_agent_retention".to_string(), workspace.clone(), false)
+        .register(
+            McpEndpoint::Agent,
+            "mcp_agent_retention".to_string(),
+            workspace.clone(),
+            false,
+        )
         .expect_err("active session must be busy");
     assert!(busy.contains(&active_id), "{busy}");
+    assert!(busy.contains("agent_status"), "{busy}");
     operations.complete_success(&active_id, mock_turn_result());
 
     let mut operation_ids = vec![active_id];
     for _ in 0..COMPLETED_OPERATIONS_PER_SESSION {
         let (operation_id, _cancel, _initial) = operations
-            .register("mcp_agent_retention".to_string(), workspace.clone(), false)
+            .register(
+                McpEndpoint::Agent,
+                "mcp_agent_retention".to_string(),
+                workspace.clone(),
+                false,
+            )
             .expect("next operation");
         operations.complete_success(&operation_id, mock_turn_result());
         operation_ids.push(operation_id);
     }
 
-    assert!(operations.status(&operation_ids[0]).is_err());
+    assert!(operations
+        .poll(McpEndpoint::Agent, &operation_ids[0])
+        .is_err());
     for operation_id in &operation_ids[1..] {
-        assert!(operations.status(operation_id).is_ok(), "{operation_id}");
+        assert!(
+            operations.poll(McpEndpoint::Agent, operation_id).is_ok(),
+            "{operation_id}"
+        );
     }
 }
 
 #[test]
 fn reaper_removes_ten_minute_old_results_and_empty_session_indexes() {
-    let operations = AgentOperationRegistry::default();
+    let operations = McpOperationRegistry::default();
     let workspace = PathBuf::from("/tmp");
     let completed_session = "mcp_agent_expired";
     let (completed_id, _cancel, _initial) = operations
-        .register(completed_session.to_string(), workspace.clone(), true)
+        .register(
+            McpEndpoint::Agent,
+            completed_session.to_string(),
+            workspace.clone(),
+            true,
+        )
         .expect("completed operation");
     operations.complete_success(&completed_id, mock_turn_result());
     {
@@ -276,14 +284,19 @@ fn reaper_removes_ten_minute_old_results_and_empty_session_indexes() {
     }
 
     let (active_id, _cancel, _initial) = operations
-        .register("mcp_agent_active".to_string(), workspace, true)
+        .register(
+            McpEndpoint::Agent,
+            "mcp_agent_active".to_string(),
+            workspace,
+            true,
+        )
         .expect("active operation");
     assert_eq!(
         operations.reap_expired_completed(COMPLETED_OPERATION_RETENTION),
         1
     );
-    assert!(operations.status(&completed_id).is_err());
-    assert!(operations.status(&active_id).is_ok());
+    assert!(operations.poll(McpEndpoint::Agent, &completed_id).is_err());
+    assert!(operations.poll(McpEndpoint::Agent, &active_id).is_ok());
     let inner = operations.inner.lock().expect("operation registry");
     assert!(!inner.completed_by_session.contains_key(completed_session));
 }
@@ -301,13 +314,14 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
         session_store: Arc::new(InMemorySessionStore::default()),
         chatbot_workspace: workspace.path().to_path_buf(),
         agent_role: Some("diagnostician".to_string()),
-        agent_operations: Arc::new(AgentOperationRegistry::default()),
+        operations: Arc::new(McpOperationRegistry::default()),
     };
 
     let initial = tokio::time::timeout(
         std::time::Duration::from_millis(100),
-        start_mcp_agent_operation(
+        start_mcp_operation(
             &state,
+            McpEndpoint::Agent,
             "long task".to_string(),
             None,
             Some(workspace.path().to_path_buf()),
@@ -316,38 +330,46 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
     .await
     .expect("agent submission must return promptly")
     .expect("agent submission");
-    let AgentOperationOutput {
+    let McpOperationOutput {
         operation_id,
         session_id,
-        detail: AgentOperationDetail::Running { snapshot, .. },
+        detail:
+            McpOperationDetail::Running {
+                poll_after_ms,
+                snapshot,
+            },
         ..
     } = initial
     else {
         panic!("initial state must be running");
     };
-    assert_eq!(snapshot.phase, AgentOperationPhase::Queued);
+    assert_eq!(snapshot.phase, McpOperationPhase::Queued);
+    assert_eq!(poll_after_ms, AGENT_POLL_AFTER_MS);
 
     let started_permit = tokio::time::timeout(std::time::Duration::from_secs(1), started.acquire())
         .await
         .expect("background operation should start")
         .expect("started semaphore");
     started_permit.forget();
-    let running = state
-        .agent_operations
-        .status(&operation_id)
-        .expect("running status");
+    let running = running_output(&state.operations, &operation_id);
     let running_json = serde_json::to_value(running).expect("serialize running status");
     assert_eq!(running_json["state"], "running");
     assert_eq!(running_json["snapshot"]["phase"], "running");
     assert_eq!(running_json["snapshot"]["last_text"], "working");
 
-    let busy =
-        start_mcp_agent_operation(&state, "another task".to_string(), Some(session_id), None)
-            .await
-            .expect_err("same session must remain busy");
+    let busy = start_mcp_operation(
+        &state,
+        McpEndpoint::Agent,
+        "another task".to_string(),
+        Some(session_id),
+        None,
+    )
+    .await
+    .expect_err("same session must remain busy");
     assert!(busy.contains(&operation_id), "{busy}");
+    assert!(busy.contains("agent_status"), "{busy}");
 
-    let status_poll = poll_agent_operation(&state.agent_operations, &operation_id);
+    let status_poll = poll_mcp_operation(&state.operations, McpEndpoint::Agent, &operation_id);
     tokio::pin!(status_poll);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), status_poll.as_mut())
@@ -366,6 +388,31 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
     assert_eq!(done_json["outcome"], "complete");
     assert_eq!(done_json["usage"]["total_tokens"], 5);
     assert!(done_json["error"].is_null());
+}
+
+#[test]
+fn poll_rejects_cross_endpoint_operation_ids() {
+    let operations = McpOperationRegistry::default();
+    let register = |endpoint, session: &str| {
+        operations
+            .register(endpoint, session.to_string(), PathBuf::from("/tmp"), true)
+            .expect("register operation")
+            .0
+    };
+    let chat_id = register(McpEndpoint::Chatbot, "mcp_chat_cross");
+    let agent_id = register(McpEndpoint::Agent, "mcp_agent_cross");
+
+    for (owner, other, operation_id) in [
+        (McpEndpoint::Chatbot, McpEndpoint::Agent, &chat_id),
+        (McpEndpoint::Agent, McpEndpoint::Chatbot, &agent_id),
+    ] {
+        let cross = operations
+            .poll(other, operation_id)
+            .err()
+            .expect("cross endpoint operation must be rejected");
+        assert!(cross.contains("unknown or expired operation_id"), "{cross}");
+        assert!(operations.poll(owner, operation_id).is_ok());
+    }
 }
 
 /// XIAOO_ERROR_LOG 是进程级输入,同一测试二进制里的用例并行执行。
@@ -411,10 +458,11 @@ async fn background_errors_and_panics_report_locating_details() {
             session_store: Arc::new(InMemorySessionStore::default()),
             chatbot_workspace: workspace.path().to_path_buf(),
             agent_role: None,
-            agent_operations: Arc::new(AgentOperationRegistry::default()),
+            operations: Arc::new(McpOperationRegistry::default()),
         };
-        let initial = start_mcp_agent_operation(
+        let initial = start_mcp_operation(
             &state,
+            McpEndpoint::Agent,
             "failing task".to_string(),
             None,
             Some(workspace.path().to_path_buf()),
@@ -422,7 +470,14 @@ async fn background_errors_and_panics_report_locating_details() {
         .await
         .expect("operation should be accepted");
         let operation_id = initial.operation_id.clone();
-        let done = wait_for_done(&state.agent_operations, &operation_id).await;
+        // 服务端会 hold 早到的 poll 直到操作结束，一次调用即可拿到 done。
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            poll_mcp_operation(&state.operations, McpEndpoint::Agent, &operation_id),
+        )
+        .await
+        .expect("operation should finish")
+        .expect("operation status");
         let done_json = serde_json::to_value(done).expect("serialize failed status");
         assert_eq!(done_json["state"], "done");
         assert_eq!(done_json["outcome"], "failed");
@@ -430,7 +485,7 @@ async fn background_errors_and_panics_report_locating_details() {
         let error = done_json["error"].as_str().expect("failure error");
         if should_panic {
             assert!(
-                error.contains("agent operation terminated unexpectedly"),
+                error.contains("mcp operation terminated unexpectedly"),
                 "{error}"
             );
             assert!(!error.contains("intentional background"), "{error}");
@@ -441,7 +496,7 @@ async fn background_errors_and_panics_report_locating_details() {
         assert!(error.contains(&operation_id), "{error}");
     }
     let log = std::fs::read_to_string(&log_path).expect("error log written");
-    assert!(log.contains("source=mcp_agent_operation"), "{log}");
+    assert!(log.contains("source=mcp_operation"), "{log}");
     assert!(log.contains("private backend failure"), "{log}");
     assert!(log.contains("Session ID: mcp_agent_"), "{log}");
     assert!(log.contains("Current Turn: <not started>"), "{log}");
@@ -460,7 +515,7 @@ fn operation_error_log_block_contains_locating_details() {
     )
     .expect("error log block written");
     let log = std::fs::read_to_string(&path).expect("read error log");
-    assert!(log.contains("source=mcp_agent_operation"), "{log}");
+    assert!(log.contains("source=mcp_operation"), "{log}");
     assert!(log.contains("Operation ID: mcp_op_test"), "{log}");
     assert!(log.contains("Session ID: mcp_agent_test"), "{log}");
     assert!(log.contains("Current Turn: 3"), "{log}");
@@ -638,6 +693,31 @@ fn parse_mcp_response(body: &[u8]) -> serde_json::Value {
         .unwrap_or_else(|error| panic!("invalid MCP SSE JSON ({error}): {text}"))
 }
 
+/// 轮询状态工具直到 state=done（服务端会 hold 早到的请求直到操作完成或窗口到期）。
+async fn poll_until_done(
+    router: &Router,
+    request: impl Fn(i64) -> HttpRequest<Body>,
+    tool: &str,
+    operation_id: &str,
+) -> serde_json::Value {
+    for id in 0..20 {
+        let polled = router
+            .clone()
+            .oneshot(request(id))
+            .await
+            .expect("status response");
+        let body = to_bytes(polled.into_body(), 1024 * 1024)
+            .await
+            .expect("status body");
+        let polled_json = parse_mcp_response(&body);
+        let status = polled_json["result"]["structuredContent"].clone();
+        if status["state"] == "done" {
+            return status;
+        }
+    }
+    panic!("{tool} should report operation `{operation_id}` as done")
+}
+
 #[tokio::test]
 async fn mcp_transport_requires_endpoint_auth_and_lists_only_chat() {
     let workspace = TempDir::new().expect("workspace");
@@ -730,44 +810,88 @@ async fn mcp_transport_requires_endpoint_auth_and_lists_only_chat() {
         .expect("response body");
     let body = String::from_utf8(body.to_vec()).expect("UTF-8 body");
     assert!(body.contains("\"name\":\"chat\""), "{body}");
+    assert!(body.contains("\"name\":\"chat_status\""), "{body}");
     assert!(body.contains("web_search and webfetch"), "{body}");
     assert!(body.contains("no file, shell"), "{body}");
+    assert!(body.contains("poll chat_status"), "{body}");
     assert!(!body.contains("read files"), "{body}");
     assert!(!body.contains("\"name\":\"agent\""), "{body}");
+    assert!(!body.contains("\"name\":\"agent_status\""), "{body}");
 
-    let mut call_request = mcp_post(
-        "/mcp/chatbot",
-        Some("chat-token"),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "chat",
-                "arguments": {"message": "hello"}
-            }
-        }),
+    // rmcp 的 `#[tool]` 只接受字面量，两个状态工具的描述只能各写一份，这里锁定逐字一致。
+    let chatbot_status = ChatbotMcpServer::tool_router();
+    let agent_status = AgentMcpServer::tool_router();
+    assert_eq!(
+        chatbot_status
+            .get(McpEndpoint::Chatbot.status_tool())
+            .and_then(|tool| tool.description.as_deref()),
+        agent_status
+            .get(McpEndpoint::Agent.status_tool())
+            .and_then(|tool| tool.description.as_deref()),
+        "chat_status and agent_status descriptions must stay verbatim identical"
     );
-    call_request.headers_mut().insert(
-        "mcp-session-id",
-        mcp_session_id.parse().expect("session header"),
-    );
-    call_request.headers_mut().insert(
-        "mcp-protocol-version",
-        "2025-11-25".parse().expect("protocol header"),
-    );
-    let called = router
-        .oneshot(call_request)
+
+    let call = |id: i64, name: &str, arguments: serde_json::Value| {
+        let mut request = mcp_post(
+            "/mcp/chatbot",
+            Some("chat-token"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        );
+        request.headers_mut().insert(
+            "mcp-session-id",
+            mcp_session_id.parse().expect("session header"),
+        );
+        request.headers_mut().insert(
+            "mcp-protocol-version",
+            "2025-11-25".parse().expect("protocol header"),
+        );
+        request
+    };
+    let submitted = router
+        .clone()
+        .oneshot(call(3, "chat", serde_json::json!({"message": "hello"})))
         .await
-        .expect("tools/call response");
-    assert_eq!(called.status(), StatusCode::OK);
-    let body = to_bytes(called.into_body(), 1024 * 1024)
+        .expect("chat submission response");
+    assert_eq!(submitted.status(), StatusCode::OK);
+    let submitted_body = to_bytes(submitted.into_body(), 1024 * 1024)
         .await
-        .expect("call body");
-    let body = String::from_utf8(body.to_vec()).expect("UTF-8 body");
-    assert!(body.contains("structuredContent"), "{body}");
-    assert!(body.contains("mcp_chat_"), "{body}");
-    assert!(body.contains("mock reply"), "{body}");
+        .expect("submission body");
+    let submitted_json = parse_mcp_response(&submitted_body);
+    let submitted_output = submitted_json["result"]["structuredContent"].clone();
+    assert_eq!(submitted_output["state"], "running");
+    assert_eq!(submitted_output["snapshot"]["phase"], "queued");
+    assert_eq!(submitted_output["poll_after_ms"], CHATBOT_POLL_AFTER_MS);
+    let operation_id = submitted_output["operation_id"]
+        .as_str()
+        .expect("operation ID")
+        .to_string();
+    let session_id = submitted_output["session_id"]
+        .as_str()
+        .expect("session ID")
+        .to_string();
+    assert!(session_id.starts_with("mcp_chat_"), "{session_id}");
+
+    let final_status = poll_until_done(
+        &router,
+        |id: i64| {
+            call(
+                id,
+                "chat_status",
+                serde_json::json!({"operation_id": operation_id}),
+            )
+        },
+        "chat_status",
+        &operation_id,
+    )
+    .await;
+    assert_eq!(final_status["reply"], "mock reply");
+    assert_eq!(final_status["outcome"], "complete");
+    assert_eq!(final_status["usage"]["total_tokens"], 5);
 }
 
 #[tokio::test]
@@ -1173,6 +1297,7 @@ async fn agent_endpoint_lists_agent_tools_and_requires_workspace_for_new_call() 
     assert!(body.contains("absolute existing workspace"), "{body}");
     assert!(body.contains("poll agent_status"), "{body}");
     assert!(!body.contains("\"name\":\"chat\""), "{body}");
+    assert!(!body.contains("\"name\":\"chat_status\""), "{body}");
 
     let called = router
         .clone()
@@ -1215,54 +1340,31 @@ async fn agent_endpoint_lists_agent_tools_and_requires_workspace_for_new_call() 
     let submitted_output = &submitted_json["result"]["structuredContent"];
     assert_eq!(submitted_output["state"], "running");
     assert_eq!(submitted_output["snapshot"]["phase"], "queued");
+    assert_eq!(submitted_output["poll_after_ms"], AGENT_POLL_AFTER_MS);
     let operation_id = submitted_output["operation_id"]
         .as_str()
         .expect("operation ID")
         .to_string();
     assert!(operation_id.starts_with("mcp_op_"), "{operation_id}");
 
-    let mut final_status = None;
-    for id in 5..25 {
-        let polled = router
-            .clone()
-            .oneshot(request(
+    let final_status = poll_until_done(
+        &router,
+        |id: i64| {
+            request(
                 id,
                 "tools/call",
                 serde_json::json!({
                     "name": "agent_status",
                     "arguments": {"operation_id": operation_id.as_str()}
                 }),
-            ))
-            .await
-            .expect("agent status response");
-        let polled_body = to_bytes(polled.into_body(), 1024 * 1024)
-            .await
-            .expect("status body");
-        let polled_json = parse_mcp_response(&polled_body);
-        let status = polled_json["result"]["structuredContent"].clone();
-        if status["state"] == "done" {
-            final_status = Some(status);
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let final_status = final_status.expect("operation should become done");
+            )
+        },
+        "agent_status",
+        &operation_id,
+    )
+    .await;
     assert_eq!(final_status["reply"], "mock reply");
     assert_eq!(final_status["outcome"], "complete");
-}
-
-impl super::AgentOperationRegistry {
-    fn status(&self, operation_id: &str) -> Result<AgentOperationOutput, String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| "agent operation registry is unavailable".to_string())?;
-        let record = inner
-            .operations
-            .get(operation_id)
-            .ok_or_else(|| format!("unknown or expired operation_id `{operation_id}`"))?;
-        Ok(record.output())
-    }
 }
 
 /// The MCP endpoints ride the daemon's single listener, so they inherit the
