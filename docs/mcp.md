@@ -255,15 +255,22 @@ endpoints on the same host and port as the runtime API:
 
 | Endpoint | Exposed tools | Capability profile |
 |----------|---------------|--------------------|
-| `/mcp/chatbot` | `chat` | Only `web_search` and `webfetch` internally |
+| `/mcp/chatbot` | `chat`, `chat_status` | Only `web_search` and `webfetch` internally |
 | `/mcp/agent` | `agent`, `agent_status` | Full local Core agent, or a fixed configured agent role, excluding interactive `ask_user_question` and non-channel `send_file` |
 
-`/mcp/agent` exposes two tools (`apps/serverside/src/mcp_server.rs`):
+Both endpoints expose a submit tool and a status tool and follow the same
+asynchronous operation model (`apps/serverside/src/mcp_server.rs`):
 
-- `agent` starts an operation and returns immediately.
-- `agent_status` polls an operation previously returned by `agent`. It takes
-  `operation_id` and is the only way to observe completion; `agent_status`
-  rejects an empty `operation_id` as a tool error
+- `/mcp/chatbot` exposes `chat` and `chat_status`; `/mcp/agent` exposes
+  `agent` and `agent_status`.
+- `chat` / `agent` start an operation and return immediately.
+- `chat_status` / `agent_status` poll an operation previously returned by
+  `chat` / `agent`. They take `operation_id` and are the only way to observe
+  completion; they reject an empty `operation_id` as a tool error, and an
+  `operation_id` from the other endpoint is also a tool error rather than a
+  usable status — reported with the same `unknown or expired operation_id`
+  wording as a never-issued ID, so a token on one endpoint cannot probe which
+  operations the other endpoint is running
   (`apps/serverside/src/mcp_server.rs`).
 
 ```toml
@@ -328,36 +335,84 @@ Tool inputs are:
 ```
 
 ```json
+{"name":"chat_status","arguments":{"operation_id":"mcp_op_..."}}
+```
+
+```json
 {"name":"agent","arguments":{"message":"Inspect this repository","workspace":"/absolute/existing/directory","session_id":"mcp_agent_..."}}
 ```
 
 ```json
-{"name":"agent_status","arguments":{"operation_id":"op_..."}}
+{"name":"agent_status","arguments":{"operation_id":"mcp_op_..."}}
 ```
 
-For `chat`, omit `session_id` to create a session and complete its first turn in
-the same call; the result contains both MCP text content and `structuredContent`
-with `session_id`, `created`, `reply`, `outcome`, and `usage`
+For `chat`, the call is **asynchronous** and follows the same operation model
+as `agent`. It starts the turn and returns immediately: `structuredContent` is
+`McpOperationOutput{operation_id, session_id, created, state}` where `state`
+is a tagged union (`apps/serverside/src/mcp_server.rs`):
+
+- `state: "running"` — carries `poll_after_ms` (the `CHATBOT_POLL_AFTER_MS` /
+  `AGENT_POLL_AFTER_MS` constants in `apps/serverside/src/mcp_server.rs`, 5000 ms
+  for the chatbot and 30000 ms for the agent at the time of writing — always read
+  the value from the response instead of hardcoding it) and a `snapshot` of the
+  latest root-agent turn. Do not call again before `poll_after_ms` elapses; the
+  server enforces that interval by making an early request wait until the next
+  poll is due or the operation finishes
+  (`apps/serverside/src/mcp_server.rs`).
+- `state: "done"` — carries `reply` (the complete result), `outcome`, `usage`,
+  and an optional `error`. Check `outcome` before reading `reply`: when
+  `outcome` is `failed`, `reply` is empty, `usage` is absent, and `error`
+  explains the failure.
+
+So for both `chat` and `agent` the first turn is *not* completed in the same
+call: an omitted `session_id` creates the session and the operation starts
+running, and you must poll `chat_status` / `agent_status` with the returned
+`operation_id` until `state` is `done` before starting another operation in
+that session. Calling `chat` / `agent` again for a session with a live
+operation returns a busy tool error naming the `operation_id` to poll
 (`apps/serverside/src/mcp_server.rs`).
 
-For `agent`, the call is **asynchronous**. It starts the operation and returns
-immediately: `structuredContent` is `AgentOperationOutput{operation_id,
-session_id, created, state}` where `state` is a tagged union
-(`apps/serverside/src/mcp_server.rs`):
+### Migrating from the synchronous `chat` tool
 
-- `state: "running"` — carries `poll_after_ms` and a `snapshot` of the latest
-  root-agent turn. Do not call again before `poll_after_ms` elapses; the server
-  enforces that interval by making an early request wait until the next poll is
-  due (`apps/serverside/src/mcp_server.rs`).
-- `state: "done"` — carries `reply` (the complete result), `outcome`, `usage`,
-  and an optional `error`.
+`chat` used to run the whole turn inside the call and return `reply` directly.
+It now returns immediately with `state: "running"` and an `operation_id`, and
+`reply` is only available from `chat_status` once `state` is `done`. This is a
+breaking change for existing `/mcp/chatbot` clients; the MCP protocol version
+and `serverInfo.version` are unchanged, so clients must be updated rather than
+detecting the new shape at runtime:
 
-So for `agent` the first turn is *not* completed in the same call: an omitted
-`session_id` creates the session and the operation starts running, and you must
-poll `agent_status` with the returned `operation_id` until `state` is `done`
-before starting another operation in that session. Calling `agent` again for a
-session with a live operation returns a busy tool error naming the
-`operation_id` to poll (`apps/serverside/src/mcp_server.rs`).
+- Read `session_id` and `operation_id` from the `chat` response instead of
+  `reply` / `outcome` / `usage`.
+- Wait at least `poll_after_ms`, then call `chat_status` until `state` is
+  `done`; treat only `done.reply` as the complete answer.
+- Do not send another `chat` for the same session while an operation is live;
+  the server answers with a busy tool error naming the `operation_id` to poll.
+- Progress notifications (`notifications/progress`) are no longer emitted by
+  `chat`; use `running.snapshot.last_text` for an interim root-agent snapshot.
+- Turn failures are no longer returned as a `chat` tool error: they surface as
+  `state: "done"` with `outcome: "failed"` and `error` from `chat_status`.
+
+### Other breaking changes in the same release
+
+These affect `/mcp/agent` and operator tooling as well, and are **not** covered
+by the `chat` migration above:
+
+- **Failed operations no longer carry a partial `reply` on either endpoint.**
+  `agent_status` used to answer `state: "done"` / `outcome: "failed"` with the
+  latest root-agent turn text (`running.snapshot.last_text`) in `reply`; that
+  text is only an intermediate snapshot of one model turn, so it is now dropped
+  and `reply` is empty. Read `error` for the failure detail, and never treat a
+  `failed` operation's `reply` as an answer
+  (`apps/serverside/src/mcp_server.rs`).
+- **`created` now reflects the session store on failure.** `chat` / `agent`
+  answer with `created: true` and a `session_id` before the turn runs; when the
+  turn fails before the session is persisted, the `done` status reports
+  `created: false` so clients do not reuse a `session_id` that would come back
+  as `unknown session_id`.
+- **Error-log block tag renamed.** Failed MCP operations write their block to the
+  shared `error.log` with `source=mcp_operation`; it used to be
+  `source=mcp_agent_operation`. Log queries, dashboards, and alerts that match
+  the old tag must be updated (`apps/serverside/src/mcp_server.rs`).
 
 A new agent session requires an absolute, existing, readable workspace. Later
 calls may omit it; if supplied again, its canonical path must match the original
@@ -371,8 +426,8 @@ MCP sessions have two independent idle lifecycles:
   `mcp-session-id`. When no message reaches it for that long, the daemon
   expires it and later requests with the old ID return 404 — per the
   Streamable HTTP spec, clients should re-initialize (opencode does this
-  transparently). Any message resets the timer, including `agent_status`
-  polls and server-sent progress notifications.
+  transparently). Any message resets the timer, including `chat_status` and
+  `agent_status` polls.
 - **Application session** (`idle_timeout_secs`, default 600, minimum 300
   or 0): the local runtime behind an xiaoO application session. After
   `idle_timeout_secs` with no active or queued turn, the daemon releases

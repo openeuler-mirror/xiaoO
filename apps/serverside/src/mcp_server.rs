@@ -15,11 +15,8 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{
-        Implementation, Meta, ProgressNotificationParam, ProgressToken, ProtocolVersion,
-        ServerCapabilities, ServerInfo,
-    },
-    tool, tool_handler, tool_router, Json, Peer, RoleServer, ServerHandler,
+    model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo},
+    tool, tool_handler, tool_router, Json, ServerHandler,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,10 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -47,6 +41,7 @@ use xiaoo_shared::gateway::{
 const CHATBOT_INSTANCE_ID: &str = "chatbot";
 const AGENT_INSTANCE_ID: &str = "agent";
 const AGENT_POLL_AFTER_MS: u64 = 30_000;
+const CHATBOT_POLL_AFTER_MS: u64 = 5_000;
 const COMPLETED_OPERATIONS_PER_SESSION: usize = 16;
 const COMPLETED_OPERATION_RETENTION: Duration = Duration::from_secs(10 * 60);
 /// 操作记录缺失或注册表锁中毒时写进错误块的 session 占位;空串会让
@@ -59,7 +54,7 @@ struct McpRuntimeState {
     session_store: Arc<dyn SessionStore>,
     chatbot_workspace: PathBuf,
     agent_role: Option<String>,
-    agent_operations: Arc<AgentOperationRegistry>,
+    operations: Arc<McpOperationRegistry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +75,20 @@ impl McpEndpoint {
         match self {
             Self::Chatbot => "mcp_chat_",
             Self::Agent => "mcp_agent_",
+        }
+    }
+
+    fn poll_after_ms(self) -> u64 {
+        match self {
+            Self::Chatbot => CHATBOT_POLL_AFTER_MS,
+            Self::Agent => AGENT_POLL_AFTER_MS,
+        }
+    }
+
+    fn status_tool(self) -> &'static str {
+        match self {
+            Self::Chatbot => "chat_status",
+            Self::Agent => "agent_status",
         }
     }
 }
@@ -106,8 +115,8 @@ struct AgentInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct AgentStatusInput {
-    /// Operation ID returned by agent.
+struct OperationStatusInput {
+    /// Operation ID returned by this endpoint's submit tool (`chat` / `agent`).
     operation_id: String,
 }
 
@@ -152,31 +161,17 @@ fn nonnegative_integer_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
     })
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-struct McpTurnOutput {
-    /// xiaoO application session ID. Pass it to the next call to continue.
-    session_id: String,
-    /// True when this call created the application session.
-    created: bool,
-    /// User-visible assistant reply.
-    reply: String,
-    /// Turn outcome: complete, max_turns_reached, budget_exhausted, or cancelled.
-    outcome: String,
-    /// Token accounting for this turn.
-    usage: McpUsage,
-}
-
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum AgentOperationPhase {
+enum McpOperationPhase {
     Queued,
     Running,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
-struct AgentRunningSnapshot {
+struct McpRunningSnapshot {
     /// Whether the operation is waiting to start or actively running.
-    phase: AgentOperationPhase,
+    phase: McpOperationPhase,
     /// Current root-agent model turn, when execution has started.
     #[schemars(schema_with = "optional_nonnegative_integer_schema")]
     current_turn: Option<u32>,
@@ -195,55 +190,79 @@ fn optional_nonnegative_integer_schema(_: &mut schemars::SchemaGenerator) -> sch
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-struct AgentOperationOutput {
+struct McpOperationOutput {
+    /// ID of this background operation; pass it to this endpoint's status tool.
     operation_id: String,
+    /// xiaoO application session ID. Pass it to the next call to continue.
     session_id: String,
+    /// True when this call created the session; false if the turn failed before
+    /// the session was persisted.
     created: bool,
     #[serde(flatten)]
-    detail: AgentOperationDetail,
+    detail: McpOperationDetail,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum AgentOperationDetail {
+enum McpOperationDetail {
     Running {
         #[schemars(schema_with = "nonnegative_integer_schema")]
         poll_after_ms: u64,
-        snapshot: AgentRunningSnapshot,
+        snapshot: McpRunningSnapshot,
     },
     Done {
+        /// Complete assistant reply. Empty when `outcome` is `failed`.
         reply: String,
+        /// Turn outcome: complete, max_turns_reached, budget_exhausted, cancelled, or failed.
         outcome: String,
+        /// Token accounting for this turn; absent when the turn failed.
         usage: Option<McpUsage>,
+        /// Failure detail; set only when `outcome` is `failed`.
         error: Option<String>,
     },
 }
 
-struct AgentOperationRegistry {
-    inner: Mutex<AgentOperationRegistryInner>,
+struct McpOperationRegistry {
+    inner: Mutex<McpOperationRegistryInner>,
 }
 
 #[derive(Default)]
-struct AgentOperationRegistryInner {
-    operations: HashMap<String, AgentOperationRecord>,
+struct McpOperationRegistryInner {
+    operations: HashMap<String, McpOperationRecord>,
     active_by_session: HashMap<String, String>,
     completed_by_session: HashMap<String, VecDeque<String>>,
 }
 
-struct AgentOperationRecord {
+impl McpOperationRegistryInner {
+    /// 会话上属于本端点的在途操作；跨端点视作无，由 prepare_mcp_turn 的
+    /// "belongs to a different endpoint" 拒绝接管。
+    fn active_record(
+        &self,
+        endpoint: McpEndpoint,
+        session_id: &str,
+    ) -> Option<&McpOperationRecord> {
+        let operation_id = self.active_by_session.get(session_id)?;
+        self.operations
+            .get(operation_id)
+            .filter(|record| record.endpoint == endpoint)
+    }
+}
+
+struct McpOperationRecord {
     operation_id: String,
     session_id: String,
     workspace: PathBuf,
     created: bool,
-    state: AgentOperationState,
+    endpoint: McpEndpoint,
+    state: McpOperationState,
     cancellation_token: Option<CancellationToken>,
     completion_tx: watch::Sender<bool>,
     next_poll_at: Instant,
     completed_at: Option<Instant>,
 }
 
-enum AgentOperationState {
-    Running(AgentRunningSnapshot),
+enum McpOperationState {
+    Running(McpRunningSnapshot),
     Done {
         reply: String,
         outcome: String,
@@ -253,83 +272,101 @@ enum AgentOperationState {
 }
 
 #[derive(Clone)]
-struct ActiveAgentOperation {
+struct ActiveMcpOperation {
     operation_id: String,
     workspace: PathBuf,
 }
 
-enum AgentStatusPoll {
-    Ready(AgentOperationOutput),
+enum McpStatusPoll {
+    Ready(McpOperationOutput),
     Wait {
         completion_rx: watch::Receiver<bool>,
         delay: Duration,
     },
 }
 
-impl Default for AgentOperationRegistry {
+impl Default for McpOperationRegistry {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(AgentOperationRegistryInner::default()),
+            inner: Mutex::new(McpOperationRegistryInner::default()),
         }
     }
 }
 
-impl AgentOperationRegistry {
-    fn active_for_session(&self, session_id: &str) -> Option<ActiveAgentOperation> {
+impl McpOperationRegistry {
+    fn active_for_session(
+        &self,
+        endpoint: McpEndpoint,
+        session_id: &str,
+    ) -> Option<ActiveMcpOperation> {
         let inner = self.inner.lock().ok()?;
-        let operation_id = inner.active_by_session.get(session_id)?;
-        let record = inner.operations.get(operation_id)?;
-        Some(ActiveAgentOperation {
-            operation_id: operation_id.clone(),
+        let record = inner.active_record(endpoint, session_id)?;
+        Some(ActiveMcpOperation {
+            operation_id: record.operation_id.clone(),
             workspace: record.workspace.clone(),
         })
     }
 
+    /// 回收前的保守判定：会话上有在途操作（或锁中毒）时返回 true。
+    fn has_active_operation(&self, session_id: &str) -> bool {
+        match self.inner.lock() {
+            Ok(inner) => inner.active_by_session.contains_key(session_id),
+            Err(_) => true,
+        }
+    }
+
     fn register(
         &self,
+        endpoint: McpEndpoint,
         session_id: String,
         workspace: PathBuf,
         created: bool,
-    ) -> Result<(String, CancellationToken, AgentOperationOutput), String> {
+    ) -> Result<(String, CancellationToken, McpOperationOutput), String> {
         let mut inner = self
             .inner
             .lock()
-            .map_err(|_| "agent operation registry is unavailable".to_string())?;
-        if let Some(operation_id) = inner.active_by_session.get(&session_id) {
+            .map_err(|_| "mcp operation registry is unavailable".to_string())?;
+        let busy_operation_id = inner
+            .active_record(endpoint, &session_id)
+            .map(|record| record.operation_id.clone());
+        if let Some(operation_id) = busy_operation_id {
             return Err(format!(
-                "session `{session_id}` is busy; poll agent_status with operation_id `{operation_id}`"
+                "session `{session_id}` is busy; poll {} with operation_id `{operation_id}`",
+                endpoint.status_tool()
             ));
         }
 
+        let poll_after_ms = endpoint.poll_after_ms();
         let operation_id = format!("mcp_op_{}", uuid::Uuid::new_v4());
         let cancellation_token = CancellationToken::new();
         let (completion_tx, _completion_rx) = watch::channel(false);
-        let snapshot = AgentRunningSnapshot {
-            phase: AgentOperationPhase::Queued,
+        let snapshot = McpRunningSnapshot {
+            phase: McpOperationPhase::Queued,
             current_turn: None,
             last_text: None,
             updated_at_ms: current_time_ms(),
         };
-        let output = AgentOperationOutput {
+        let output = McpOperationOutput {
             operation_id: operation_id.clone(),
             session_id: session_id.clone(),
             created,
-            detail: AgentOperationDetail::Running {
-                poll_after_ms: AGENT_POLL_AFTER_MS,
+            detail: McpOperationDetail::Running {
+                poll_after_ms,
                 snapshot: snapshot.clone(),
             },
         };
         inner.operations.insert(
             operation_id.clone(),
-            AgentOperationRecord {
+            McpOperationRecord {
                 operation_id: operation_id.clone(),
                 session_id: session_id.clone(),
                 workspace,
                 created,
-                state: AgentOperationState::Running(snapshot),
+                endpoint,
+                state: McpOperationState::Running(snapshot),
                 cancellation_token: Some(cancellation_token.clone()),
                 completion_tx,
-                next_poll_at: Instant::now() + Duration::from_millis(AGENT_POLL_AFTER_MS),
+                next_poll_at: Instant::now() + Duration::from_millis(poll_after_ms),
                 completed_at: None,
             },
         );
@@ -339,25 +376,27 @@ impl AgentOperationRegistry {
         Ok((operation_id, cancellation_token, output))
     }
 
-    fn poll(&self, operation_id: &str) -> Result<AgentStatusPoll, String> {
+    fn poll(&self, endpoint: McpEndpoint, operation_id: &str) -> Result<McpStatusPoll, String> {
         let mut inner = self
             .inner
             .lock()
-            .map_err(|_| "agent operation registry is unavailable".to_string())?;
+            .map_err(|_| "mcp operation registry is unavailable".to_string())?;
         let record = inner
             .operations
             .get_mut(operation_id)
+            .filter(|record| record.endpoint == endpoint)
             .ok_or_else(|| format!("unknown or expired operation_id `{operation_id}`"))?;
-        if matches!(record.state, AgentOperationState::Done { .. }) {
-            return Ok(AgentStatusPoll::Ready(record.output()));
+        if matches!(record.state, McpOperationState::Done { .. }) {
+            return Ok(McpStatusPoll::Ready(record.output()));
         }
 
+        let poll_after_ms = record.endpoint.poll_after_ms();
         let now = Instant::now();
         if now >= record.next_poll_at {
-            record.next_poll_at = now + Duration::from_millis(AGENT_POLL_AFTER_MS);
-            return Ok(AgentStatusPoll::Ready(record.output()));
+            record.next_poll_at = now + Duration::from_millis(poll_after_ms);
+            return Ok(McpStatusPoll::Ready(record.output()));
         }
-        Ok(AgentStatusPoll::Wait {
+        Ok(McpStatusPoll::Wait {
             completion_rx: record.completion_tx.subscribe(),
             delay: record.next_poll_at.saturating_duration_since(now),
         })
@@ -370,10 +409,10 @@ impl AgentOperationRegistry {
         let Some(record) = inner.operations.get_mut(operation_id) else {
             return;
         };
-        let AgentOperationState::Running(snapshot) = &mut record.state else {
+        let McpOperationState::Running(snapshot) = &mut record.state else {
             return;
         };
-        snapshot.phase = AgentOperationPhase::Running;
+        snapshot.phase = McpOperationPhase::Running;
         snapshot.current_turn = Some(turn);
         snapshot.updated_at_ms = current_time_ms();
     }
@@ -385,7 +424,7 @@ impl AgentOperationRegistry {
         let Some(record) = inner.operations.get_mut(operation_id) else {
             return;
         };
-        let AgentOperationState::Running(snapshot) = &mut record.state else {
+        let McpOperationState::Running(snapshot) = &mut record.state else {
             return;
         };
         snapshot.last_text = Some(text.to_string());
@@ -432,23 +471,30 @@ impl AgentOperationRegistry {
         );
     }
 
+    /// 回合若在建会话前失败，注册时返回的 session_id 并未落库，按存储实况改写。
+    fn mark_session_not_created(&self, operation_id: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let Some(record) = inner.operations.get_mut(operation_id) else {
+            return;
+        };
+        record.created = false;
+    }
+
     async fn complete_failure(&self, operation_id: &str, error: String) {
-        let (reply, session_id, current_turn) = match self.inner.lock() {
+        let (session_id, current_turn) = match self.inner.lock() {
             Ok(inner) => match inner.operations.get(operation_id) {
                 Some(record) => {
                     let current_turn = match &record.state {
-                        AgentOperationState::Running(snapshot) => snapshot.current_turn,
-                        AgentOperationState::Done { .. } => None,
+                        McpOperationState::Running(snapshot) => snapshot.current_turn,
+                        McpOperationState::Done { .. } => None,
                     };
-                    (
-                        last_operation_text(record),
-                        record.session_id.clone(),
-                        current_turn,
-                    )
+                    (record.session_id.clone(), current_turn)
                 }
-                None => (None, UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
+                None => (UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
             },
-            Err(_) => (None, UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
+            Err(_) => (UNKNOWN_OPERATION_SESSION_ID.to_string(), None),
         };
         let log_operation_id = operation_id.to_string();
         let logged_error = error.clone();
@@ -476,9 +522,10 @@ impl AgentOperationRegistry {
             Some(suffix) => format!("{error}{suffix}"),
             None => error,
         };
+        // 失败态不给半截文本：last_text 只是单个轮次的中间产物，细节一律走 error。
         self.complete(
             operation_id,
-            reply.unwrap_or_default(),
+            String::new(),
             "failed".to_string(),
             None,
             Some(error),
@@ -500,7 +547,7 @@ impl AgentOperationRegistry {
             return;
         };
         let session_id = record.session_id.clone();
-        record.state = AgentOperationState::Done {
+        record.state = McpOperationState::Done {
             reply,
             outcome,
             usage,
@@ -526,26 +573,26 @@ impl AgentOperationRegistry {
     }
 }
 
-impl AgentOperationRecord {
-    fn output(&self) -> AgentOperationOutput {
+impl McpOperationRecord {
+    fn output(&self) -> McpOperationOutput {
         let detail = match &self.state {
-            AgentOperationState::Running(snapshot) => AgentOperationDetail::Running {
-                poll_after_ms: AGENT_POLL_AFTER_MS,
+            McpOperationState::Running(snapshot) => McpOperationDetail::Running {
+                poll_after_ms: self.endpoint.poll_after_ms(),
                 snapshot: snapshot.clone(),
             },
-            AgentOperationState::Done {
+            McpOperationState::Done {
                 reply,
                 outcome,
                 usage,
                 error,
-            } => AgentOperationDetail::Done {
+            } => McpOperationDetail::Done {
                 reply: reply.clone(),
                 outcome: outcome.clone(),
                 usage: usage.clone(),
                 error: error.clone(),
             },
         };
-        AgentOperationOutput {
+        McpOperationOutput {
             operation_id: self.operation_id.clone(),
             session_id: self.session_id.clone(),
             created: self.created,
@@ -554,15 +601,8 @@ impl AgentOperationRecord {
     }
 }
 
-fn last_operation_text(record: &AgentOperationRecord) -> Option<String> {
-    match &record.state {
-        AgentOperationState::Running(snapshot) => snapshot.last_text.clone(),
-        AgentOperationState::Done { reply, .. } => Some(reply.clone()),
-    }
-}
-
-/// 把 MCP agent 操作失败的完整错误链落盘到共享 error.log(块头
-/// `source=mcp_agent_operation`),块框架与权限策略由共享写入器统一,
+/// 把 MCP 操作失败的完整错误链落盘到共享 error.log(块头
+/// `source=mcp_operation`),块框架与权限策略由共享写入器统一,
 /// 与 llm-client 的 `llm_stream_error` 块保持同一约定,运维按
 /// operation_id 检索即可关联 LLM 侧的 x-request-id 等结构化诊断。
 /// 仅在实际写入成功时返回 `Some`,失败话术不会指向一个缺失报告的
@@ -587,7 +627,7 @@ fn write_operation_error_log(
     lines.push("[Error]".to_string());
     lines.push(error.to_string());
     let body = lines.join("\n");
-    match append_error_log_block(log_path, "mcp_agent_operation", &body) {
+    match append_error_log_block(log_path, "mcp_operation", &body) {
         Ok(()) => Some(()),
         Err(e) => {
             tracing::error!("Failed to write MCP operation error log: {e}");
@@ -596,14 +636,15 @@ fn write_operation_error_log(
     }
 }
 
-async fn poll_agent_operation(
-    operations: &AgentOperationRegistry,
+async fn poll_mcp_operation(
+    operations: &McpOperationRegistry,
+    endpoint: McpEndpoint,
     operation_id: &str,
-) -> Result<AgentOperationOutput, String> {
+) -> Result<McpOperationOutput, String> {
     loop {
-        match operations.poll(operation_id)? {
-            AgentStatusPoll::Ready(output) => return Ok(output),
-            AgentStatusPoll::Wait {
+        match operations.poll(endpoint, operation_id)? {
+            McpStatusPoll::Ready(output) => return Ok(output),
+            McpStatusPoll::Wait {
                 mut completion_rx,
                 delay,
             } => {
@@ -620,6 +661,20 @@ async fn poll_agent_operation(
             }
         }
     }
+}
+
+async fn poll_status_operation(
+    state: &McpRuntimeState,
+    endpoint: McpEndpoint,
+    input: OperationStatusInput,
+) -> Result<Json<McpOperationOutput>, String> {
+    let operation_id = input.operation_id.trim();
+    if operation_id.is_empty() {
+        return Err("operation_id must not be empty".to_string());
+    }
+    poll_mcp_operation(&state.operations, endpoint, operation_id)
+        .await
+        .map(Json)
 }
 
 #[derive(Clone)]
@@ -641,30 +696,33 @@ impl ChatbotMcpServer {
 impl ChatbotMcpServer {
     #[tool(
         name = "chat",
-        description = "Ask a web-only xiaoO chatbot. It can use web_search and webfetch, but has no file, shell, skill, plugin, planning, or subagent access. Omit session_id to start; reuse the returned session_id to continue."
+        description = "Start a web-only xiaoO chatbot turn and return immediately. It can use web_search and webfetch, but has no file, shell, skill, plugin, planning, or subagent access. Omit session_id to start; the result is running with an operation_id; poll chat_status until state is done before sending another message in the same session."
     )]
     async fn chat(
         &self,
         Parameters(input): Parameters<ChatInput>,
-        meta: Meta,
-        peer: Peer<RoleServer>,
-        cancellation_token: CancellationToken,
-    ) -> Result<Json<McpTurnOutput>, String> {
-        let workspace = self.state.chatbot_workspace.clone();
-        run_mcp_turn(
+    ) -> Result<Json<McpOperationOutput>, String> {
+        start_mcp_operation(
             &self.state,
-            McpTurnInput {
-                endpoint: McpEndpoint::Chatbot,
-                message: input.message,
-                supplied_session_id: input.session_id,
-                supplied_workspace: Some(workspace),
-            },
-            meta,
-            peer,
-            cancellation_token,
+            McpEndpoint::Chatbot,
+            input.message,
+            input.session_id,
+            None,
         )
         .await
         .map(Json)
+    }
+
+    // 与 agent_status 的描述须逐字一致（rmcp 的 `#[tool]` 只接受字面量），由测试锁定。
+    #[tool(
+        name = "chat_status",
+        description = "Poll an operation started by this endpoint's submit tool. The server enforces the poll_after_ms interval: an early request waits until the next poll is due, or returns sooner when the operation finishes. When state is running, do not poll again before poll_after_ms; last_text is only the latest root-agent turn snapshot. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure."
+    )]
+    async fn chat_status(
+        &self,
+        Parameters(input): Parameters<OperationStatusInput>,
+    ) -> Result<Json<McpOperationOutput>, String> {
+        poll_status_operation(&self.state, McpEndpoint::Chatbot, input).await
     }
 }
 
@@ -678,7 +736,7 @@ impl ServerHandler for ChatbotMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Web-only chatbot endpoint. Call chat with message and no session_id to create a conversation. The result returns session_id; pass it unchanged on later calls to continue. This endpoint cannot access local files or run commands.",
+                "Web-only chatbot endpoint. Call chat with message and no session_id to create a conversation. chat returns immediately with state=running and an operation_id. Wait at least poll_after_ms, then call chat_status until state=done; the server also holds early status requests until the interval elapses or the operation finishes. Never treat running.snapshot.last_text as final. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure. Do not call chat again for the same session until the current operation is done. Reuse the returned session_id for later messages. This endpoint cannot access local files or run commands.",
             )
     }
 }
@@ -707,28 +765,28 @@ impl AgentMcpServer {
     async fn agent(
         &self,
         Parameters(input): Parameters<AgentInput>,
-    ) -> Result<Json<AgentOperationOutput>, String> {
+    ) -> Result<Json<McpOperationOutput>, String> {
         let workspace = input.workspace.as_deref().map(PathBuf::from);
-        start_mcp_agent_operation(&self.state, input.message, input.session_id, workspace)
-            .await
-            .map(Json)
+        start_mcp_operation(
+            &self.state,
+            McpEndpoint::Agent,
+            input.message,
+            input.session_id,
+            workspace,
+        )
+        .await
+        .map(Json)
     }
 
     #[tool(
         name = "agent_status",
-        description = "Poll an operation returned by agent. The server enforces the poll_after_ms interval: an early request waits until the next poll is due, or returns sooner when the operation finishes. When state is running, do not call again before poll_after_ms; last_text is only the latest root-agent turn snapshot. When state is done, use reply as the complete result."
+        description = "Poll an operation started by this endpoint's submit tool. The server enforces the poll_after_ms interval: an early request waits until the next poll is due, or returns sooner when the operation finishes. When state is running, do not poll again before poll_after_ms; last_text is only the latest root-agent turn snapshot. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure."
     )]
     async fn agent_status(
         &self,
-        Parameters(input): Parameters<AgentStatusInput>,
-    ) -> Result<Json<AgentOperationOutput>, String> {
-        let operation_id = input.operation_id.trim();
-        if operation_id.is_empty() {
-            return Err("operation_id must not be empty".to_string());
-        }
-        poll_agent_operation(&self.state.agent_operations, operation_id)
-            .await
-            .map(Json)
+        Parameters(input): Parameters<OperationStatusInput>,
+    ) -> Result<Json<McpOperationOutput>, String> {
+        poll_status_operation(&self.state, McpEndpoint::Agent, input).await
     }
 }
 
@@ -742,7 +800,7 @@ impl ServerHandler for AgentMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Full local agent endpoint. Call agent with message plus an absolute existing workspace and no session_id to create a session. agent returns immediately with state=running and an operation_id. Wait at least poll_after_ms, then call agent_status until state=done; the server also holds early status requests until the interval elapses or the operation finishes. Never treat running.snapshot.last_text as final; only done.reply is complete. Do not call agent again for the same session until the current operation is done. Reuse the returned session_id for later operations; workspace may then be omitted, or must match the original binding. The agent runs with the daemon Unix user's effective permissions.",
+                "Full local agent endpoint. Call agent with message plus an absolute existing workspace and no session_id to create a session. agent returns immediately with state=running and an operation_id. Wait at least poll_after_ms, then call agent_status until state=done; the server also holds early status requests until the interval elapses or the operation finishes. Never treat running.snapshot.last_text as final. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure. Do not call agent again for the same session until the current operation is done. Reuse the returned session_id for later operations; workspace may then be omitted, or must match the original binding. The agent runs with the daemon Unix user's effective permissions.",
             )
     }
 }
@@ -756,11 +814,11 @@ pub fn create_mcp_router(
     local_base_url: String,
     enable_access_log: bool,
 ) -> Router {
-    let agent_operations = Arc::new(AgentOperationRegistry::default());
+    let operations = Arc::new(McpOperationRegistry::default());
     spawn_idle_reaper(
         session_store.clone(),
         session_control_plane,
-        agent_operations.clone(),
+        operations.clone(),
         config.idle_timeout_secs,
         config.reaper_interval_secs,
     );
@@ -769,7 +827,7 @@ pub fn create_mcp_router(
         session_store,
         chatbot_workspace: config.chatbot_workspace,
         agent_role: config.agent_role,
-        agent_operations,
+        operations,
     };
 
     let mut session_config = SessionConfig::default();
@@ -878,7 +936,7 @@ fn mcp_endpoint_router(
 fn spawn_idle_reaper(
     session_store: Arc<dyn SessionStore>,
     session_control_plane: Arc<dyn SessionControlPlane>,
-    agent_operations: Arc<AgentOperationRegistry>,
+    operations: Arc<McpOperationRegistry>,
     idle_timeout_secs: u64,
     reaper_interval_secs: u64,
 ) {
@@ -889,11 +947,11 @@ fn spawn_idle_reaper(
         loop {
             interval.tick().await;
             let expired_operations =
-                agent_operations.reap_expired_completed(COMPLETED_OPERATION_RETENTION);
+                operations.reap_expired_completed(COMPLETED_OPERATION_RETENTION);
             if expired_operations > 0 {
                 tracing::debug!(
                     expired_operations,
-                    "removed expired completed MCP agent operations"
+                    "removed expired completed MCP operations"
                 );
             }
             // idle=0 永不回收；操作记录回收须继续，故检查置于其后。
@@ -907,6 +965,10 @@ fn spawn_idle_reaper(
                     || record.status != SessionLifecycleStatus::Idle
                     || record.updated_at_ms > idle_before_ms
                 {
+                    continue;
+                }
+                // 刚注册的操作会话记录仍是 idle，有在途操作的会话不休眠。
+                if operations.has_active_operation(&record.session_id) {
                     continue;
                 }
                 match session_control_plane
@@ -936,55 +998,6 @@ fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Inbound MCP turn payload plus the caller-supplied session overrides.
-struct McpTurnInput {
-    endpoint: McpEndpoint,
-    message: String,
-    supplied_session_id: Option<String>,
-    supplied_workspace: Option<PathBuf>,
-}
-
-async fn run_mcp_turn(
-    state: &McpRuntimeState,
-    input: McpTurnInput,
-    meta: Meta,
-    peer: Peer<RoleServer>,
-    cancellation_token: CancellationToken,
-) -> Result<McpTurnOutput, String> {
-    let McpTurnInput {
-        endpoint,
-        message,
-        supplied_session_id,
-        supplied_workspace,
-    } = input;
-    let prepared = prepare_mcp_turn(
-        state,
-        endpoint,
-        message,
-        supplied_session_id,
-        supplied_workspace,
-    )
-    .await?;
-    let progress = meta
-        .get_progress_token()
-        .map(|token| Arc::new(McpProgressSink::new(peer, token)));
-    let event_sink = progress.map(|sink| sink as Arc<dyn LoopEventSink>);
-    let result = state
-        .session_service
-        .run_turn_with_interaction(
-            prepared.request,
-            event_sink,
-            None,
-            None,
-            Some(cancellation_token),
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-
-    Ok(turn_output(prepared.session_id, prepared.created, result))
-}
-
 struct PreparedMcpTurn {
     session_id: String,
     created: bool,
@@ -996,7 +1009,7 @@ async fn prepare_mcp_turn(
     state: &McpRuntimeState,
     endpoint: McpEndpoint,
     message: String,
-    supplied_session_id: Option<String>,
+    normalized_session_id: Option<String>,
     supplied_workspace: Option<PathBuf>,
 ) -> Result<PreparedMcpTurn, String> {
     let message = message.trim();
@@ -1004,41 +1017,40 @@ async fn prepare_mcp_turn(
         return Err("message must not be empty".to_string());
     }
 
-    let (session_id, created, workspace, runtime_profile_id) =
-        match normalize_session_id(supplied_session_id)? {
-            Some(session_id) => {
-                let record = state
-                    .session_store
-                    .load(&session_id)
-                    .await
-                    .ok_or_else(|| format!("unknown session_id `{session_id}`"))?;
-                let workspace = validate_existing_session(
-                    endpoint,
-                    &record,
-                    supplied_workspace.as_deref(),
-                    &state.chatbot_workspace,
-                )?;
-                let runtime_profile_id = record.entry.runtime_profile_id.clone();
-                (session_id, false, workspace, runtime_profile_id)
-            }
-            None => {
-                let workspace = validate_new_workspace(
-                    endpoint,
-                    supplied_workspace.as_deref(),
-                    &state.chatbot_workspace,
-                )?;
-                let runtime_profile_id = match endpoint {
-                    McpEndpoint::Chatbot => None,
-                    McpEndpoint::Agent => state.agent_role.clone(),
-                };
-                (
-                    format!("{}{}", endpoint.session_prefix(), uuid::Uuid::new_v4()),
-                    true,
-                    workspace,
-                    runtime_profile_id,
-                )
-            }
-        };
+    let (session_id, created, workspace, runtime_profile_id) = match normalized_session_id {
+        Some(session_id) => {
+            let record = state
+                .session_store
+                .load(&session_id)
+                .await
+                .ok_or_else(|| format!("unknown session_id `{session_id}`"))?;
+            let workspace = validate_existing_session(
+                endpoint,
+                &record,
+                supplied_workspace.as_deref(),
+                &state.chatbot_workspace,
+            )?;
+            let runtime_profile_id = record.entry.runtime_profile_id.clone();
+            (session_id, false, workspace, runtime_profile_id)
+        }
+        None => {
+            let workspace = validate_new_workspace(
+                endpoint,
+                supplied_workspace.as_deref(),
+                &state.chatbot_workspace,
+            )?;
+            let runtime_profile_id = match endpoint {
+                McpEndpoint::Chatbot => None,
+                McpEndpoint::Agent => state.agent_role.clone(),
+            };
+            (
+                format!("{}{}", endpoint.session_prefix(), uuid::Uuid::new_v4()),
+                true,
+                workspace,
+                runtime_profile_id,
+            )
+        }
+    };
     let request = AppTurnRequest {
         session_id: session_id.clone(),
         entry: GatewayEntryContext {
@@ -1082,21 +1094,20 @@ async fn prepare_mcp_turn(
     })
 }
 
-async fn start_mcp_agent_operation(
+async fn start_mcp_operation(
     state: &McpRuntimeState,
+    endpoint: McpEndpoint,
     message: String,
     supplied_session_id: Option<String>,
     supplied_workspace: Option<PathBuf>,
-) -> Result<AgentOperationOutput, String> {
-    let normalized_session_id = normalize_session_id(supplied_session_id.clone())?;
+) -> Result<McpOperationOutput, String> {
+    let normalized_session_id = normalize_session_id(supplied_session_id)?;
     if let Some(session_id) = normalized_session_id.as_deref() {
-        if let Some(active) = state.agent_operations.active_for_session(session_id) {
-            validate_active_agent_workspace(
-                supplied_workspace.as_deref(),
-                active.workspace.as_path(),
-            )?;
+        if let Some(active) = state.operations.active_for_session(endpoint, session_id) {
+            validate_active_workspace(supplied_workspace.as_deref(), active.workspace.as_path())?;
             return Err(format!(
-                "session `{session_id}` is busy; poll agent_status with operation_id `{}`",
+                "session `{session_id}` is busy; poll {} with operation_id `{}`",
+                endpoint.status_tool(),
                 active.operation_id
             ));
         }
@@ -1104,23 +1115,27 @@ async fn start_mcp_agent_operation(
 
     let prepared = prepare_mcp_turn(
         state,
-        McpEndpoint::Agent,
+        endpoint,
         message,
         normalized_session_id,
         supplied_workspace,
     )
     .await?;
-    let (operation_id, cancellation_token, initial_output) = state.agent_operations.register(
+    let (operation_id, cancellation_token, initial_output) = state.operations.register(
+        endpoint,
         prepared.session_id.clone(),
         prepared.workspace,
         prepared.created,
     )?;
-    let progress_sink: Arc<dyn LoopEventSink> = Arc::new(AgentOperationProgressSink::new(
-        state.agent_operations.clone(),
+    let progress_sink: Arc<dyn LoopEventSink> = Arc::new(McpOperationProgressSink::new(
+        state.operations.clone(),
         operation_id.clone(),
     ));
     let session_service = state.session_service.clone();
+    let session_store = state.session_store.clone();
     let request = prepared.request;
+    let session_id = prepared.session_id;
+    let created = prepared.created;
     let worker = tokio::spawn(async move {
         session_service
             .run_turn_with_interaction(
@@ -1133,46 +1148,38 @@ async fn start_mcp_agent_operation(
             )
             .await
     });
-    let operations = state.agent_operations.clone();
+    let operations = state.operations.clone();
     tokio::spawn(async move {
-        match worker.await {
-            Ok(Ok(result)) => operations.complete_success(&operation_id, result),
+        let failure = match worker.await {
+            Ok(Ok(result)) => {
+                operations.complete_success(&operation_id, result);
+                return;
+            }
             Ok(Err(error)) => {
                 let detail = error.to_string();
                 tracing::warn!(
                     operation_id = %operation_id,
                     error = %detail,
-                    "background MCP agent operation failed"
+                    "background MCP operation failed"
                 );
-                operations.complete_failure(&operation_id, detail).await;
+                detail
             }
             Err(error) => {
                 tracing::error!(
                     operation_id = %operation_id,
                     error = %error,
-                    "background MCP agent operation terminated unexpectedly"
+                    "background MCP operation terminated unexpectedly"
                 );
-                operations
-                    .complete_failure(
-                        &operation_id,
-                        "agent operation terminated unexpectedly".to_string(),
-                    )
-                    .await;
+                "mcp operation terminated unexpectedly".to_string()
             }
+        };
+        // 回合在建会话前失败时 session 并未落库，按存储实况改写 created。
+        if created && session_store.load(&session_id).await.is_none() {
+            operations.mark_session_not_created(&operation_id);
         }
+        operations.complete_failure(&operation_id, failure).await;
     });
     Ok(initial_output)
-}
-
-fn turn_output(session_id: String, created: bool, result: AppTurnResult) -> McpTurnOutput {
-    let usage = McpUsage::from_turn_result(&result);
-    McpTurnOutput {
-        session_id,
-        created,
-        reply: result.visible_reply,
-        outcome: result.outcome.as_tag().to_string(),
-        usage,
-    }
 }
 
 fn normalize_session_id(session_id: Option<String>) -> Result<Option<String>, String> {
@@ -1205,7 +1212,7 @@ fn validate_new_workspace(
     }
 }
 
-fn validate_active_agent_workspace(supplied: Option<&Path>, bound: &Path) -> Result<(), String> {
+fn validate_active_workspace(supplied: Option<&Path>, bound: &Path) -> Result<(), String> {
     let Some(supplied) = supplied else {
         return Ok(());
     };
@@ -1299,14 +1306,14 @@ fn canonicalize_agent_workspace(workspace: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-struct AgentOperationProgressSink {
-    operations: Arc<AgentOperationRegistry>,
+struct McpOperationProgressSink {
+    operations: Arc<McpOperationRegistry>,
     operation_id: String,
     root_agent_id: Mutex<Option<String>>,
 }
 
-impl AgentOperationProgressSink {
-    fn new(operations: Arc<AgentOperationRegistry>, operation_id: String) -> Self {
+impl McpOperationProgressSink {
+    fn new(operations: Arc<McpOperationRegistry>, operation_id: String) -> Self {
         Self {
             operations,
             operation_id,
@@ -1322,7 +1329,7 @@ impl AgentOperationProgressSink {
     }
 }
 
-impl LoopEventSink for AgentOperationProgressSink {
+impl LoopEventSink for McpOperationProgressSink {
     fn on_turn_start(&self, agent_id: &AgentId, turn: u32) {
         let is_root = {
             let Ok(mut root) = self.root_agent_id.lock() else {
@@ -1347,74 +1354,6 @@ impl LoopEventSink for AgentOperationProgressSink {
     fn on_assistant_reasoning(&self, _agent_id: &AgentId, _text: &str) {}
 
     fn on_tool_result(&self, _agent_id: &AgentId, _event: &ToolResultEvent) {}
-
-    fn on_loop_end(&self, _agent_id: &AgentId, _summary: &LoopEndSummary) {}
-}
-
-struct McpProgressSink {
-    peer: Peer<RoleServer>,
-    token: ProgressToken,
-    progress: AtomicU64,
-    last_snapshot_len: Mutex<HashMap<String, usize>>,
-}
-
-impl McpProgressSink {
-    fn new(peer: Peer<RoleServer>, token: ProgressToken) -> Self {
-        Self {
-            peer,
-            token,
-            progress: AtomicU64::new(0),
-            last_snapshot_len: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn notify(&self, message: String) {
-        let progress = self.progress.fetch_add(1, Ordering::SeqCst) + 1;
-        let peer = self.peer.clone();
-        let token = self.token.clone();
-        tokio::spawn(async move {
-            let _ = peer
-                .notify_progress(
-                    ProgressNotificationParam::new(token, progress as f64).with_message(message),
-                )
-                .await;
-        });
-    }
-}
-
-impl LoopEventSink for McpProgressSink {
-    fn on_turn_start(&self, agent_id: &AgentId, turn: u32) {
-        if let Ok(mut lengths) = self.last_snapshot_len.lock() {
-            lengths.insert(agent_id.0.clone(), 0);
-        }
-        self.notify(format!("turn_started:{turn}"));
-    }
-
-    fn on_assistant_message(&self, agent_id: &AgentId, text: &str) {
-        let delta = {
-            let Ok(mut lengths) = self.last_snapshot_len.lock() else {
-                return;
-            };
-            let previous = *lengths.get(&agent_id.0).unwrap_or(&0);
-            lengths.insert(agent_id.0.clone(), text.len());
-            if previous >= text.len() || !text.is_char_boundary(previous) {
-                return;
-            }
-            text[previous..].to_string()
-        };
-        self.notify(format!("text_delta:{delta}"));
-    }
-
-    fn on_assistant_reasoning(&self, _agent_id: &AgentId, _text: &str) {}
-
-    fn on_tool_result(&self, _agent_id: &AgentId, event: &ToolResultEvent) {
-        let status = if event.is_error {
-            "failed"
-        } else {
-            "succeeded"
-        };
-        self.notify(format!("tool:{}:{status}", event.tool_name));
-    }
 
     fn on_loop_end(&self, _agent_id: &AgentId, _summary: &LoopEndSummary) {}
 }
