@@ -575,6 +575,7 @@ fn test_router_with_options(
     create_mcp_router(
         ResolvedMcpServerConfig {
             idle_timeout_secs: 3_600,
+            session_keepalive_secs: 3_600,
             reaper_interval_secs: 3_600,
             allowed_origins: Vec::new(),
             chatbot_token: "chat-token".to_string(),
@@ -837,6 +838,26 @@ fn access_log_preview_helpers_truncate_and_escape() {
     assert_eq!(super::truncate_utf8("中文abc".as_bytes(), 64), "中文abc");
     // 换行转义保证单行日志
     assert_eq!(super::escape_body("a\r\nb"), "a\\r\\nb");
+}
+
+#[test]
+fn access_log_has_session_label_formats_header_value() {
+    use axum::http::HeaderValue;
+
+    assert_eq!(super::has_session_label(None), "false");
+    assert_eq!(
+        super::has_session_label(Some(&HeaderValue::from_static(""))),
+        "true(mcp-session-id:{empty})"
+    );
+    assert_eq!(
+        super::has_session_label(Some(&HeaderValue::from_static("mcp_chat_42"))),
+        "true(mcp-session-id:mcp_chat_42)"
+    );
+    let obs_text = HeaderValue::from_bytes(&[0xff, 0xff]).expect("obs-text header value");
+    assert_eq!(
+        super::has_session_label(Some(&obs_text)),
+        "true(mcp-session-id:\u{fffd}\u{fffd})"
+    );
 }
 
 /// 回环代理：把 auto-initialize 拨号转发给真实 listener，并记录拨号次数

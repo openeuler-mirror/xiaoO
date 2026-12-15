@@ -490,45 +490,21 @@ fn http_config_defaults_to_no_rate_limit() {
 fn resolves_enabled_mcp_server_and_creates_empty_workspace() {
     let temp = TempDir::new().expect("tempdir");
     let workspace = temp.path().join("chatbot-empty");
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let chat_env = format!("XIAOO_TEST_MCP_CHAT_{suffix}");
-    let agent_env = format!("XIAOO_TEST_MCP_AGENT_{suffix}");
-    std::env::set_var(&chat_env, "chat-token");
-    std::env::set_var(&agent_env, "agent-token");
-    let content = format!(
-        r#"
-                [llm]
-                provider = "openrouter"
-                model = "z-ai/glm-5"
+    let resolved = resolve_mcp_with_extras(
+        &workspace,
+        "allowed_origins = [\"https://example.com\"]",
+        r#"agent_role = "xuanyuan"
 
-                [agent.xuanyuan]
-                description = "Operations controller"
-                prompt = "Delegate diagnostics to the configured subagents."
-
-                [mcp_server]
-                enabled = true
-                allowed_origins = ["https://example.com"]
-
-                [mcp_server.chatbot]
-                bearer_token_env = "{chat_env}"
-                workspace = "{}"
-
-                [mcp_server.agent]
-                bearer_token_env = "{agent_env}"
-                agent_role = "xuanyuan"
-            "#,
-        workspace.display()
-    );
-    let daemon = daemon_from_toml(&content);
-
-    let resolved = daemon
-        .resolve_mcp_server_config()
-        .expect("MCP config should validate")
-        .expect("MCP should be enabled");
-    std::env::remove_var(&chat_env);
-    std::env::remove_var(&agent_env);
+        [agent.xuanyuan]
+        description = "Operations controller"
+        prompt = "Delegate diagnostics to the configured subagents."
+        "#,
+    )
+    .expect("MCP config should validate")
+    .expect("MCP should be enabled");
 
     assert_eq!(resolved.idle_timeout_secs, 600);
+    assert_eq!(resolved.session_keepalive_secs, 600);
     assert_eq!(resolved.reaper_interval_secs, 30);
     assert_eq!(resolved.chatbot_token, "chat-token");
     assert_eq!(resolved.agent_token, "agent-token");
@@ -538,6 +514,92 @@ fn resolves_enabled_mcp_server_and_creates_empty_workspace() {
         resolved.chatbot_workspace,
         workspace.canonicalize().expect("canonical workspace")
     );
+}
+
+/// 构建启用的 mcp_server 配置并 resolve；env 在返回前清理。
+/// `mcp_fields` 注入 `[mcp_server]` 段，`tail` 追加在 `[mcp_server.agent]` 段内
+/// （可含后续 TOML 段）。`workspace` 由调用方持有且须保持为空。
+fn resolve_mcp_with_extras(
+    workspace: &std::path::Path,
+    mcp_fields: &str,
+    tail: &str,
+) -> anyhow::Result<Option<super::ResolvedMcpServerConfig>> {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let chat_env = format!("XIAOO_TEST_MCP_CHAT_KA_{suffix}");
+    let agent_env = format!("XIAOO_TEST_MCP_AGENT_KA_{suffix}");
+    std::env::set_var(&chat_env, "chat-token");
+    std::env::set_var(&agent_env, "agent-token");
+    let content = format!(
+        r#"
+        [llm]
+        provider = "openrouter"
+        model = "z-ai/glm-5"
+
+        [mcp_server]
+        enabled = true
+        {mcp_fields}
+
+        [mcp_server.chatbot]
+        bearer_token_env = "{chat_env}"
+        workspace = "{workspace}"
+
+        [mcp_server.agent]
+        bearer_token_env = "{agent_env}"
+        {tail}
+        "#,
+        workspace = workspace.display()
+    );
+    let daemon = daemon_from_toml(&content);
+    let result = daemon.resolve_mcp_server_config();
+    std::env::remove_var(&chat_env);
+    std::env::remove_var(&agent_env);
+    result
+}
+
+#[test]
+fn resolves_mcp_session_keepalive_effective_values() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = temp.path().join("chatbot-empty");
+    for (fields, expected_idle, expected_keepalive) in [
+        ("idle_timeout_secs = 300", 300, 600),
+        ("idle_timeout_secs = 3600", 3600, 3600),
+        ("idle_timeout_secs = 0", 0, 0),
+        ("session_keepalive_secs = 0", 600, 0),
+        ("session_keepalive_secs = 300", 600, 600),
+        ("session_keepalive_secs = 1209600", 600, 1209600),
+    ] {
+        let resolved = resolve_mcp_with_extras(&workspace, fields, "")
+            .unwrap_or_else(|error| panic!("fields `{fields}` should validate: {error:#}"))
+            .expect("MCP should be enabled");
+        assert_eq!(
+            (resolved.idle_timeout_secs, resolved.session_keepalive_secs),
+            (expected_idle, expected_keepalive),
+            "unexpected effective values for fields `{fields}`"
+        );
+    }
+}
+
+#[test]
+fn rejects_mcp_session_timeouts_out_of_range() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = temp.path().join("chatbot-empty");
+    for (fields, expected) in [
+        (
+            "idle_timeout_secs = 299",
+            "mcp_server.idle_timeout_secs must be 0 or at least 300",
+        ),
+        (
+            "session_keepalive_secs = 299",
+            "mcp_server.session_keepalive_secs must be 0 or at least 300",
+        ),
+    ] {
+        let error = resolve_mcp_with_extras(&workspace, fields, "")
+            .expect_err("out-of-range value must be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "fields `{fields}` gave unexpected error: {error}"
+        );
+    }
 }
 
 #[test]

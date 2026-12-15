@@ -269,7 +269,11 @@ endpoints on the same host and port as the runtime API:
 ```toml
 [mcp_server]
 enabled = true
+# Application-layer idle runtime timeout (0 = never reap, WARN).
 idle_timeout_secs = 600
+# MCP protocol session idle timeout (0 = never expire, WARN).
+# Effective value is max(session_keepalive_secs, idle_timeout_secs).
+session_keepalive_secs = 600
 reaper_interval_secs = 30
 # Browser requests carrying Origin are rejected when this is empty.
 allowed_origins = []
@@ -360,12 +364,39 @@ calls may omit it; if supplied again, its canonical path must match the original
 binding. Unknown IDs, IDs from the other endpoint, and workspace conflicts are
 tool errors rather than implicit new sessions.
 
-After `idle_timeout_secs` with no active or queued turn, the daemon releases
-the local runtime and keeps the in-memory conversation record. A later call
-with the same ID rebuilds the local backend and continues the context. The
-record is process-local: restarting the daemon loses MCP application sessions.
-MCP transport-session `DELETE` closes only the protocol connection and does
-not delete the xiaoO application session.
+MCP sessions have two independent idle lifecycles:
+
+- **Protocol session** (`session_keepalive_secs`, default 600, minimum
+  300 or 0, no upper limit): the transport-layer session behind your
+  `mcp-session-id`. When no message reaches it for that long, the daemon
+  expires it and later requests with the old ID return 404 — per the
+  Streamable HTTP spec, clients should re-initialize (opencode does this
+  transparently). Any message resets the timer, including `agent_status`
+  polls and server-sent progress notifications.
+- **Application session** (`idle_timeout_secs`, default 600, minimum 300
+  or 0): the local runtime behind an xiaoO application session. After
+  `idle_timeout_secs` with no active or queued turn, the daemon releases
+  the local runtime and keeps the in-memory conversation record. A later
+  call with the same ID rebuilds the local backend and continues the
+  context. The record is process-local: restarting the daemon loses MCP
+  application sessions.
+
+The effective protocol keep-alive is
+`max(session_keepalive_secs, idle_timeout_secs)`, so the protocol session
+never expires before the runtime it serves (the daemon logs an INFO when
+it raises the value). The 300-second floor on both knobs protects
+in-flight requests whose LLM stays silent longer than the timeout.
+
+Both knobs accept `0` as an explicit "no timeout" sentinel for unattended
+long-lived integrations: `session_keepalive_secs = 0` means protocol
+sessions never expire (no 404 path at all), `idle_timeout_secs = 0` means
+idle local runtimes are never released. When `idle_timeout_secs = 0` and
+the keep-alive is finite, the effective keep-alive is also raised to
+no-expiry. Zero values trade unbounded resource growth (orphaned protocol
+sessions from silently dropped connections, resident idle backends) for
+convenience, and neither record survives a daemon restart; the daemon
+warns at startup. MCP transport-session `DELETE` closes only the protocol
+connection and does not delete the xiaoO application session.
 
 The agent token grants the effective permissions of the Unix account running
 the daemon. With unrestricted local isolation, full-agent tools can access

@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 
+use crate::daemon_config::{MCP_REAPER_INTERVAL_DEFAULT_SECS, MCP_TIMEOUT_DEFAULT_SECS};
+
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 pub fn config_schema() -> Value {
@@ -127,8 +129,9 @@ pub fn config_schema() -> Value {
             ]),
             section("mcp_server", "MCP Server", "object", &[
                 field_default("enabled", "boolean", false, json!(false)),
-                field_default("idle_timeout_secs", "integer", false, json!(600)),
-                field_default("reaper_interval_secs", "integer", false, json!(30)),
+                field_default("idle_timeout_secs", "integer", false, json!(MCP_TIMEOUT_DEFAULT_SECS)),
+                field_default("session_keepalive_secs", "integer", false, json!(MCP_TIMEOUT_DEFAULT_SECS)),
+                field_default("reaper_interval_secs", "integer", false, json!(MCP_REAPER_INTERVAL_DEFAULT_SECS)),
                 field("allowed_origins", "string_array", false),
             ]),
             section("mcp_server.chatbot", "MCP Chatbot", "object", &[

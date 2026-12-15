@@ -10,7 +10,8 @@ use axum::{
 };
 use futures_util::stream::Stream;
 use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    session::local::{LocalSessionManager, SessionConfig},
+    StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -770,11 +771,23 @@ pub fn create_mcp_router(
         agent_operations,
     };
 
+    let mut session_config = SessionConfig::default();
+    session_config.keep_alive = match config.session_keepalive_secs {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
+    };
+    // chatbot / agent 各持独立 session map（跨面隔离 404），仅共享此配置。
+    let new_session_manager = || {
+        let mut manager = LocalSessionManager::default();
+        manager.session_config = session_config.clone();
+        Arc::new(manager)
+    };
+
     let chatbot_state = state.clone();
     let chatbot_service: StreamableHttpService<ChatbotMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
             move || Ok(ChatbotMcpServer::new(chatbot_state.clone())),
-            Default::default(),
+            new_session_manager(),
             StreamableHttpServerConfig::default()
                 .disable_allowed_hosts()
                 .with_sse_keep_alive(None),
@@ -783,7 +796,7 @@ pub fn create_mcp_router(
     let agent_service: StreamableHttpService<AgentMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
             move || Ok(AgentMcpServer::new(agent_state.clone())),
-            Default::default(),
+            new_session_manager(),
             StreamableHttpServerConfig::default()
                 .disable_allowed_hosts()
                 .with_sse_keep_alive(None),
@@ -881,6 +894,10 @@ fn spawn_idle_reaper(
                     expired_operations,
                     "removed expired completed MCP agent operations"
                 );
+            }
+            // idle=0 永不回收；操作记录回收须继续，故检查置于其后。
+            if idle_timeout_secs == 0 {
+                continue;
             }
             let now_ms = current_time_ms();
             let idle_before_ms = now_ms.saturating_sub(idle_timeout_secs.saturating_mul(1_000));
@@ -1648,6 +1665,7 @@ async fn auto_initialize_mcp(
 
 const ACCESS_LOG_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const ACCESS_LOG_PREVIEW_LEN: usize = 2048;
+const HAS_SESSION_ID_PREVIEW_LEN: usize = 64;
 
 // 截取 UTF-8 字符串到指定字节长度（不切断多字节字符）
 fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
@@ -1668,13 +1686,27 @@ fn escape_body(s: &str) -> String {
     s.replace('\r', "\\r").replace('\n', "\\n")
 }
 
+fn has_session_label(header: Option<&HeaderValue>) -> String {
+    match header {
+        Some(value) => {
+            let text = truncate_utf8(value.as_bytes(), HAS_SESSION_ID_PREVIEW_LEN);
+            if text.is_empty() {
+                "true(mcp-session-id:{empty})".to_owned()
+            } else {
+                format!("true(mcp-session-id:{text})")
+            }
+        }
+        None => "false".to_owned(),
+    }
+}
+
 /// 一条 access log 的全部字段。响应体是流式转发的，日志要等流结束才能
 /// 输出，字段先挂起在 tee 流上。
 struct AccessLogPending {
     method: Method,
     path: String,
     jsonrpc_method: Option<String>,
-    has_session: bool,
+    has_session: String,
     status: StatusCode,
     start: Instant,
     req_body_log: String,
@@ -1701,7 +1733,7 @@ impl AccessLogTee {
             method = %pending.method,
             path = %pending.path,
             jsonrpc_method = ?pending.jsonrpc_method,
-            has_session = pending.has_session,
+            has_session = %pending.has_session,
             status = %pending.status,
             ?elapsed,
             req_body = %pending.req_body_log,
@@ -1780,7 +1812,7 @@ async fn access_log_mcp(request: Request, next: Next) -> Response {
                 .expect("valid response");
         }
     };
-    let has_session = parts.headers.get("mcp-session-id").is_some();
+    let has_session = has_session_label(parts.headers.get("mcp-session-id"));
 
     let request = Request::from_parts(parts, body);
     let response = next.run(request).await;

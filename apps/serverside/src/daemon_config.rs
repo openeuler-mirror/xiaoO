@@ -413,6 +413,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
     #[serde(default)]
+    pub session_keepalive_secs: Option<u64>,
+    #[serde(default)]
     pub reaper_interval_secs: Option<u64>,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
@@ -445,6 +447,7 @@ pub struct McpAgentConfig {
 #[derive(Debug, Clone)]
 pub struct ResolvedMcpServerConfig {
     pub idle_timeout_secs: u64,
+    pub session_keepalive_secs: u64,
     pub reaper_interval_secs: u64,
     pub allowed_origins: Vec<String>,
     pub chatbot_token: String,
@@ -799,17 +802,45 @@ impl DaemonConfig {
             .into_iter()
             .collect();
 
-        let idle_timeout_secs = config.idle_timeout_secs.unwrap_or(600);
+        let idle_timeout_secs = mcp_timeout_secs(config.idle_timeout_secs, "idle_timeout_secs")?;
         if idle_timeout_secs == 0 {
-            bail!("mcp_server.idle_timeout_secs must be greater than zero");
+            tracing::warn!(
+                "mcp_server.idle_timeout_secs = 0 disables idle runtime reaping; idle \
+                 sessions hold local backends indefinitely (unbounded growth); records \
+                 are still lost on daemon restart"
+            );
         }
-        let reaper_interval_secs = config.reaper_interval_secs.unwrap_or(30);
+        let (session_keepalive_secs, keepalive_nominal) =
+            resolve_mcp_session_keepalive(config.session_keepalive_secs, idle_timeout_secs)?;
+        if config.session_keepalive_secs == Some(0) {
+            tracing::warn!(
+                "mcp_server.session_keepalive_secs = 0 disables protocol session expiry; \
+                 sessions orphaned by silently dropped connections are never reclaimed \
+                 (rmcp upstream discourages this behind proxies)"
+            );
+        } else if idle_timeout_secs == 0 {
+            tracing::warn!(
+                nominal = keepalive_nominal,
+                "mcp_server.session_keepalive_secs raised to no-expiry because \
+                 idle_timeout_secs = 0; protocol sessions now never expire"
+            );
+        } else if idle_timeout_secs > keepalive_nominal {
+            tracing::info!(
+                from = keepalive_nominal,
+                to = idle_timeout_secs,
+                "mcp_server.session_keepalive_secs raised to cover idle_timeout_secs"
+            );
+        }
+        let reaper_interval_secs = config
+            .reaper_interval_secs
+            .unwrap_or(MCP_REAPER_INTERVAL_DEFAULT_SECS);
         if reaper_interval_secs == 0 {
             bail!("mcp_server.reaper_interval_secs must be greater than zero");
         }
 
         Ok(Some(ResolvedMcpServerConfig {
             idle_timeout_secs,
+            session_keepalive_secs,
             reaper_interval_secs,
             allowed_origins,
             chatbot_token,
@@ -1125,6 +1156,34 @@ impl DaemonConfig {
 
         Ok(jobs)
     }
+}
+
+pub(crate) const MCP_TIMEOUT_DEFAULT_SECS: u64 = 600;
+pub(crate) const MCP_TIMEOUT_FLOOR_SECS: u64 = 300;
+pub(crate) const MCP_REAPER_INTERVAL_DEFAULT_SECS: u64 = 30;
+
+pub(crate) fn mcp_timeout_secs(raw: Option<u64>, field: &str) -> Result<u64> {
+    match raw {
+        None => Ok(MCP_TIMEOUT_DEFAULT_SECS),
+        Some(0) => Ok(0),
+        Some(secs) if (1..MCP_TIMEOUT_FLOOR_SECS).contains(&secs) => {
+            bail!("mcp_server.{field} must be 0 or at least {MCP_TIMEOUT_FLOOR_SECS}")
+        }
+        Some(secs) => Ok(secs),
+    }
+}
+
+/// 返回 `(生效值, 原始值)`：任一为 0 表示永不过期，否则生效值为
+/// `max(原始值, idle_timeout_secs)`，保证协议 session 不先于 runtime 过期。
+pub(crate) fn resolve_mcp_session_keepalive(
+    raw_keepalive: Option<u64>,
+    idle_timeout_secs: u64,
+) -> Result<(u64, u64)> {
+    let nominal = mcp_timeout_secs(raw_keepalive, "session_keepalive_secs")?;
+    if nominal == 0 || idle_timeout_secs == 0 {
+        return Ok((0, nominal));
+    }
+    Ok((nominal.max(idle_timeout_secs), nominal))
 }
 
 fn validate_agents(app: &AppConfig) -> Result<()> {
