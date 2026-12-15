@@ -33,6 +33,10 @@ pub mod trace_support {
 /// 各写入方不得复制打开/落盘逻辑。
 pub use agent_types::common::error_log::{append_error_log_block, error_log_path};
 
+/// 内置工具执行超时上限的门面转发:权威实现在 tool,取消兜底宽限等推导一律经此读取,
+/// 不得在应用侧写死常量。该值是**下界**,调用方必须自行 clamp 到硬上限。
+pub use tool::max_uninterruptible_tool_timeout_ms;
+
 #[cfg(feature = "test-support")]
 #[path = "../../../tests/unit/shared/testing.rs"]
 pub mod testing;

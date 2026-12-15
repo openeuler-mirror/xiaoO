@@ -32,6 +32,16 @@ pub use file_edit::FILE_EDIT_TOOL_NAME;
 pub use file_write::FILE_WRITE_TOOL_NAME;
 pub use skill::{SKILL_NAME_INPUT_KEY, SKILL_TOOL_NAME};
 
+/// 单个不可中断内置工具调用的最坏耗时上限（毫秒）：`bash` / `grep` / `webfetch` 可被各自的
+/// `*_MAX_TIMEOUT_MS` 抬高，`websearch` 固定为 `DEFAULT_TIMEOUT_MS`。**这是下界**（串行批次
+/// 求和、`lsp` / plugin 无上限），调用方必须自行 clamp 到硬上限。
+pub fn max_uninterruptible_tool_timeout_ms() -> u64 {
+    bash::max_timeout_ms()
+        .max(grep::max_timeout_ms())
+        .max(webfetch::max_timeout_ms())
+        .max(websearch::DEFAULT_TIMEOUT_MS)
+}
+
 /// Input key carrying the target file path in the `file_write` / `file_edit`
 /// schemas (same field for both tools). Anchored once here——the two specs'
 /// JSON schemas, the typed inputs, and the agent loop's write-pivot
