@@ -816,10 +816,13 @@ async fn run_daemon(options: DaemonRunOptions) -> Result<()> {
                 .flush()
                 .context("failed to flush daemon ready message")?;
         }
-        let serve_result = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .context("axum server exited unexpectedly");
+        let serve_result = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("axum server exited unexpectedly");
 
         // Stop the reaper before tearing down backends so a sweep that raced
         // the shutdown signal cannot force-close sessions mid-teardown.
