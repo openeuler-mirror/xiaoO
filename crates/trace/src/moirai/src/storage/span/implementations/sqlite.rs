@@ -45,6 +45,21 @@ pub struct SqliteStorage {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Escape `LIKE` metacharacters in a caller-supplied prefix so `_`, `%` and
+/// the escape character itself match literally. Without this, a trace/span
+/// lookup such as `01H_0000` silently resolves to an unrelated id whose
+/// fourth character happens to satisfy the wildcard.
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len());
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraceSegment {
     trace_id: String,
@@ -1057,10 +1072,10 @@ impl SpanStorage for SqliteStorage {
                 .map_err(|e| MoiraiError::Storage(e.to_string()))?;
 
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT trace_id FROM spans WHERE trace_id LIKE ?1 ORDER BY trace_id LIMIT 10",
+                "SELECT DISTINCT trace_id FROM spans WHERE trace_id LIKE ?1 ESCAPE '\\' ORDER BY trace_id LIMIT 10",
             )?;
 
-            let pattern = format!("{}%", prefix);
+            let pattern = format!("{}%", escape_like_prefix(&prefix));
             let rows: Vec<String> = stmt
                 .query_map(rusqlite::params![pattern], |row| row.get(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1091,10 +1106,10 @@ impl SpanStorage for SqliteStorage {
                 .lock()
                 .map_err(|e| MoiraiError::Storage(e.to_string()))?;
 
-            let pattern = format!("{}%", prefix);
+            let pattern = format!("{}%", escape_like_prefix(&prefix));
 
             let total_matches: usize = conn.query_row(
-                "SELECT COUNT(*) FROM spans WHERE span_id LIKE ?1",
+                "SELECT COUNT(*) FROM spans WHERE span_id LIKE ?1 ESCAPE '\\'",
                 rusqlite::params![&pattern],
                 |row| row.get(0),
             )?;
@@ -1104,7 +1119,7 @@ impl SpanStorage for SqliteStorage {
             }
 
             let mut stmt = conn.prepare(
-                "SELECT span_id FROM spans WHERE span_id LIKE ?1 ORDER BY span_id LIMIT ?2",
+                "SELECT span_id FROM spans WHERE span_id LIKE ?1 ESCAPE '\\' ORDER BY span_id LIMIT ?2",
             )?;
 
             let matches: Vec<String> = stmt
