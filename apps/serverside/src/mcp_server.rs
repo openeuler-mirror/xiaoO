@@ -2,8 +2,8 @@ use crate::daemon_config::ResolvedMcpServerConfig;
 use crate::httpserver::rate_limit::RateLimitConfig;
 use axum::{
     body::{to_bytes, Body, BodyDataStream, Bytes},
-    extract::{Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{header, Extensions, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
     Router,
@@ -24,6 +24,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{
@@ -1700,11 +1701,21 @@ fn has_session_label(header: Option<&HeaderValue>) -> String {
     }
 }
 
+const UNKNOWN_CLIENT_IP: &str = "unknown";
+
+fn client_ip_label(extensions: &Extensions) -> String {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .unwrap_or_else(|| UNKNOWN_CLIENT_IP.to_owned())
+}
+
 /// 一条 access log 的全部字段。响应体是流式转发的，日志要等流结束才能
 /// 输出，字段先挂起在 tee 流上。
 struct AccessLogPending {
     method: Method,
     path: String,
+    client_ip: String,
     jsonrpc_method: Option<String>,
     has_session: String,
     status: StatusCode,
@@ -1732,6 +1743,7 @@ impl AccessLogTee {
         tracing::info!(
             method = %pending.method,
             path = %pending.path,
+            client_ip = %pending.client_ip,
             jsonrpc_method = ?pending.jsonrpc_method,
             has_session = %pending.has_session,
             status = %pending.status,
@@ -1813,6 +1825,7 @@ async fn access_log_mcp(request: Request, next: Next) -> Response {
         }
     };
     let has_session = has_session_label(parts.headers.get("mcp-session-id"));
+    let client_ip = client_ip_label(&parts.extensions);
 
     let request = Request::from_parts(parts, body);
     let response = next.run(request).await;
@@ -1824,6 +1837,7 @@ async fn access_log_mcp(request: Request, next: Next) -> Response {
         pending: Some(AccessLogPending {
             method,
             path,
+            client_ip,
             jsonrpc_method,
             has_session,
             status: resp_parts.status,
