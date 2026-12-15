@@ -510,3 +510,32 @@ fn cancelled_pool_queued_write_does_not_open_a_file() {
         "a cancelled queued operation must not open its target"
     );
 }
+
+/// A symlink under the writable root must not let `create_dir_all` build a
+/// path outside it when the intermediate components do not exist yet.
+#[cfg(unix)]
+#[test]
+fn create_dir_all_through_symlink_escape_is_denied() {
+    let root = test_root();
+    let workspace = root.join("workspace");
+    let temp = workspace.join("tmp");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(temp.as_path()).unwrap();
+    let link = temp.join("link");
+    std::os::unix::fs::symlink(outside.as_path(), link.as_path()).unwrap();
+    let fs = filesystem(root.as_path());
+
+    let escaped = link.join("deep").join("dir");
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.create_dir_all(&BackendPath::from_raw(escaped.display().to_string())));
+
+    let outside_created = outside.join("deep").exists();
+    let _ = std::fs::remove_dir_all(root.as_path());
+    assert!(
+        matches!(result, Err(OperationError::SandboxPolicyDenied { .. })),
+        "expected sandbox denial, got {result:?} (outside created: {outside_created})"
+    );
+    assert!(!outside_created, "create_dir_all escaped the writable root");
+}

@@ -772,17 +772,42 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
 
 fn normalize_for_write(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
-    if let Ok(canonical) = std::fs::canonicalize(normalized.as_path()) {
-        return normalize_absolute_host_path(canonical.as_path());
-    }
-    if let Some(parent) = normalized.parent() {
-        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-            if let Some(name) = normalized.file_name() {
-                return normalize_absolute_host_path(canonical_parent.join(name).as_path());
+    // Resolve the deepest existing ancestor instead of only the direct parent:
+    // when the tail does not exist yet, a symlinked ancestor followed by
+    // not-yet-existing components would otherwise be judged on its lexical
+    // prefix and `create_dir_all` could build the tail outside every writable
+    // root.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canonical) => {
+                let mut resolved = normalize_absolute_host_path(canonical.as_path())?;
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            // Only a missing component means "keep walking up". Any other
+            // canonicalize failure (permission, symlink loop, ...) must not
+            // degrade the path to a lexical check, otherwise an unresolved
+            // ancestor could silently escape the writable roots.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(OperationError::InvalidPath {
+                    message: format!("cannot resolve path {}: {error}", existing.display()),
+                });
             }
         }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Ok(normalized);
+        };
+        if parent == existing {
+            return Ok(normalized);
+        }
+        tail.push(name);
+        existing = parent;
     }
-    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
