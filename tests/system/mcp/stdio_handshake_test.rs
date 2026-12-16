@@ -37,6 +37,46 @@ fn mock_server_config(script_path: PathBuf) -> McpServerConfig {
     }
 }
 
+async fn progress_client() -> mcp::McpClient {
+    let mut config = mock_server_config(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/system/mcp/fixtures/mock_server_test.py"),
+    );
+    config.env.insert("REPORT_PROGRESS".into(), "1".into());
+    config.timeout_ms = 1000;
+    let client = mcp::McpClient::connect(&config).await.unwrap();
+    client.initialize().await.unwrap();
+    client
+}
+
+#[tokio::test]
+async fn stdio_routes_progress_to_the_matching_call() {
+    let client = progress_client().await;
+    let client = &client;
+    let run = |lines: usize| async move {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let args = serde_json::json!({"message": "x\n".repeat(lines)});
+        client
+            .call_tool_with_progress("echo", args, None, &|frame| {
+                assert_eq!(frame.lines().count(), lines);
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .await
+            .unwrap();
+        assert_eq!(count.into_inner(), 3);
+    };
+    tokio::join!(run(1), run(2));
+}
+
+#[tokio::test]
+async fn progress_renews_the_request_timeout() {
+    let client = progress_client().await;
+    client
+        .call_tool("echo", serde_json::json!({"delay": 0.5}))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn stdio_initialize_list_and_call() {
     if !python_available() {

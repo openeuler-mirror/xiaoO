@@ -683,6 +683,18 @@ async fn handle_request(
             };
             (StatusCode::OK, [("content-type", content_type)], events).into_response()
         }
+        "tools/call" if request["params"]["name"] == "download" => {
+            let token = &request["params"]["_meta"]["progressToken"];
+            let mut events = String::new();
+            for (id, message) in [(json!(-1), "other"), (token.clone(), "one\ntwo")] {
+                let event = json!({"jsonrpc":"2.0", "method":"notifications/progress",
+                    "params":{"progressToken":id, "progress":1, "message":message}});
+                events.push_str(&format!("data: {event}\n\n"));
+            }
+            let result = json!({"jsonrpc":"2.0", "id":request["id"], "result":{"content":[]}});
+            events.push_str(&format!("data: {result}\n\n"));
+            ([("content-type", "text/event-stream")], events).into_response()
+        }
         "tools/call" => Json(json!({
             "jsonrpc": "2.0",
             "id": request["id"],
@@ -788,6 +800,23 @@ async fn initialize_captures_session_and_subsequent_calls_send_streamable_header
     let tool_result = client.call_tool("structured", json!({})).await.unwrap();
     assert_eq!(tool_result.structured_content, Some(json!({"answer": 42})));
     assert_eq!(tool_result.flatten_text(), r#"{"answer":42}"#);
+}
+
+#[tokio::test]
+async fn forwards_only_matching_sse_progress() {
+    let _environment = test_env().await;
+    let server = FixtureServer::start(ListResponse::Correct).await;
+    let client = McpClient::connect(&server.config()).await.unwrap();
+    client.initialize().await.unwrap();
+    let count = AtomicUsize::new(0);
+    client
+        .call_tool_with_progress("download", json!({}), None, &|frame| {
+            assert_eq!(frame.lines().count(), 2);
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+    assert_eq!(count.into_inner(), 1);
 }
 
 #[tokio::test]

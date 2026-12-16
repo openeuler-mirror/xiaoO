@@ -69,20 +69,19 @@ pub trait McpTransport: Send + Sync {
         params: Option<Value>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, McpError> {
-        let Some(cancel) = cancel else {
-            return self.send_request(id, method, params).await;
-        };
-        if cancel.is_cancelled() {
-            return Err(McpError::Cancelled);
-        }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                self.send_cancelled_notification(id).await;
-                Err(McpError::Cancelled)
-            }
-            result = self.send_request(id, method, params) => result,
-        }
+        cancellable(self, id, cancel, self.send_request(id, method, params)).await
+    }
+
+    /// Send a tools/call whose progress token is its numeric request id.
+    async fn send_request_with_progress(
+        &self,
+        id: u64,
+        params: Value,
+        cancel: Option<&CancellationToken>,
+        _progress: &(dyn for<'m> Fn(&'m str) + Sync),
+    ) -> Result<Value, McpError> {
+        self.send_request_cancellable(id, "tools/call", Some(params), cancel)
+            .await
     }
 
     /// Best-effort `notifications/cancelled` for an in-flight request.
@@ -123,6 +122,41 @@ pub trait McpTransport: Send + Sync {
     /// session before the process exits.
     async fn close(&self) -> Result<(), McpError> {
         Ok(())
+    }
+}
+
+type Progress<'a> = Option<&'a (dyn Fn(&str) + Sync)>;
+
+fn parse_progress(notification: &crate::types::JsonRpcNotification) -> Option<(u64, Option<&str>)> {
+    let params = notification.params.as_ref()?;
+    if notification.method != "notifications/progress" || !params["progress"].is_number() {
+        return None;
+    }
+    Some((
+        params["progressToken"].as_u64()?,
+        params["message"].as_str(),
+    ))
+}
+
+async fn cancellable(
+    transport: &(impl McpTransport + ?Sized),
+    id: u64,
+    cancel: Option<&CancellationToken>,
+    request: impl std::future::Future<Output = Result<Value, McpError>>,
+) -> Result<Value, McpError> {
+    let Some(cancel) = cancel else {
+        return request.await;
+    };
+    if cancel.is_cancelled() {
+        return Err(McpError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            transport.send_cancelled_notification(id).await;
+            Err(McpError::Cancelled)
+        }
+        result = request => result,
     }
 }
 

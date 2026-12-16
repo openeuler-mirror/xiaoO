@@ -464,6 +464,7 @@ impl StreamableHttpTransport {
         sent: SentResponse,
         id: u64,
         deadline: Instant,
+        progress: super::Progress<'_>,
     ) -> Result<ParsedResponse, RequestAttemptError> {
         let SentResponse { response, session } = sent;
         if response.status().is_redirection() {
@@ -502,14 +503,8 @@ impl StreamableHttpTransport {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
         let parsed = if is_sse {
-            timeout(
-                remaining(deadline),
-                self.read_sse_response(response, id, deadline, reconnect_session),
-            )
-            .await
-            .map_err(|_| McpError::Timeout {
-                timeout_ms: self.timeout_ms,
-            })??
+            self.read_sse_response(response, id, deadline, reconnect_session, progress)
+                .await?
         } else {
             timeout(remaining(deadline), response.json::<JsonRpcResponse>())
                 .await
@@ -628,8 +623,9 @@ impl StreamableHttpTransport {
         &self,
         response: Response,
         expected_id: u64,
-        deadline: Instant,
+        mut deadline: Instant,
         reconnect_session: SessionSnapshot,
+        progress: super::Progress<'_>,
     ) -> Result<JsonRpcResponse, RequestAttemptError> {
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
@@ -638,7 +634,12 @@ impl StreamableHttpTransport {
         let mut last_event_id = None;
         let mut retry_delay = std::time::Duration::ZERO;
         loop {
-            while let Some(chunk) = stream.next().await {
+            while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| McpError::Timeout {
+                    timeout_ms: self.timeout_ms,
+                })?
+            {
                 buffer.extend_from_slice(&chunk.map_err(|e| McpError::Http(format_error(&e)))?);
                 normalize_crlf(&mut buffer);
                 loop {
@@ -662,6 +663,16 @@ impl StreamableHttpTransport {
                     if let Some(delay) = event.retry {
                         retry_delay = delay;
                     }
+                    if let (Some(report), Some(notification)) = (progress, event.notification) {
+                        if let Some((token, message)) = super::parse_progress(&notification) {
+                            if token == expected_id {
+                                deadline = overall_deadline(self.timeout_ms);
+                                if let Some(message) = message {
+                                    report(message);
+                                }
+                            }
+                        }
+                    }
                     if let Some(response) = event.response {
                         if response.id.as_u64() == Some(expected_id) {
                             return Ok(response);
@@ -676,7 +687,11 @@ impl StreamableHttpTransport {
             let Some(last_event_id) = last_event_id.as_deref() else {
                 break;
             };
-            tokio::time::sleep(retry_delay).await;
+            tokio::time::timeout_at(deadline, sleep(retry_delay))
+                .await
+                .map_err(|_| McpError::Timeout {
+                    timeout_ms: self.timeout_ms,
+                })?;
             let sent = self
                 .get_sse_with_session(last_event_id, deadline, reconnect_session.clone())
                 .await?;
@@ -723,9 +738,10 @@ impl StreamableHttpTransport {
         body: &JsonRpcRequest,
         id: u64,
         deadline: Instant,
+        progress: super::Progress<'_>,
     ) -> Result<ParsedResponse, RequestAttemptError> {
         let response = self.post(body, deadline).await?;
-        self.response_for_id(response, id, deadline).await
+        self.response_for_id(response, id, deadline, progress).await
     }
 
     async fn request_with_session_once(
@@ -736,7 +752,7 @@ impl StreamableHttpTransport {
         session: SessionSnapshot,
     ) -> Result<ParsedResponse, RequestAttemptError> {
         let response = self.post_with_session(body, deadline, session).await?;
-        self.response_for_id(response, id, deadline).await
+        self.response_for_id(response, id, deadline, None).await
     }
 
     /// An initialize request is safe to retry after a server-provided
@@ -757,7 +773,7 @@ impl StreamableHttpTransport {
                     self.request_with_session_once(body, id, deadline, session.clone())
                         .await
                 }
-                None => self.request_once(body, id, deadline).await,
+                None => self.request_once(body, id, deadline, None).await,
             };
             match attempt {
                 Err(RequestAttemptError::RateLimited {
@@ -780,12 +796,13 @@ impl StreamableHttpTransport {
         id: u64,
         method: &str,
         deadline: Instant,
+        progress: super::Progress<'_>,
     ) -> Result<Value, McpError> {
         let first_attempt = if method == "initialize" {
             self.request_initialize_with_rate_limit_retry(&body, id, deadline, None)
                 .await
         } else {
-            self.request_once(&body, id, deadline).await
+            self.request_once(&body, id, deadline, progress).await
         };
         let parsed = match first_attempt {
             Ok(parsed) => parsed,
@@ -793,7 +810,7 @@ impl StreamableHttpTransport {
                 if method != "initialize" && !(self.direct && method == "tools/call") =>
             {
                 self.recover_session(&session, deadline).await?;
-                self.request_once(&body, id, deadline)
+                self.request_once(&body, id, deadline, progress)
                     .await
                     .map_err(request_attempt_into_mcp)?
             }
@@ -895,13 +912,13 @@ impl StreamableHttpTransport {
     }
 }
 
-#[async_trait]
-impl McpTransport for StreamableHttpTransport {
-    async fn send_request(
+impl StreamableHttpTransport {
+    async fn request(
         &self,
         id: u64,
         method: &str,
         params: Option<Value>,
+        progress: super::Progress<'_>,
     ) -> Result<Value, McpError> {
         let _request = self.begin_request()?;
         let body = JsonRpcRequest {
@@ -911,7 +928,9 @@ impl McpTransport for StreamableHttpTransport {
             params,
         };
         let deadline = overall_deadline(self.timeout_ms);
-        let result = self.send_request_until(body, id, method, deadline).await;
+        let result = self
+            .send_request_until(body, id, method, deadline, progress)
+            .await;
         if matches!(result, Err(McpError::Timeout { .. })) && method != "initialize" {
             let cancellation_deadline =
                 overall_deadline(self.timeout_ms.clamp(1, MAX_CANCELLATION_TIMEOUT_MS));
@@ -919,6 +938,30 @@ impl McpTransport for StreamableHttpTransport {
         }
         result
     }
+}
+
+#[async_trait]
+impl McpTransport for StreamableHttpTransport {
+    async fn send_request(
+        &self,
+        id: u64,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, McpError> {
+        self.request(id, method, params, None).await
+    }
+
+    async fn send_request_with_progress(
+        &self,
+        id: u64,
+        params: Value,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        progress: &(dyn for<'m> Fn(&'m str) + Sync),
+    ) -> Result<Value, McpError> {
+        let request = self.request(id, "tools/call", Some(params), Some(progress));
+        super::cancellable(self, id, cancel, request).await
+    }
+
     async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let _request = self.begin_request()?;
         self.send_notification_until(method, params, overall_deadline(self.timeout_ms))
@@ -1026,6 +1069,7 @@ struct SseEvent {
     id: Option<SseEventId>,
     retry: Option<std::time::Duration>,
     response: Option<JsonRpcResponse>,
+    notification: Option<JsonRpcNotification>,
 }
 
 enum SseEventId {
@@ -1063,14 +1107,21 @@ fn parse_sse_event(raw_event: &str) -> Result<SseEvent, McpError> {
             id,
             retry,
             response: None,
+            notification: None,
         });
     }
     let message: Value = serde_json::from_str(&data)
         .map_err(|e| McpError::Protocol(format!("parse SSE JSON-RPC message: {e}")))?;
     let has_method = message.get("method").is_some();
     let has_response = message.get("result").is_some() || message.get("error").is_some();
+    let mut notification = None;
     let response = match (has_method, has_response) {
-        (true, false) => None,
+        (true, false) => {
+            if message.get("id").is_none() {
+                notification = serde_json::from_value(message).ok();
+            }
+            None
+        }
         (false, true) => Some(
             serde_json::from_value(message)
                 .map_err(|e| McpError::Protocol(format!("parse SSE JSON-RPC response: {e}")))?,
@@ -1084,6 +1135,7 @@ fn parse_sse_event(raw_event: &str) -> Result<SseEvent, McpError> {
     Ok(SseEvent {
         id,
         retry,
+        notification,
         response,
     })
 }

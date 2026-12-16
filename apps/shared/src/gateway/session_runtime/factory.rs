@@ -276,6 +276,12 @@ impl SharedToolEventSink {
 }
 
 impl ToolEventSink for SharedToolEventSink {
+    fn progress(&self, call_id: &str, message: &str) {
+        if let Some(inner) = &self.inner {
+            inner.scoped_progress(&self.agent_id, call_id, message);
+        }
+    }
+
     fn emit(&self, event: ToolLifecycleEvent) {
         if let Some(inner) = &self.inner {
             inner.emit(event.scoped(self.agent_id.clone()));

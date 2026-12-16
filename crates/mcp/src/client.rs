@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +26,7 @@ pub struct McpClient {
     transport: Arc<dyn McpTransport>,
     server_name: String,
     next_id: AtomicU64,
+    progress_enabled: AtomicBool,
 }
 
 impl McpClient {
@@ -76,6 +77,7 @@ impl McpClient {
             transport,
             server_name: config.name.clone(),
             next_id: AtomicU64::new(1),
+            progress_enabled: AtomicBool::new(false),
         }
     }
 
@@ -114,6 +116,11 @@ impl McpClient {
         self.transport
             .send_notification("notifications/initialized", None)
             .await?;
+        self.progress_enabled.store(
+            init.protocol_version == "2025-11-25"
+                && self.transport.initialize_protocol_version() == "2025-11-25",
+            Ordering::Relaxed,
+        );
         Ok(init)
     }
 
@@ -166,16 +173,36 @@ impl McpClient {
         arguments: Value,
         cancel: Option<&CancellationToken>,
     ) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_progress(name, arguments, cancel, &|_| {})
+            .await
+    }
+
+    /// Report complete progress messages while this invocation is pending.
+    pub async fn call_tool_with_progress(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancel: Option<&CancellationToken>,
+        progress: &(dyn Fn(&str) + Sync),
+    ) -> Result<McpCallResult, McpError> {
+        let id = self.next_id();
         let params = CallToolParams {
             name: name.to_string(),
             arguments,
         };
-        let params_value =
+        let mut params =
             serde_json::to_value(&params).map_err(|e| McpError::Protocol(e.to_string()))?;
-        let result = self
-            .transport
-            .send_request_cancellable(self.next_id(), "tools/call", Some(params_value), cancel)
-            .await?;
+        // Request ids are unique within the connection, just like progress tokens.
+        let result = if self.progress_enabled.load(Ordering::Relaxed) {
+            params["_meta"] = serde_json::json!({ "progressToken": id });
+            self.transport
+                .send_request_with_progress(id, params, cancel, progress)
+                .await?
+        } else {
+            self.transport
+                .send_request_cancellable(id, "tools/call", Some(params), cancel)
+                .await?
+        };
         let call: CallToolResult = serde_json::from_value(result)
             .map_err(|e| McpError::Protocol(format!("parse tools/call: {e}")))?;
         Ok(McpCallResult {

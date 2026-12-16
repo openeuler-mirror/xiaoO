@@ -3,7 +3,7 @@ use ratatui::{layout::Rect, text::Line, widgets::ScrollbarState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use xiaoo_api::chat::ReasoningEffort;
+use xiaoo_api::chat::{AgentId, ReasoningEffort};
 use xiaoo_shared::config_identity::ConfigFileIdentity;
 use xiaoo_shared::session_diff::SessionDiffTracker;
 
@@ -430,7 +430,17 @@ impl TranscriptRenderCache {
 }
 
 #[derive(Default)]
+pub struct ToolProgress {
+    pub running: std::collections::HashSet<(AgentId, String)>,
+    pub owner: Option<(AgentId, String)>,
+    pub message: String,
+    pub scroll: usize,
+    pub area: Rect,
+}
+
+#[derive(Default)]
 pub struct RenderState {
+    pub tool_progress: ToolProgress,
     pub messages_area: Option<Rect>,
     /// Scrollbar track area of the sidebar Plan panel (outer x/width, inner
     /// y/height — same convention as `messages_area`). Used for mouse

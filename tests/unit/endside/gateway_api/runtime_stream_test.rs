@@ -82,6 +82,40 @@ fn sample_tool_update(call_id: &str) -> ToolExecutionUpdate {
 }
 
 #[test]
+fn late_progress_cannot_restore_a_cleared_frame() {
+    for end in ["cancel", "failure", "switch", "error"] {
+        let (mut runtime, mut state) = runtime_and_state();
+        let (tx, rx) = mpsc::unbounded_channel();
+        runtime.stream_rx = Some(rx);
+        let tool = |status| SessionTurnUpdate::Tool {
+            agent_id: AgentId("cli-agent".into()),
+            update: ToolExecutionUpdate {
+                status,
+                ..sample_tool_update("a")
+            },
+        };
+        let frame = || SessionTurnUpdate::ToolProgress {
+            agent_id: AgentId("cli-agent".into()),
+            call_id: "a".into(),
+            message: "first\nsecond".into(),
+        };
+        tx.send(tool(ToolExecutionStatus::Running)).unwrap();
+        tx.send(frame()).unwrap();
+        runtime.poll_stream_updates(&mut state);
+        assert_eq!(state.render_state.tool_progress.message.lines().count(), 2);
+        match end {
+            "cancel" => runtime.cancel_streaming(&mut state),
+            "failure" => tx.send(tool(ToolExecutionStatus::Failed)).unwrap(),
+            "switch" => runtime.reset_for_new_session(&mut state),
+            _ => tx.send(SessionTurnUpdate::Err("failed".into())).unwrap(),
+        }
+        let _ = tx.send(frame());
+        runtime.poll_stream_updates(&mut state);
+        assert!(state.render_state.tool_progress.message.is_empty(), "{end}");
+    }
+}
+
+#[test]
 fn todo_write_completed_update_updates_right_panel_plan() {
     let (mut runtime, mut state) = runtime_and_state();
 

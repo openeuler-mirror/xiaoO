@@ -56,6 +56,11 @@ pub enum SessionTurnUpdate {
         agent_id: AgentId,
         delta: String,
     },
+    ToolProgress {
+        agent_id: AgentId,
+        call_id: String,
+        message: String,
+    },
     Tool {
         agent_id: AgentId,
         update: ToolExecutionUpdate,
