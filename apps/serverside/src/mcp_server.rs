@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -37,6 +37,7 @@ use xiaoo_shared::gateway::{
     AppTurnRequest, AppTurnResult, GatewayEntryContext, GatewayEntryKind, SessionControlPlane,
     SessionLifecycleStatus, SessionRecord, SessionService, SessionStore,
 };
+use xiaoo_shared::max_uninterruptible_tool_timeout_ms;
 
 const CHATBOT_INSTANCE_ID: &str = "chatbot";
 const AGENT_INSTANCE_ID: &str = "agent";
@@ -44,6 +45,33 @@ const AGENT_POLL_AFTER_MS: u64 = 30_000;
 const CHATBOT_POLL_AFTER_MS: u64 = 5_000;
 const COMPLETED_OPERATIONS_PER_SESSION: usize = 16;
 const COMPLETED_OPERATION_RETENTION: Duration = Duration::from_secs(10 * 60);
+// 取消后的收敛宽限：clamp(最坏不可中断工具耗时 + 余量, 下限, 上限)，推导见 docs/mcp.md 的
+// "Wind-down backstop"。
+const CANCEL_WIND_DOWN_GRACE_FLOOR: Duration = Duration::from_secs(15 * 60);
+const CANCEL_WIND_DOWN_MARGIN: Duration = Duration::from_secs(5 * 60);
+const CANCEL_WIND_DOWN_GRACE_CEILING: Duration = Duration::from_secs(60 * 60);
+// detach 记账硬上限：回合远超任何合法收敛时间仍不结束时撤销记账，让会话可休眠。
+const DETACHED_TURN_MAX_LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// 收敛宽限按进程缓存：env 只读一次、被硬上限 clamp 的告警只打一条。
+fn cancel_wind_down_grace() -> Duration {
+    static GRACE: OnceLock<Duration> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let uninterruptible = Duration::from_millis(max_uninterruptible_tool_timeout_ms());
+        let grace = CANCEL_WIND_DOWN_GRACE_FLOOR
+            .max(uninterruptible.saturating_add(CANCEL_WIND_DOWN_MARGIN));
+        if grace > CANCEL_WIND_DOWN_GRACE_CEILING {
+            tracing::warn!(
+                derived_secs = grace.as_secs(),
+                ceiling_secs = CANCEL_WIND_DOWN_GRACE_CEILING.as_secs(),
+                "cancelled-operation wind-down grace exceeded the hard ceiling and was clamped; the backstop may fire before a legitimately winding-down turn finishes"
+            );
+            return CANCEL_WIND_DOWN_GRACE_CEILING;
+        }
+        grace
+    })
+}
+
 /// 操作记录缺失或注册表锁中毒时写进错误块的 session 占位;空串会让
 /// "Session ID: " 行在日志里读起来像被截断,而不是"查不到"。
 const UNKNOWN_OPERATION_SESSION_ID: &str = "<unknown>";
@@ -91,6 +119,35 @@ impl McpEndpoint {
             Self::Agent => "agent_status",
         }
     }
+
+    fn cancel_tool(self) -> &'static str {
+        match self {
+            Self::Chatbot => "chat_cancel",
+            Self::Agent => "agent_cancel",
+        }
+    }
+}
+
+/// 会话上有本端点在途操作时的话术，`register` 与 `start_mcp_operation` 共用。
+fn busy_error(endpoint: McpEndpoint, session_id: &str, operation_id: &str) -> String {
+    format!(
+        "session `{session_id}` is busy; poll {} with operation_id `{operation_id}`, or call {} with the same operation_id to stop it",
+        endpoint.status_tool(),
+        endpoint.cancel_tool()
+    )
+}
+
+/// 会话上仍有已 detach、回合未结束的操作时的话术；刻意不复用 `busy_error`：detach 的操作已落
+/// done，再让客户端去轮询或取消它只会得到误导。
+fn detached_error(session_id: &str, operation_ids: &[String]) -> String {
+    let operation_ids = operation_ids
+        .iter()
+        .map(|operation_id| format!("`{operation_id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "session `{session_id}` is still winding down a cancelled turn (detached operation_id: {operation_ids}); retry after it has finished"
+    )
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -209,9 +266,12 @@ enum McpOperationDetail {
         #[schemars(schema_with = "nonnegative_integer_schema")]
         poll_after_ms: u64,
         snapshot: McpRunningSnapshot,
+        /// True once the turn's cancellation token has fired for this operation.
+        cancel_requested: bool,
     },
     Done {
-        /// Complete assistant reply. Empty when `outcome` is `failed`.
+        /// Assistant reply: the complete result only when `outcome` is `complete`, possibly
+        /// partial for max_turns_reached / budget_exhausted / cancelled, empty when `failed`.
         reply: String,
         /// Turn outcome: complete, max_turns_reached, budget_exhausted, cancelled, or failed.
         outcome: String,
@@ -219,7 +279,36 @@ enum McpOperationDetail {
         usage: Option<McpUsage>,
         /// Failure detail; set only when `outcome` is `failed`.
         error: Option<String>,
+        /// True when the turn's cancellation token had fired for this operation, captured
+        /// before the token is dropped at completion.
+        cancel_requested: bool,
+        /// True while the wind-down backstop has released this operation and its turn is still
+        /// winding down; flips to false once that turn ends and the session accepts new operations.
+        turn_detached: bool,
     },
+}
+
+/// 取消工具的应答：只回执"取消是否被受理"，状态与结果一律仍由状态工具给出。
+#[derive(Debug, Serialize, JsonSchema)]
+struct McpCancelAck {
+    /// ID of the operation this cancellation request targets.
+    operation_id: String,
+    /// xiaoO application session ID the operation belongs to.
+    session_id: String,
+    /// Operation state at the moment of the call: `running` or `done`.
+    state: McpCancelState,
+    /// True once the turn's cancellation token has fired for this operation, by an earlier
+    /// call or another cancellation path.
+    cancel_requested: bool,
+    /// True only when this call fired the token; false means the call was a no-op.
+    newly_fired: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum McpCancelState {
+    Running,
+    Done,
 }
 
 struct McpOperationRegistry {
@@ -231,6 +320,8 @@ struct McpOperationRegistryInner {
     operations: HashMap<String, McpOperationRecord>,
     active_by_session: HashMap<String, String>,
     completed_by_session: HashMap<String, VecDeque<String>>,
+    /// 兜底 detach 之后、回合仍未结束的操作：session_id -> (operation_id -> detach 时刻)。
+    detached_by_session: HashMap<String, HashMap<String, Instant>>,
 }
 
 impl McpOperationRegistryInner {
@@ -246,6 +337,56 @@ impl McpOperationRegistryInner {
             .get(operation_id)
             .filter(|record| record.endpoint == endpoint)
     }
+
+    /// 撤销单个 detach 记账，返回其 detach 时刻；会话下再无记账时连会话键一起删掉。记账是
+    /// `turn_detached` 的唯一真相，撤销时同步清掉记录上的标志，客户端才看得到翻转。
+    fn forget_detached(&mut self, session_id: &str, operation_id: &str) -> Option<Instant> {
+        let operations = self.detached_by_session.get_mut(session_id)?;
+        let detached_at = operations.remove(operation_id);
+        if operations.is_empty() {
+            self.detached_by_session.remove(session_id);
+        }
+        if detached_at.is_some() {
+            if let Some(record) = self.operations.get_mut(operation_id) {
+                if let McpOperationState::Done { turn_detached, .. } = &mut record.state {
+                    *turn_detached = false;
+                }
+            }
+        }
+        detached_at
+    }
+
+    /// 撤销超过 `DETACHED_TURN_MAX_LIFETIME` 的 detach 记账，返回被撤销的条目（warn 由调用方
+    /// 在锁外打）。
+    fn expire_detached(&mut self, now: Instant) -> Vec<(String, String, Instant)> {
+        let expired: Vec<(String, String, Instant)> = self
+            .detached_by_session
+            .iter()
+            .flat_map(|(session_id, operations)| {
+                operations.iter().map(move |(operation_id, detached_at)| {
+                    (session_id.clone(), operation_id.clone(), *detached_at)
+                })
+            })
+            .filter(|(_, _, detached_at)| {
+                now.saturating_duration_since(*detached_at) >= DETACHED_TURN_MAX_LIFETIME
+            })
+            .collect();
+        for (session_id, operation_id, _) in &expired {
+            self.forget_detached(session_id, operation_id);
+        }
+        expired
+    }
+
+    /// 会话上已 detach、回合仍未结束的操作 id，升序返回以保证错误文案确定。
+    fn detached_operation_ids(&self, session_id: &str) -> Vec<String> {
+        let mut operation_ids: Vec<String> = self
+            .detached_by_session
+            .get(session_id)
+            .map(|operations| operations.keys().cloned().collect())
+            .unwrap_or_default();
+        operation_ids.sort();
+        operation_ids
+    }
 }
 
 struct McpOperationRecord {
@@ -256,6 +397,8 @@ struct McpOperationRecord {
     endpoint: McpEndpoint,
     state: McpOperationState,
     cancellation_token: Option<CancellationToken>,
+    /// 回合令牌是否已点火；`complete()` 落 done 后仍要能回答"是否被取消过"。
+    cancel_requested: bool,
     completion_tx: watch::Sender<bool>,
     next_poll_at: Instant,
     completed_at: Option<Instant>,
@@ -268,6 +411,7 @@ enum McpOperationState {
         outcome: String,
         usage: Option<McpUsage>,
         error: Option<String>,
+        turn_detached: bool,
     },
 }
 
@@ -307,11 +451,73 @@ impl McpOperationRegistry {
         })
     }
 
-    /// 回收前的保守判定：会话上有在途操作（或锁中毒）时返回 true。
+    /// 回收前的保守判定：会话上有在途操作、有已 detach 但回合未结束的操作（或锁中毒）时
+    /// 返回 true——busy 已释放而回合还在跑时休眠会把回合从脚下抽走。
     fn has_active_operation(&self, session_id: &str) -> bool {
         match self.inner.lock() {
-            Ok(inner) => inner.active_by_session.contains_key(session_id),
+            Ok(inner) => {
+                inner.active_by_session.contains_key(session_id)
+                    || inner.detached_by_session.contains_key(session_id)
+            }
             Err(_) => true,
+        }
+    }
+
+    /// 兜底 detach 记账：回合仍在跑，reaper 侧必须继续视作"有在途操作"。
+    fn mark_detached(&self, session_id: &str, operation_id: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            tracing::error!(
+                session_id = %session_id,
+                operation_id = %operation_id,
+                "mcp operation registry lock poisoned; the detached turn is no longer protected from idle hibernation"
+            );
+            return;
+        };
+        inner
+            .detached_by_session
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(operation_id.to_string(), Instant::now());
+    }
+
+    /// 回合真正结束后撤销该操作的记账；同会话上其他 detach 记账不受影响。
+    fn clear_detached(&self, session_id: &str, operation_id: &str) {
+        let detached_at = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let Some(detached_at) = inner.forget_detached(session_id, operation_id) else {
+                return;
+            };
+            detached_at
+        };
+        // 锁外打日志：`--log-file` 下落盘是同步的。
+        tracing::debug!(
+            session_id = %session_id,
+            operation_id = %operation_id,
+            detached_secs = Instant::now()
+                .saturating_duration_since(detached_at)
+                .as_secs(),
+            "detached MCP turn finished; dropping the detach bookkeeping"
+        );
+    }
+
+    /// 清理超过硬上限的 detach 记账（reaper 每轮调用），逐条 warn 打在锁外。
+    fn reap_detached(&self) {
+        let now = Instant::now();
+        let expired = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.expire_detached(now)
+        };
+        for (session_id, operation_id, detached_at) in &expired {
+            tracing::warn!(
+                session_id = %session_id,
+                operation_id = %operation_id,
+                detached_secs = now.saturating_duration_since(*detached_at).as_secs(),
+                "detached MCP turn outlived the bookkeeping cap; dropping the entry so the session can hibernate again (the turn itself is not aborted)"
+            );
         }
     }
 
@@ -330,46 +536,39 @@ impl McpOperationRegistry {
             .active_record(endpoint, &session_id)
             .map(|record| record.operation_id.clone());
         if let Some(operation_id) = busy_operation_id {
-            return Err(format!(
-                "session `{session_id}` is busy; poll {} with operation_id `{operation_id}`",
-                endpoint.status_tool()
-            ));
+            return Err(busy_error(endpoint, &session_id, &operation_id));
+        }
+        // 已 detach、回合仍在跑的操作同样挡住新操作：busy 已释放而回合还占着 session actor，
+        // 记账在回合真正结束时撤销，拒绝期就是回合实际还在跑的那段时间。
+        let detached_operation_ids = inner.detached_operation_ids(&session_id);
+        if !detached_operation_ids.is_empty() {
+            return Err(detached_error(&session_id, &detached_operation_ids));
         }
 
         let poll_after_ms = endpoint.poll_after_ms();
         let operation_id = format!("mcp_op_{}", uuid::Uuid::new_v4());
         let cancellation_token = CancellationToken::new();
         let (completion_tx, _completion_rx) = watch::channel(false);
-        let snapshot = McpRunningSnapshot {
-            phase: McpOperationPhase::Queued,
-            current_turn: None,
-            last_text: None,
-            updated_at_ms: current_time_ms(),
-        };
-        let output = McpOperationOutput {
+        let record = McpOperationRecord {
             operation_id: operation_id.clone(),
             session_id: session_id.clone(),
+            workspace,
             created,
-            detail: McpOperationDetail::Running {
-                poll_after_ms,
-                snapshot: snapshot.clone(),
-            },
+            endpoint,
+            state: McpOperationState::Running(McpRunningSnapshot {
+                phase: McpOperationPhase::Queued,
+                current_turn: None,
+                last_text: None,
+                updated_at_ms: current_time_ms(),
+            }),
+            cancellation_token: Some(cancellation_token.clone()),
+            cancel_requested: false,
+            completion_tx,
+            next_poll_at: Instant::now() + Duration::from_millis(poll_after_ms),
+            completed_at: None,
         };
-        inner.operations.insert(
-            operation_id.clone(),
-            McpOperationRecord {
-                operation_id: operation_id.clone(),
-                session_id: session_id.clone(),
-                workspace,
-                created,
-                endpoint,
-                state: McpOperationState::Running(snapshot),
-                cancellation_token: Some(cancellation_token.clone()),
-                completion_tx,
-                next_poll_at: Instant::now() + Duration::from_millis(poll_after_ms),
-                completed_at: None,
-            },
-        );
+        let output = record.output();
+        inner.operations.insert(operation_id.clone(), record);
         inner
             .active_by_session
             .insert(session_id, operation_id.clone());
@@ -400,6 +599,61 @@ impl McpOperationRegistry {
             completion_rx: record.completion_tx.subscribe(),
             delay: record.next_poll_at.saturating_duration_since(now),
         })
+    }
+
+    /// 请求取消在途操作：只点火 token，不改 `state`、不清 busy、不推进 `next_poll_at`，回合
+    /// 自行收敛后由 `complete()` 落 done；未知 / 已回收 / 跨端点 id 与 `poll` 共用同一句错误。
+    /// 完整语义见 docs/mcp.md。
+    fn cancel(&self, endpoint: McpEndpoint, operation_id: &str) -> Result<McpCancelAck, String> {
+        let ack = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "mcp operation registry is unavailable".to_string())?;
+            let record = inner
+                .operations
+                .get_mut(operation_id)
+                .filter(|record| record.endpoint == endpoint)
+                .ok_or_else(|| format!("unknown or expired operation_id `{operation_id}`"))?;
+            // 令牌可能已被别的路径点燃（HTTP `CancelActiveTurn`、会话强关），已完成操作亦然。
+            let newly_fired = record
+                .cancellation_token
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled());
+            if let Some(token) = record.cancellation_token.as_ref() {
+                token.cancel();
+                record.cancel_requested = true;
+            }
+            McpCancelAck {
+                operation_id: record.operation_id.clone(),
+                session_id: record.session_id.clone(),
+                state: match &record.state {
+                    McpOperationState::Running(_) => McpCancelState::Running,
+                    McpOperationState::Done { .. } => McpCancelState::Done,
+                },
+                cancel_requested: record.cancel_requested,
+                newly_fired,
+            }
+        };
+        // 取消会终止一个可能已产生副作用的回合，必须留痕；日志写在锁外。
+        if ack.newly_fired {
+            tracing::info!(
+                endpoint = %endpoint.instance_id(),
+                operation_id = %ack.operation_id,
+                session_id = %ack.session_id,
+                state = ?ack.state,
+                "mcp operation cancel requested"
+            );
+        } else {
+            tracing::debug!(
+                endpoint = %endpoint.instance_id(),
+                operation_id = %ack.operation_id,
+                session_id = %ack.session_id,
+                state = ?ack.state,
+                "mcp operation cancel was a no-op"
+            );
+        }
+        Ok(ack)
     }
 
     fn mark_running(&self, operation_id: &str, turn: u32) {
@@ -468,6 +722,7 @@ impl McpOperationRegistry {
             result.outcome.as_tag().to_string(),
             Some(usage),
             None,
+            false,
         );
     }
 
@@ -482,7 +737,8 @@ impl McpOperationRegistry {
         record.created = false;
     }
 
-    async fn complete_failure(&self, operation_id: &str, error: String) {
+    /// `turn_detached` 为真表示兜底超时收尾：busy 已释放，但回合仍在 actor 里收敛。
+    async fn complete_failure(&self, operation_id: &str, error: String, turn_detached: bool) {
         let (session_id, current_turn) = match self.inner.lock() {
             Ok(inner) => match inner.operations.get(operation_id) {
                 Some(record) => {
@@ -529,6 +785,7 @@ impl McpOperationRegistry {
             "failed".to_string(),
             None,
             Some(error),
+            turn_detached,
         );
     }
 
@@ -539,6 +796,7 @@ impl McpOperationRegistry {
         outcome: String,
         usage: Option<McpUsage>,
         error: Option<String>,
+        turn_detached: bool,
     ) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -547,11 +805,14 @@ impl McpOperationRegistry {
             return;
         };
         let session_id = record.session_id.clone();
+        // 丢弃令牌前按令牌实况固化，覆盖其他取消路径点燃的令牌。
+        record.cancel_requested = record.cancel_requested_effective();
         record.state = McpOperationState::Done {
             reply,
             outcome,
             usage,
             error,
+            turn_detached,
         };
         record.cancellation_token = None;
         record.completed_at = Some(Instant::now());
@@ -574,22 +835,35 @@ impl McpOperationRegistry {
 }
 
 impl McpOperationRecord {
+    /// 对外的"取消已发生"事实：记录级标志与令牌实况取或。
+    fn cancel_requested_effective(&self) -> bool {
+        self.cancel_requested
+            || self
+                .cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
     fn output(&self) -> McpOperationOutput {
         let detail = match &self.state {
             McpOperationState::Running(snapshot) => McpOperationDetail::Running {
                 poll_after_ms: self.endpoint.poll_after_ms(),
                 snapshot: snapshot.clone(),
+                cancel_requested: self.cancel_requested_effective(),
             },
             McpOperationState::Done {
                 reply,
                 outcome,
                 usage,
                 error,
+                turn_detached,
             } => McpOperationDetail::Done {
                 reply: reply.clone(),
                 outcome: outcome.clone(),
                 usage: usage.clone(),
                 error: error.clone(),
+                cancel_requested: self.cancel_requested,
+                turn_detached: *turn_detached,
             },
         };
         McpOperationOutput {
@@ -663,19 +937,76 @@ async fn poll_mcp_operation(
     }
 }
 
+/// 状态工具与取消工具共用的入参校验：空白 `operation_id` 一律按工具错误拒绝。
+fn normalize_operation_id(raw: &str) -> Result<&str, String> {
+    let operation_id = raw.trim();
+    if operation_id.is_empty() {
+        return Err("operation_id must not be empty".to_string());
+    }
+    Ok(operation_id)
+}
+
 async fn poll_status_operation(
     state: &McpRuntimeState,
     endpoint: McpEndpoint,
     input: OperationStatusInput,
 ) -> Result<Json<McpOperationOutput>, String> {
-    let operation_id = input.operation_id.trim();
-    if operation_id.is_empty() {
-        return Err("operation_id must not be empty".to_string());
-    }
+    let operation_id = normalize_operation_id(&input.operation_id)?;
     poll_mcp_operation(&state.operations, endpoint, operation_id)
         .await
         .map(Json)
 }
+
+/// 取消工具的处理体：与轮询共用入参与错误措辞，但**不等待**——点火 token 后立即返回回执。
+fn cancel_mcp_operation(
+    state: &McpRuntimeState,
+    endpoint: McpEndpoint,
+    input: OperationStatusInput,
+) -> Result<Json<McpCancelAck>, String> {
+    let operation_id = normalize_operation_id(&input.operation_id)?;
+    state.operations.cancel(endpoint, operation_id).map(Json)
+}
+
+/// 端点 instructions 按句分行（`concat!`）便于评审；rmcp 的 `#[tool]` 描述只接受字面量。
+const CHATBOT_INSTRUCTIONS: &str = concat!(
+    "Web-only chatbot endpoint. ",
+    "Call chat with message and no session_id to create a conversation. ",
+    "chat returns immediately with state=running and an operation_id. ",
+    "Wait at least poll_after_ms, then call chat_status until state=done; ",
+    "the server also holds early status requests until the interval elapses or the operation finishes. ",
+    "Never treat running.snapshot.last_text as final. ",
+    "When state is done, check outcome and error first: reply is the complete result only when outcome is complete; ",
+    "for max_turns_reached, budget_exhausted, and cancelled it may be a partial reply and must not be treated as an answer; ",
+    "when outcome is failed, reply is empty and error explains the failure. ",
+    "Call chat_cancel with the operation_id to request cancellation of a running operation; ",
+    "it returns immediately with an acknowledgement only and the operation stays running until the turn winds down, ",
+    "so keep polling chat_status until state=done. ",
+    "A done operation with turn_detached was released while its turn keeps winding down; ",
+    "a new operation on that session is rejected until that turn finishes. ",
+    "Do not call chat again for the same session until the current operation is done. ",
+    "Reuse the returned session_id for later messages. ",
+    "This endpoint cannot access local files or run commands.",
+);
+
+const AGENT_INSTRUCTIONS: &str = concat!(
+    "Full local agent endpoint. ",
+    "Call agent with message plus an absolute existing workspace and no session_id to create a session. ",
+    "agent returns immediately with state=running and an operation_id. ",
+    "Wait at least poll_after_ms, then call agent_status until state=done; ",
+    "the server also holds early status requests until the interval elapses or the operation finishes. ",
+    "Never treat running.snapshot.last_text as final. ",
+    "When state is done, check outcome and error first: reply is the complete result only when outcome is complete; ",
+    "for max_turns_reached, budget_exhausted, and cancelled it may be a partial reply and must not be treated as an answer; ",
+    "when outcome is failed, reply is empty and error explains the failure. ",
+    "Call agent_cancel with the operation_id to request cancellation of a running operation; ",
+    "it returns immediately with an acknowledgement only and the operation stays running until the turn winds down, ",
+    "so keep polling agent_status until state=done. ",
+    "A done operation with turn_detached was released while its turn keeps winding down; ",
+    "a new operation on that session is rejected until that turn finishes. ",
+    "Do not call agent again for the same session until the current operation is done. ",
+    "Reuse the returned session_id for later operations; workspace may then be omitted, or must match the original binding. ",
+    "The agent runs with the daemon Unix user's effective permissions.",
+);
 
 #[derive(Clone)]
 struct ChatbotMcpServer {
@@ -716,13 +1047,37 @@ impl ChatbotMcpServer {
     // 与 agent_status 的描述须逐字一致（rmcp 的 `#[tool]` 只接受字面量），由测试锁定。
     #[tool(
         name = "chat_status",
-        description = "Poll an operation started by this endpoint's submit tool. The server enforces the poll_after_ms interval: an early request waits until the next poll is due, or returns sooner when the operation finishes. When state is running, do not poll again before poll_after_ms; last_text is only the latest root-agent turn snapshot. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure."
+        description = "Poll an operation from this endpoint's submit tool; do not poll before poll_after_ms. \
+                       While running, last_text is only the latest root-agent turn. \
+                       When done, read outcome first: reply is complete only for outcome complete, may be partial \
+                       for max_turns_reached, budget_exhausted and cancelled, and empty with error for failed. \
+                       cancel_requested is true in both states once the turn's cancellation token fired, by this \
+                       endpoint's cancel tool or by another cancellation path. \
+                       turn_detached is true when the wind-down backstop released the operation while the turn \
+                       keeps running."
     )]
     async fn chat_status(
         &self,
         Parameters(input): Parameters<OperationStatusInput>,
     ) -> Result<Json<McpOperationOutput>, String> {
         poll_status_operation(&self.state, McpEndpoint::Chatbot, input).await
+    }
+
+    // 描述按端点名出自己的状态工具，由测试锁定"只提本端点工具"这一隔离性质。
+    #[tool(
+        name = "chat_cancel",
+        description = "Request cancellation of an operation from this endpoint's submit tool. \
+                       It returns at once with operation_id, session_id, state, cancel_requested and newly_fired \
+                       only, never the reply or snapshot; keep polling chat_status until done. \
+                       newly_fired is false when the call was a no-op, so a repeat cancel is distinguishable from \
+                       a first one. The outcome is usually cancelled but may be complete. \
+                       An unknown, expired or other-endpoint operation_id is an error."
+    )]
+    async fn chat_cancel(
+        &self,
+        Parameters(input): Parameters<OperationStatusInput>,
+    ) -> Result<Json<McpCancelAck>, String> {
+        cancel_mcp_operation(&self.state, McpEndpoint::Chatbot, input)
     }
 }
 
@@ -735,9 +1090,7 @@ impl ServerHandler for ChatbotMcpServer {
                 "xiaoo-chatbot",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(
-                "Web-only chatbot endpoint. Call chat with message and no session_id to create a conversation. chat returns immediately with state=running and an operation_id. Wait at least poll_after_ms, then call chat_status until state=done; the server also holds early status requests until the interval elapses or the operation finishes. Never treat running.snapshot.last_text as final. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure. Do not call chat again for the same session until the current operation is done. Reuse the returned session_id for later messages. This endpoint cannot access local files or run commands.",
-            )
+            .with_instructions(CHATBOT_INSTRUCTIONS)
     }
 }
 
@@ -780,13 +1133,36 @@ impl AgentMcpServer {
 
     #[tool(
         name = "agent_status",
-        description = "Poll an operation started by this endpoint's submit tool. The server enforces the poll_after_ms interval: an early request waits until the next poll is due, or returns sooner when the operation finishes. When state is running, do not poll again before poll_after_ms; last_text is only the latest root-agent turn snapshot. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure."
+        description = "Poll an operation from this endpoint's submit tool; do not poll before poll_after_ms. \
+                       While running, last_text is only the latest root-agent turn. \
+                       When done, read outcome first: reply is complete only for outcome complete, may be partial \
+                       for max_turns_reached, budget_exhausted and cancelled, and empty with error for failed. \
+                       cancel_requested is true in both states once the turn's cancellation token fired, by this \
+                       endpoint's cancel tool or by another cancellation path. \
+                       turn_detached is true when the wind-down backstop released the operation while the turn \
+                       keeps running."
     )]
     async fn agent_status(
         &self,
         Parameters(input): Parameters<OperationStatusInput>,
     ) -> Result<Json<McpOperationOutput>, String> {
         poll_status_operation(&self.state, McpEndpoint::Agent, input).await
+    }
+
+    #[tool(
+        name = "agent_cancel",
+        description = "Request cancellation of an operation from this endpoint's submit tool. \
+                       It returns at once with operation_id, session_id, state, cancel_requested and newly_fired \
+                       only, never the reply or snapshot; keep polling agent_status until done. \
+                       newly_fired is false when the call was a no-op, so a repeat cancel is distinguishable from \
+                       a first one. The outcome is usually cancelled but may be complete. \
+                       An unknown, expired or other-endpoint operation_id is an error."
+    )]
+    async fn agent_cancel(
+        &self,
+        Parameters(input): Parameters<OperationStatusInput>,
+    ) -> Result<Json<McpCancelAck>, String> {
+        cancel_mcp_operation(&self.state, McpEndpoint::Agent, input)
     }
 }
 
@@ -799,9 +1175,7 @@ impl ServerHandler for AgentMcpServer {
                 "xiaoo-agent",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(
-                "Full local agent endpoint. Call agent with message plus an absolute existing workspace and no session_id to create a session. agent returns immediately with state=running and an operation_id. Wait at least poll_after_ms, then call agent_status until state=done; the server also holds early status requests until the interval elapses or the operation finishes. Never treat running.snapshot.last_text as final. When state is done, check outcome and error first: reply is the complete result only when outcome is not failed; when outcome is failed, reply is empty and error explains the failure. Do not call agent again for the same session until the current operation is done. Reuse the returned session_id for later operations; workspace may then be omitted, or must match the original binding. The agent runs with the daemon Unix user's effective permissions.",
-            )
+            .with_instructions(AGENT_INSTRUCTIONS)
     }
 }
 
@@ -954,6 +1328,8 @@ fn spawn_idle_reaper(
                     "removed expired completed MCP operations"
                 );
             }
+            // detach 记账同样按硬上限回收：回合永久挂起时不能让会话永不休眠。
+            operations.reap_detached();
             // idle=0 永不回收；操作记录回收须继续，故检查置于其后。
             if idle_timeout_secs == 0 {
                 continue;
@@ -967,7 +1343,7 @@ fn spawn_idle_reaper(
                 {
                     continue;
                 }
-                // 刚注册的操作会话记录仍是 idle，有在途操作的会话不休眠。
+                // 刚注册的操作会话记录仍是 idle；有在途操作或已 detach 回合的会话不休眠。
                 if operations.has_active_operation(&record.session_id) {
                     continue;
                 }
@@ -1105,11 +1481,7 @@ async fn start_mcp_operation(
     if let Some(session_id) = normalized_session_id.as_deref() {
         if let Some(active) = state.operations.active_for_session(endpoint, session_id) {
             validate_active_workspace(supplied_workspace.as_deref(), active.workspace.as_path())?;
-            return Err(format!(
-                "session `{session_id}` is busy; poll {} with operation_id `{}`",
-                endpoint.status_tool(),
-                active.operation_id
-            ));
+            return Err(busy_error(endpoint, session_id, &active.operation_id));
         }
     }
 
@@ -1136,7 +1508,13 @@ async fn start_mcp_operation(
     let request = prepared.request;
     let session_id = prepared.session_id;
     let created = prepared.created;
-    let worker = tokio::spawn(async move {
+    // 取消后回合仍可能迟迟不落 done，会话会在注册表里永久 busy：回合令牌一旦被点燃（取消工具、
+    // HTTP `CancelActiveTurn`、会话强关点燃的是同一枚令牌），宽限内不落 done 就按失败收尾并
+    // 释放 busy。语义见 docs/mcp.md 的 "Wind-down backstop"；宽限到期**不 abort**（`worker`
+    // 串着 backend lease、会话落库与 memory 写入），detach 必须记账，否则 reaper 会把会话从
+    // 回合脚下休眠掉。
+    let turn_token = cancellation_token.clone();
+    let mut worker = tokio::spawn(async move {
         session_service
             .run_turn_with_interaction(
                 request,
@@ -1149,35 +1527,79 @@ async fn start_mcp_operation(
             .await
     });
     let operations = state.operations.clone();
+    let wind_down_grace = cancel_wind_down_grace();
     tokio::spawn(async move {
-        let failure = match worker.await {
-            Ok(Ok(result)) => {
+        // 两层 select 都用 `biased` 并把 worker 放首位：避免同一轮 poll 里把已到手的回合
+        // 误判成兜底超时。
+        let joined = tokio::select! {
+            biased;
+            joined = &mut worker => Some(joined),
+            _ = turn_token.cancelled() => {
+                tokio::select! {
+                    biased;
+                    joined = &mut worker => Some(joined),
+                    _ = tokio::time::sleep(wind_down_grace) => {
+                        tracing::warn!(
+                            operation_id = %operation_id,
+                            session_id = %session_id,
+                            grace_secs = wind_down_grace.as_secs(),
+                            "cancelled MCP operation did not wind down within the grace period; releasing the session and detaching the waiting task"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        let (failure, turn_detached) = match joined {
+            Some(Ok(Ok(result))) => {
                 operations.complete_success(&operation_id, result);
                 return;
             }
-            Ok(Err(error)) => {
+            Some(Ok(Err(error))) => {
                 let detail = error.to_string();
                 tracing::warn!(
                     operation_id = %operation_id,
                     error = %detail,
                     "background MCP operation failed"
                 );
-                detail
+                (detail, false)
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 tracing::error!(
                     operation_id = %operation_id,
                     error = %error,
                     "background MCP operation terminated unexpectedly"
                 );
-                "mcp operation terminated unexpectedly".to_string()
+                ("mcp operation terminated unexpectedly".to_string(), false)
+            }
+            None => {
+                // 兜底：不 abort、不再等待结果，按失败收尾并释放 busy；回合仍在 actor 里收敛，
+                // 先记 detach 账，再把句柄交给一个只为撤销记账而等结束的任务。
+                operations.mark_detached(&session_id, &operation_id);
+                let detached = operations.clone();
+                let detached_session = session_id.clone();
+                let detached_operation = operation_id.clone();
+                tokio::spawn(async move {
+                    let _ = worker.await;
+                    detached.clear_detached(&detached_session, &detached_operation);
+                });
+                (
+                    format!(
+                        "cancelled operation did not wind down within {}s; the operation was released and marked failed while the runtime turn keeps winding down",
+                        wind_down_grace.as_secs()
+                    ),
+                    true,
+                )
             }
         };
-        // 回合在建会话前失败时 session 并未落库，按存储实况改写 created。
-        if created && session_store.load(&session_id).await.is_none() {
+        // 回合在建会话前失败时 session 并未落库，按存储实况改写 created；detach 兜底不适用
+        // （回合仍在跑、可能稍后才落库）。
+        if !turn_detached && created && session_store.load(&session_id).await.is_none() {
             operations.mark_session_not_created(&operation_id);
         }
-        operations.complete_failure(&operation_id, failure).await;
+        operations
+            .complete_failure(&operation_id, failure, turn_detached)
+            .await;
     });
     Ok(initial_output)
 }

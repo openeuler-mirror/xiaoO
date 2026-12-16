@@ -264,23 +264,27 @@ endpoints on the same host and port as the runtime API:
 
 | Endpoint | Exposed tools | Capability profile |
 |----------|---------------|--------------------|
-| `/mcp/chatbot` | `chat`, `chat_status` | Only `web_search` and `webfetch` internally |
-| `/mcp/agent` | `agent`, `agent_status` | Full local Core agent, or a fixed configured agent role, excluding interactive `ask_user_question` and non-channel `send_file` |
+| `/mcp/chatbot` | `chat`, `chat_status`, `chat_cancel` | Only `web_search` and `webfetch` internally |
+| `/mcp/agent` | `agent`, `agent_status`, `agent_cancel` | Full local Core agent, or a fixed configured agent role, excluding interactive `ask_user_question` and non-channel `send_file` |
 
-Both endpoints expose a submit tool and a status tool and follow the same
-asynchronous operation model (`apps/serverside/src/mcp_server.rs`):
+Both endpoints expose a submit tool, a status tool, and a cancel tool, and
+follow the same asynchronous operation model
+(`apps/serverside/src/mcp_server.rs`):
 
-- `/mcp/chatbot` exposes `chat` and `chat_status`; `/mcp/agent` exposes
-  `agent` and `agent_status`.
+- `/mcp/chatbot` exposes `chat`, `chat_status`, and `chat_cancel`;
+  `/mcp/agent` exposes `agent`, `agent_status`, and `agent_cancel`.
 - `chat` / `agent` start an operation and return immediately.
 - `chat_status` / `agent_status` poll an operation previously returned by
   `chat` / `agent`. They take `operation_id` and are the only way to observe
-  completion; they reject an empty `operation_id` as a tool error, and an
+  completion or read `reply` — the cancel tools answer with an acknowledgement
+  only; they reject an empty `operation_id` as a tool error, and an
   `operation_id` from the other endpoint is also a tool error rather than a
   usable status — reported with the same `unknown or expired operation_id`
   wording as a never-issued ID, so a token on one endpoint cannot probe which
   operations the other endpoint is running
   (`apps/serverside/src/mcp_server.rs`).
+- `chat_cancel` / `agent_cancel` request cancellation of a running operation
+  and return immediately; see [Cancelling an operation](#cancelling-an-operation).
 
 ```toml
 [mcp_server]
@@ -355,6 +359,14 @@ Tool inputs are:
 {"name":"agent_status","arguments":{"operation_id":"mcp_op_..."}}
 ```
 
+```json
+{"name":"chat_cancel","arguments":{"operation_id":"mcp_op_..."}}
+```
+
+```json
+{"name":"agent_cancel","arguments":{"operation_id":"mcp_op_..."}}
+```
+
 For `chat`, the call is **asynchronous** and follows the same operation model
 as `agent`. It starts the turn and returns immediately: `structuredContent` is
 `McpOperationOutput{operation_id, session_id, created, state}` where `state`
@@ -363,23 +375,167 @@ is a tagged union (`apps/serverside/src/mcp_server.rs`):
 - `state: "running"` — carries `poll_after_ms` (the `CHATBOT_POLL_AFTER_MS` /
   `AGENT_POLL_AFTER_MS` constants in `apps/serverside/src/mcp_server.rs`, 5000 ms
   for the chatbot and 30000 ms for the agent at the time of writing — always read
-  the value from the response instead of hardcoding it) and a `snapshot` of the
-  latest root-agent turn. Do not call again before `poll_after_ms` elapses; the
-  server enforces that interval by making an early request wait until the next
-  poll is due or the operation finishes
+  the value from the response instead of hardcoding it), a `snapshot` of the
+  latest root-agent turn, and `cancel_requested`. `cancel_requested` sits next to
+  `poll_after_ms` and `snapshot`, not inside `snapshot`: it is a record-level
+  fact, while `snapshot` only describes turn progress. Do not call again
+  before `poll_after_ms` elapses; the server enforces that interval by making an
+  early request wait until the next poll is due or the operation finishes
   (`apps/serverside/src/mcp_server.rs`).
-- `state: "done"` — carries `reply` (the complete result), `outcome`, `usage`,
-  and an optional `error`. Check `outcome` before reading `reply`: when
-  `outcome` is `failed`, `reply` is empty, `usage` is absent, and `error`
-  explains the failure.
+- `state: "done"` — carries `reply`, `outcome`, `usage`, `cancel_requested`,
+  `turn_detached`, and an optional `error`. Check `outcome` before reading
+  `reply`: `reply` is the complete result only when `outcome` is `complete`; for
+  `max_turns_reached`, `budget_exhausted`, and `cancelled` it may be a partial
+  reply and must not be treated as an answer; when `outcome` is `failed`,
+  `reply` is empty, `usage` is absent, and `error` explains the failure.
+  `cancel_requested` is carried here too, so a `complete` outcome can still be
+  told apart from one that was never cancelled. `turn_detached` is `true` only
+  when the wind-down backstop released the operation while its turn keeps
+  running — see [Cancelling an operation](#cancelling-an-operation) — so a
+  `failed` outcome with `turn_detached: true` must not be read as "the turn has
+  stopped", and that session rejects new operations until the turn ends. It is
+  **live**: it flips to `false` the moment the detached turn ends, which is
+  exactly when the session accepts new operations again, so poll it instead of
+  retrying `chat` / `agent` blindly.
 
 So for both `chat` and `agent` the first turn is *not* completed in the same
 call: an omitted `session_id` creates the session and the operation starts
 running, and you must poll `chat_status` / `agent_status` with the returned
 `operation_id` until `state` is `done` before starting another operation in
 that session. Calling `chat` / `agent` again for a session with a live
-operation returns a busy tool error naming the `operation_id` to poll
-(`apps/serverside/src/mcp_server.rs`).
+operation returns a busy tool error naming the `operation_id` to poll and the
+cancel tool that stops it (`apps/serverside/src/mcp_server.rs`).
+
+### Cancelling an operation
+
+`chat_cancel` / `agent_cancel` take the same `operation_id` as the status
+tools and **return immediately** — they do not hold the request and do not
+wait for the turn to unwind (`apps/serverside/src/mcp_server.rs`):
+
+- The answer is an **acknowledgement only**: `McpCancelAck{operation_id,
+  session_id, state, cancel_requested, newly_fired}`. It never carries
+  `snapshot`, `reply`, `outcome` or `usage`, so cancelling cannot be used to
+  read an operation around the `poll_after_ms` interval the status tools
+  enforce. Read the result from the status tool.
+- Cancelling a running operation fires the turn's cancellation token and
+  answers with `state: "running"` and `cancel_requested: true`. Keep polling
+  the status tool until `state` is `done`; the busy marker is only released
+  when the turn actually finishes.
+- `newly_fired` is `true` only for the call that actually fired the token, and
+  `false` for a no-op call (the operation already finished, or the token had
+  already been fired by an earlier call or another cancellation path). Use it
+  to tell a first cancel from a repeat: a repeat that keeps answering
+  `cancel_requested: true` with `newly_fired: false` means the turn is still
+  winding down, not that a new cancellation was accepted.
+- Cancellation is a **request, not a guarantee**. The final `outcome` is
+  usually `cancelled`, but it is `complete` when the turn finished before it
+  observed the token. For `cancelled`, `reply` is the partial reply the turn
+  had produced and must not be treated as an answer.
+- Cancelling an operation that already finished, and repeating a cancel, are
+  idempotent no-ops. `cancel_requested` means **"the turn's cancellation token
+  fired"**, whatever path fired it: this endpoint's cancel tool, the runtime
+  API's cancel-active-turn input, or a session force-close. It is carried by the
+  `running` and `done` payloads alike and is captured before the token is
+  dropped at completion, so it is `false` only for an operation whose token
+  never fired, and an `outcome: "cancelled"` never carries `false`.
+- A cancellation request does **not** wake a status request the server is
+  already holding: that request still returns at its own `poll_after_ms` window
+  or when the operation finishes, so it may not show `cancel_requested` yet.
+  Keep polling until `state` is `done`.
+- An unknown, already-reaped (10 minutes after completion, or evicted past the
+  16 retained results per session), empty, or other-endpoint `operation_id` is
+  a tool error; the cross-endpoint wording is the same
+  `unknown or expired operation_id` as a never-issued ID.
+- Cancelling does **not** delete the xiaoO application session: once the
+  operation reaches `done`, the same `session_id` accepts a new operation —
+  unless that operation currently reports `turn_detached: true`, in which case
+  the session stays closed to new operations until the detached turn finishes
+  (see the wind-down backstop below).
+- Every cancel that **actually fires the token** is logged server-side at `info`
+  (`mcp operation cancel requested` with endpoint, `operation_id`, `session_id`
+  and state), so a cancellation that ended a turn with side effects is
+  traceable. A repeat, a cancel of an already-finished operation, and a cancel
+  whose token had already been fired by another cancellation path do not fire
+  the token again and are logged at `debug` (`mcp operation cancel was a
+  no-op`); every one of them that targets a still-running operation still arms
+  the wind-down backstop below, repeat included.
+- The tool descriptions are deliberately terse; this section is the
+  authoritative description of the cancel semantics.
+
+What cancellation does and does not interrupt:
+
+- An LLM stream in flight and a wait for subagents abort promptly.
+- A tool batch that is already executing is **not** interrupted: it runs to
+  completion and its results are discarded from the transcript. A `bash` call
+  therefore runs until its own timeout (120 s by default, 600 s at most, and
+  higher when `BASH_MAX_TIMEOUT_MS` raises the cap); `grep`, `webfetch` and
+  `websearch` are bounded the same way. A batch that contains any
+  non-parallel-safe tool runs **serially**, so its worst case is the sum of the
+  calls in it, not the largest single call.
+- An upstream MCP tool call in flight is abandoned, and the transport sends
+  `notifications/cancelled` for it; the remote server may still finish side
+  effects it had already started.
+- Cancelling an operation whose turn has not started yet still resolves the
+  runtime and persists the session before the loop observes the token, so
+  `created` stays `true` and the session exists afterwards.
+- **Wind-down backstop**: the daemon keeps the turn's task handle and, once
+  the turn's cancellation token has fired — by this endpoint's cancel tool or by
+  any other cancellation path, they all fire the same token — gives the turn a
+  grace period to reach `done`. The grace is
+  `clamp(worst-case uninterruptible tool timeout + 5 minutes, 15 minutes,
+  60 minutes)` and is derived once per process from the builtin tool caps
+  (`max_uninterruptible_tool_timeout_ms`), so raising
+  `BASH_MAX_TIMEOUT_MS` / `GREP_MAX_TIMEOUT_MS` / `WEBFETCH_MAX_TIMEOUT_MS`
+  (or a `*_DEFAULT_TIMEOUT_MS` above the cap) widens it instead of letting the
+  backstop fire before a legitimate wind-down;
+  the 60-minute hard ceiling keeps a misconfigured cap from making the backstop
+  useless. That derived value is a **lower bound**: `lsp` and plugin tools have
+  no global cap, and a serial batch sums its calls, so the backstop can still
+  fire before a legitimately winding-down turn finishes (the daemon logs a
+  `warn` when the ceiling clamps the grace). The grace is cached process-wide,
+  so changing those environment variables while the daemon is running has no
+  effect.
+  If the turn still has not reached `done`, the daemon reports
+  `outcome: "failed"` with an explanatory `error`, sets `turn_detached: true`
+  and releases the busy marker, so a session can never stay busy forever.
+  `turn_detached` is the explicit signal that the operation was released while
+  its turn keeps running: the daemon does **not** abort the turn task — the
+  runtime turn lives in the session actor and keeps winding down on
+  the already-cancelled token. A later `chat` / `agent` on the same
+  `session_id` is **rejected** with a tool error naming the detached
+  `operation_id`s until that turn actually ends: the busy marker is released
+  but the turn still occupies the session actor, and admitting a second turn
+  would put two in-flight turns on one session (the actor queue takes at most
+  16, and a turn queued behind a stuck one has no backstop of its own). The
+  rejection therefore lasts exactly as long as the turn runs — the detached
+  bookkeeping is dropped once that turn ends, and `turn_detached` flips to
+  `false` in the same step, so the status tool is the authoritative signal for
+  "the session accepts new operations again". A detached operation also keeps
+  the `created` value it was registered with, because the turn may still
+  persist the session after the backstop fired. The waiting side is detached
+  (its result is discarded) rather than aborted, because that future also
+  carries the backend lease, session persistence, session lifecycle hooks and
+  memory ingest — cutting it at an arbitrary await point would leave
+  half-applied state. While a detached turn is still running the daemon keeps
+  the session out of idle hibernation, so the turn is never hibernated or
+  force-closed underneath itself; the detached bookkeeping is per operation (a
+  session may hold several at once) and is dropped once that turn actually
+  ends. As a leak guard, an entry is also dropped — with a `warn` — once it
+  outlives twice the grace ceiling (`DETACHED_TURN_MAX_LIFETIME`), because a
+  turn that long is past any legitimate wind-down and must not keep its session
+  from hibernating forever; the turn itself is still not aborted, and the
+  session accepts new operations again from that point on (`turn_detached`
+  flips to `false` there too).
+- The backstop arms on the turn's cancellation token, whoever fires it: this
+  endpoint's cancel tool, the runtime API's cancel-active-turn input, or a
+  session force-close. Any cancel of a still-running operation therefore arms
+  it, including a repeat and one whose token had already been fired by another
+  path. Only an operation that already finished is out of scope — its token is
+  dropped at completion.
+
+Authorization: the endpoint bearer token grants poll **and** cancel over every
+operation on that endpoint; there is no per-operation ownership. Treat the
+token as full control over that endpoint's operations.
 
 ### Migrating from the synchronous `chat` tool
 
@@ -395,11 +551,25 @@ detecting the new shape at runtime:
 - Wait at least `poll_after_ms`, then call `chat_status` until `state` is
   `done`; treat only `done.reply` as the complete answer.
 - Do not send another `chat` for the same session while an operation is live;
-  the server answers with a busy tool error naming the `operation_id` to poll.
+  the server answers with a busy tool error naming the `operation_id` to poll
+  and the cancel tool that stops it.
 - Progress notifications (`notifications/progress`) are no longer emitted by
   `chat`; use `running.snapshot.last_text` for an interim root-agent snapshot.
 - Turn failures are no longer returned as a `chat` tool error: they surface as
   `state: "done"` with `outcome: "failed"` and `error` from `chat_status`.
+
+`chat_cancel` / `agent_cancel` are **additive**: existing clients keep working
+without changes, and neither the MCP protocol version nor `serverInfo.version`
+changes. The status tool descriptions were reworded in the same release so that
+`reply` is only called complete for `outcome: "complete"` — see
+[Cancelling an operation](#cancelling-an-operation).
+
+The status tools' structured output gained fields in the same release:
+`cancel_requested` on both `state: "running"` and `state: "done"`, plus
+`turn_detached` on `state: "done"`. They are required properties of the
+published `outputSchema`, so a client that validates `structuredContent`
+against a cached copy of the old schema must allow unknown fields (or refresh
+the schema) instead of rejecting the response.
 
 ### Other breaking changes in the same release
 
@@ -417,7 +587,9 @@ by the `chat` migration above:
   answer with `created: true` and a `session_id` before the turn runs; when the
   turn fails before the session is persisted, the `done` status reports
   `created: false` so clients do not reuse a `session_id` that would come back
-  as `unknown session_id`.
+  as `unknown session_id`. A detached operation is the one exception: its turn
+  is still running and may still persist the session, so `created` is left as
+  registered — see [Cancelling an operation](#cancelling-an-operation).
 - **Error-log block tag renamed.** Failed MCP operations write their block to the
   shared `error.log` with `source=mcp_operation`; it used to be
   `source=mcp_agent_operation`. Log queries, dashboards, and alerts that match
@@ -436,7 +608,7 @@ MCP sessions have two independent idle lifecycles:
   expires it and later requests with the old ID return 404 — per the
   Streamable HTTP spec, clients should re-initialize (opencode does this
   transparently). Any message resets the timer, including `chat_status` and
-  `agent_status` polls.
+  `agent_status` polls and `chat_cancel` / `agent_cancel` calls.
 - **Application session** (`idle_timeout_secs`, default 600, minimum 300
   or 0): the local runtime behind an xiaoO application session. After
   `idle_timeout_secs` with no active or queued turn, the daemon releases

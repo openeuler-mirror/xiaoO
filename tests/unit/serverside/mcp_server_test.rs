@@ -46,9 +46,21 @@ impl SessionService for MockSessions {
 #[async_trait]
 impl SessionControlPlane for MockSessions {}
 
+/// 阻塞回合：等 `release` 放行才返回；`cancellable` 为真时取消令牌一点火就返回 `cancelled`。
 struct BlockingSessions {
     started: Arc<Semaphore>,
     release: Arc<Semaphore>,
+    cancellable: bool,
+}
+
+/// 取消后的回合结果：`outcome=cancelled`，`reply` 是半截文本。
+fn cancelled_turn_result() -> AppTurnResult {
+    AppTurnResult {
+        raw_reply: "partial".to_string(),
+        visible_reply: "partial".to_string(),
+        outcome: xiaoo_shared::gateway::TurnOutcome::Cancelled,
+        ..mock_turn_result()
+    }
 }
 
 #[async_trait]
@@ -65,11 +77,11 @@ impl SessionService for BlockingSessions {
 
     async fn run_turn_with_interaction(
         &self,
-        _request: AppTurnRequest,
+        request: AppTurnRequest,
         event_sink: Option<Arc<dyn LoopEventSink>>,
         _interaction_handle: Option<Arc<dyn xiaoo_api::interaction::InteractionHandle>>,
         _channel_file_sender: Option<Arc<dyn xiaoo_shared::channels::ChannelFileSender>>,
-        _cancellation_token: Option<CancellationToken>,
+        cancellation_token: Option<CancellationToken>,
         _tool_event_sink: Option<Arc<dyn xiaoo_api::events::ToolEventSink>>,
     ) -> Result<AppTurnResult, SessionServiceError> {
         if let Some(sink) = event_sink {
@@ -77,7 +89,15 @@ impl SessionService for BlockingSessions {
             sink.on_turn_start(&root, 1);
             sink.on_assistant_message(&root, "working");
         }
-        self.run_turn(_request).await
+        if !self.cancellable {
+            return self.run_turn(request).await;
+        }
+        self.started.add_permits(1);
+        cancellation_token
+            .expect("MCP turns always carry a cancellation token")
+            .cancelled()
+            .await;
+        Ok(cancelled_turn_result())
     }
 }
 
@@ -310,6 +330,7 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
         session_service: Arc::new(BlockingSessions {
             started: started.clone(),
             release: release.clone(),
+            cancellable: false,
         }),
         session_store: Arc::new(InMemorySessionStore::default()),
         chatbot_workspace: workspace.path().to_path_buf(),
@@ -337,6 +358,7 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
             McpOperationDetail::Running {
                 poll_after_ms,
                 snapshot,
+                ..
             },
         ..
     } = initial
@@ -368,6 +390,7 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
     .expect_err("same session must remain busy");
     assert!(busy.contains(&operation_id), "{busy}");
     assert!(busy.contains("agent_status"), "{busy}");
+    assert!(busy.contains("agent_cancel"), "{busy}");
 
     let status_poll = poll_mcp_operation(&state.operations, McpEndpoint::Agent, &operation_id);
     tokio::pin!(status_poll);
@@ -391,7 +414,10 @@ async fn agent_operation_returns_immediately_and_can_be_polled_to_done() {
 }
 
 #[test]
-fn poll_rejects_cross_endpoint_operation_ids() {
+fn poll_and_cancel_reject_empty_unknown_and_cross_endpoint_operation_ids() {
+    let empty = normalize_operation_id("   ").expect_err("empty operation_id must be rejected");
+    assert!(empty.contains("operation_id must not be empty"), "{empty}");
+
     let operations = McpOperationRegistry::default();
     let register = |endpoint, session: &str| {
         operations
@@ -406,13 +432,196 @@ fn poll_rejects_cross_endpoint_operation_ids() {
         (McpEndpoint::Chatbot, McpEndpoint::Agent, &chat_id),
         (McpEndpoint::Agent, McpEndpoint::Chatbot, &agent_id),
     ] {
-        let cross = operations
-            .poll(other, operation_id)
-            .err()
-            .expect("cross endpoint operation must be rejected");
-        assert!(cross.contains("unknown or expired operation_id"), "{cross}");
+        for rejected in [
+            operations.poll(other, operation_id).err(),
+            operations.cancel(other, operation_id).err(),
+        ] {
+            let rejected = rejected.expect("cross endpoint operation must be rejected");
+            assert!(
+                rejected.contains("unknown or expired operation_id"),
+                "{rejected}"
+            );
+        }
         assert!(operations.poll(owner, operation_id).is_ok());
+        assert!(operations.cancel(owner, operation_id).is_ok());
     }
+
+    for rejected in [
+        operations
+            .poll(McpEndpoint::Agent, "mcp_op_never_issued")
+            .err(),
+        operations
+            .cancel(McpEndpoint::Agent, "mcp_op_never_issued")
+            .err(),
+    ] {
+        let rejected = rejected.expect("never-issued operation must be rejected");
+        assert!(
+            rejected.contains("unknown or expired operation_id"),
+            "{rejected}"
+        );
+    }
+}
+
+/// 取消只点火令牌：状态、busy 标记与下一次轮询窗口原样保留，回合收敛后由 `complete()` 落 done。
+#[test]
+fn cancel_fires_the_token_without_touching_state_busy_or_poll_window() {
+    let operations = McpOperationRegistry::default();
+    let session = "mcp_agent_cancel".to_string();
+    let (operation_id, cancellation_token, _initial) = operations
+        .register(
+            McpEndpoint::Agent,
+            session.clone(),
+            PathBuf::from("/tmp"),
+            true,
+        )
+        .expect("register operation");
+    let next_poll_at = |operations: &McpOperationRegistry| {
+        operations
+            .inner
+            .lock()
+            .expect("registry lock")
+            .operations
+            .get(&operation_id)
+            .expect("operation record")
+            .next_poll_at
+    };
+    let poll_window_before = next_poll_at(&operations);
+    assert!(!cancellation_token.is_cancelled());
+
+    let cancelled = operations
+        .cancel(McpEndpoint::Agent, &operation_id)
+        .expect("cancel running operation");
+    assert!(cancellation_token.is_cancelled());
+    // 应答是最小回执：不含快照与回复，状态仍归状态工具。
+    let cancelled_json = serde_json::to_value(cancelled).expect("serialize cancel ack");
+    assert_eq!(cancelled_json["state"], "running");
+    assert_eq!(cancelled_json["cancel_requested"], true);
+    assert!(cancelled_json.get("snapshot").is_none(), "{cancelled_json}");
+    assert!(cancelled_json.get("reply").is_none(), "{cancelled_json}");
+
+    // 取消不改 state：仍停在 queued，只多出 cancel_requested。
+    let after_cancel_json = serde_json::to_value(running_output(&operations, &operation_id))
+        .expect("serialize running status after cancel");
+    assert_eq!(after_cancel_json["state"], "running");
+    assert_eq!(after_cancel_json["snapshot"]["phase"], "queued");
+    assert_eq!(after_cancel_json["cancel_requested"], true);
+
+    // 取消不推进轮询窗口：早到的 poll 仍被服务端 hold。
+    assert!(matches!(
+        operations
+            .poll(McpEndpoint::Agent, &operation_id)
+            .expect("poll after cancel"),
+        McpStatusPoll::Wait { .. }
+    ));
+    assert_eq!(poll_window_before, next_poll_at(&operations));
+
+    // 取消不释放 busy：回合收敛前同会话仍不可提交。
+    let busy = operations
+        .register(
+            McpEndpoint::Agent,
+            session.clone(),
+            PathBuf::from("/tmp"),
+            false,
+        )
+        .expect_err("cancelled operation stays busy until it completes");
+    assert!(busy.contains(&operation_id), "{busy}");
+
+    // 重复取消幂等；回合完成后记录落 done、标志跨 complete() 存活、会话释放。
+    operations
+        .cancel(McpEndpoint::Agent, &operation_id)
+        .expect("repeat cancel is idempotent");
+    operations.complete_success(&operation_id, cancelled_turn_result());
+    let done = operations
+        .cancel(McpEndpoint::Agent, &operation_id)
+        .expect("cancel after completion is a no-op");
+    let done_ack_json = serde_json::to_value(done).expect("serialize done ack");
+    assert_eq!(done_ack_json["state"], "done");
+    assert_eq!(done_ack_json["cancel_requested"], true);
+    assert!(done_ack_json.get("outcome").is_none(), "{done_ack_json}");
+    let McpStatusPoll::Ready(done) = operations
+        .poll(McpEndpoint::Agent, &operation_id)
+        .expect("poll after completion")
+    else {
+        panic!("a completed operation must poll ready immediately");
+    };
+    let done_json = serde_json::to_value(done).expect("serialize done status");
+    assert_eq!(done_json["state"], "done");
+    assert_eq!(done_json["outcome"], "cancelled");
+    assert!(
+        operations
+            .active_for_session(McpEndpoint::Agent, &session)
+            .is_none(),
+        "completion must release the busy marker"
+    );
+}
+
+/// 端到端：取消在途回合后状态工具给出 `outcome=cancelled`、半截 reply 原样带出，且 busy 标记释放。
+#[tokio::test]
+async fn cancel_stops_a_running_turn_and_reports_the_cancelled_outcome() {
+    let workspace = TempDir::new().expect("workspace");
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let state = McpRuntimeState {
+        session_service: Arc::new(BlockingSessions {
+            started: started.clone(),
+            release: release.clone(),
+            cancellable: true,
+        }),
+        session_store: Arc::new(InMemorySessionStore::default()),
+        chatbot_workspace: workspace.path().to_path_buf(),
+        agent_role: None,
+        operations: Arc::new(McpOperationRegistry::default()),
+    };
+
+    let initial = start_mcp_operation(
+        &state,
+        McpEndpoint::Agent,
+        "long task".to_string(),
+        None,
+        Some(workspace.path().to_path_buf()),
+    )
+    .await
+    .expect("agent submission");
+    let operation_id = initial.operation_id.clone();
+    let session_id = initial.session_id.clone();
+
+    let started_permit = tokio::time::timeout(std::time::Duration::from_secs(1), started.acquire())
+        .await
+        .expect("background operation should start")
+        .expect("started semaphore");
+    started_permit.forget();
+
+    let cancelled = cancel_mcp_operation(
+        &state,
+        McpEndpoint::Agent,
+        OperationStatusInput {
+            operation_id: operation_id.clone(),
+        },
+    )
+    .expect("cancel must be accepted");
+    let cancelled_json = serde_json::to_value(cancelled.0).expect("serialize cancel ack");
+    assert_eq!(cancelled_json["state"], "running");
+    assert_eq!(cancelled_json["cancel_requested"], true);
+
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        poll_mcp_operation(&state.operations, McpEndpoint::Agent, &operation_id),
+    )
+    .await
+    .expect("cancelled operation should finish")
+    .expect("operation status");
+    let done_json = serde_json::to_value(done).expect("serialize done status");
+    assert_eq!(done_json["state"], "done");
+    assert_eq!(done_json["outcome"], "cancelled");
+    assert_eq!(done_json["reply"], "partial");
+    assert!(done_json["error"].is_null());
+    assert!(
+        state
+            .operations
+            .active_for_session(McpEndpoint::Agent, &session_id)
+            .is_none(),
+        "cancelled operation must release the session"
+    );
 }
 
 /// XIAOO_ERROR_LOG 是进程级输入,同一测试二进制里的用例并行执行。
@@ -811,12 +1020,14 @@ async fn mcp_transport_requires_endpoint_auth_and_lists_only_chat() {
     let body = String::from_utf8(body.to_vec()).expect("UTF-8 body");
     assert!(body.contains("\"name\":\"chat\""), "{body}");
     assert!(body.contains("\"name\":\"chat_status\""), "{body}");
+    assert!(body.contains("\"name\":\"chat_cancel\""), "{body}");
     assert!(body.contains("web_search and webfetch"), "{body}");
     assert!(body.contains("no file, shell"), "{body}");
     assert!(body.contains("poll chat_status"), "{body}");
     assert!(!body.contains("read files"), "{body}");
     assert!(!body.contains("\"name\":\"agent\""), "{body}");
     assert!(!body.contains("\"name\":\"agent_status\""), "{body}");
+    assert!(!body.contains("\"name\":\"agent_cancel\""), "{body}");
 
     // rmcp 的 `#[tool]` 只接受字面量，两个状态工具的描述只能各写一份，这里锁定逐字一致。
     let chatbot_status = ChatbotMcpServer::tool_router();
@@ -830,6 +1041,19 @@ async fn mcp_transport_requires_endpoint_auth_and_lists_only_chat() {
             .and_then(|tool| tool.description.as_deref()),
         "chat_status and agent_status descriptions must stay verbatim identical"
     );
+    // 取消描述按端点名出自己的状态工具：锁定"只提本端点工具"。
+    let chatbot_cancel = chatbot_status
+        .get(McpEndpoint::Chatbot.cancel_tool())
+        .and_then(|tool| tool.description.as_deref())
+        .expect("chat_cancel description");
+    let agent_cancel = agent_status
+        .get(McpEndpoint::Agent.cancel_tool())
+        .and_then(|tool| tool.description.as_deref())
+        .expect("agent_cancel description");
+    assert!(chatbot_cancel.contains("chat_status"), "{chatbot_cancel}");
+    assert!(!chatbot_cancel.contains("agent_"), "{chatbot_cancel}");
+    assert!(agent_cancel.contains("agent_status"), "{agent_cancel}");
+    assert!(!agent_cancel.contains("chat_"), "{agent_cancel}");
 
     let call = |id: i64, name: &str, arguments: serde_json::Value| {
         let mut request = mcp_post(
@@ -1293,11 +1517,13 @@ async fn agent_endpoint_lists_agent_tools_and_requires_workspace_for_new_call() 
     let body = String::from_utf8(body.to_vec()).expect("UTF-8 body");
     assert!(body.contains("\"name\":\"agent\""), "{body}");
     assert!(body.contains("\"name\":\"agent_status\""), "{body}");
+    assert!(body.contains("\"name\":\"agent_cancel\""), "{body}");
     assert!(body.contains("file, shell, skill, plugin"), "{body}");
     assert!(body.contains("absolute existing workspace"), "{body}");
     assert!(body.contains("poll agent_status"), "{body}");
     assert!(!body.contains("\"name\":\"chat\""), "{body}");
     assert!(!body.contains("\"name\":\"chat_status\""), "{body}");
+    assert!(!body.contains("\"name\":\"chat_cancel\""), "{body}");
 
     let called = router
         .clone()

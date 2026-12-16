@@ -8,6 +8,7 @@ mod runtime_services;
 mod source_loader;
 pub mod tool_input;
 
+pub use builtin::max_uninterruptible_tool_timeout_ms;
 pub use builtin::{
     checkpoint_todos, open_todo_lines, restore_checkpoint_todos, CheckpointTodoItem,
 };
