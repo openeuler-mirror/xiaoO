@@ -408,6 +408,114 @@ export XIAOO_LLM_FORCE_HTTP1=1   # daemon / CLI / TUI that talks to the gateway
   twice on purpose — `mcp` must not depend on `llm-client` for three lines of
   env parsing; keep the two copies in sync.
 
+### Streaming Read Deadlines and Retries
+
+The streaming path has **no overall wall-clock budget**: liveness is enforced
+only at the I/O boundary, so a slow-but-alive model can stream for as long as it
+keeps producing bytes. What *is* bounded is how long the client waits without
+progress. All three knobs are read once, at the first streaming call.
+
+| Variable | Default | Covers |
+|----------|---------|---------|
+| `XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS` | `300` | Response head (connection/TLS included) and the first body chunk; each phase gets its own budget. Error-body reads use it too, but are capped at `60 s` (`min(first-chunk, 60 s)`). |
+| `XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS` | `300` | Maximum gap between two body chunks once data is flowing. Any non-empty chunk — including an SSE ping comment — resets it. |
+| `XIAOO_LLM_STREAM_MAX_RETRIES` | `3` | Transport retries after the initial attempt, i.e. 4 attempts in total. Capped at `10`; rate-limited attempts draw from a separate allowance of `5` (larger than the default `3`, smaller than the cap). |
+
+```bash
+# Slow prefill on a large context: give the first token more room.
+export XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS=1800
+
+# Fail fast instead of waiting out four 5-minute attempts.
+export XIAOO_LLM_STREAM_MAX_RETRIES=0
+```
+
+- **Any value that parses to zero disables the configured deadline**
+  (`..._TIMEOUT_SECS` only — `0`, `00`, `+0` all count). "Disabled" is not
+  "unbounded": the streaming path has no overall budget, so each read keeps a
+  safety ceiling — `3600 s` for the response head and body chunks — otherwise a
+  half-open connection would pin a caller that has no cancellation path (a
+  daemon turn, a cron job) forever. An unparsable value falls back to the
+  default and logs a warning, so a typo neither silently disables liveness nor
+  goes unnoticed.
+- **Error-body reads are capped at `60 s` regardless of the knobs**: an error
+  or protocol-mismatch payload is small, so raising the first-chunk knob for a
+  slow prefill must not stretch it, and turning the knob *off* must not make it
+  laxer than the default. The read is bounded by `min(first-chunk, 60 s)`.
+- `XIAOO_LLM_STREAM_MAX_RETRIES` above `10` is clamped (and logged): streams
+  have no overall budget, so an unbounded retry count would turn a stalled
+  gateway into an endless loop. The ACP `[limits] retry_count` is clamped to
+  the same `10` for the same reason — the clamp and its warning live in
+  `run_stream_with_policy`.
+- Read through a `LazyLock`: set them **before the first LLM call** — in
+  practice before the process starts. The daemon must be restarted for a
+  change to take effect.
+- A timeout is a retryable error, so a chain that ends on a timeout surfaces as
+  `LLM request failed after <n> attempts: <hint>; last error: timeout`. The
+  hint **leads** the message: the TUI keeps only the first line and caps it at
+  400 characters, so guidance appended after a long transport error would be
+  truncated away. It is built from the evidence the failing read left behind —
+  the phase that stalled and the deadline that actually bounded it, not the
+  process-wide defaults — so a knob set to `0` is reported as off together with
+  the ceiling that still applies to *that* phase, and a capped error body is
+  reported as capped (raising the knob past `60 s` buys nothing). Only the knob
+  that governs the stalled phase is named, so an error-body stall never points
+  at the idle knob. It names the
+  retry knob only when `XIAOO_LLM_STREAM_MAX_RETRIES` really governs the chain
+  (the ACP `[limits] retry_count` path owns its own count), and it points at the
+  error log only when a block was actually written. The evidence clauses render
+  operator-supplied second counts, so a hint that would not survive the 400
+  character cut falls back to the fixed-length generic one instead of losing
+  its tail.
+- A chain that stops **without** a retry — zero retries, or a caller that
+  refuses to restart an append-only stream that already emitted output — keeps
+  the raw error kind (`timeout`), because the ACP path and the wrapper's
+  error-hook recovery gate both key on it. The hint then goes to the log
+  instead of the message: `tracing` for the process log and a
+  `source=llm_stream_timeout_hint` block in the shared error log the TUI
+  already points at, so `XIAOO_LLM_STREAM_MAX_RETRIES=0` still leaves the
+  knobs discoverable. The `source=llm_stream_timeout` block is still written
+  either way.
+- The failing phase (`response_head`, `first_body`, `stream_idle`,
+  `error_body`), the attempt number, the request id (when the response head
+  carried one), the effective deadline and the number of bytes already
+  received are written to the shared error log as a `source=llm_stream_timeout`
+  block — see [Shared Error Log](#shared-error-log).
+- Because there is no overall budget, the worst case before a stream is
+  abandoned is `attempts × (first-chunk + idle)`. With the defaults that is
+  roughly 40 minutes; the CLI caps a turn at 600 s
+  (`apps/endside/src/cli/deadline.rs`) and cron jobs carry their own timeout,
+  but an interactive TUI/daemon turn has no such ceiling — use `Esc` to cancel,
+  or lower `XIAOO_LLM_STREAM_MAX_RETRIES`.
+- Every built-in streaming provider goes through these deadlines — the
+  OpenAI-compatible, Anthropic, Gemini, Ollama **and** Responses providers all
+  read their body chunks through `next_stream_chunk` and send their request
+  head through `execute_stream_request`. Custom providers must enforce
+  equivalent transport deadlines themselves.
+- Non-streaming calls are unaffected: they keep their own fixed budgets
+  (180 s per attempt, 360 s overall) and the background compaction call keeps
+  `[compact] summary_llm_attempt_timeout_secs`.
+- Implementation: `crates/llm-client/src/request_policy.rs`.
+
+### Shared Error Log
+
+Several subsystems append structured blocks to one file, so a single failure
+keeps all of its evidence together:
+
+```bash
+export XIAOO_ERROR_LOG=/var/log/xiaoo/error.log   # default: ~/.xiaoo/log/error.log
+```
+
+- Blocks are framed with a `source=<name>` banner so they can be grepped:
+  `llm_stream_timeout` (streaming read deadline elapsed — carries the phase,
+  the attempt number, the request id, the effective deadline and how many
+  bytes had arrived), `llm_stream_timeout_hint` (the tuning hint for a chain
+  that stopped without a retry, so the raw `timeout` error still leaves the
+  knobs behind), `llm_stream_error` (the transport failed mid-stream —
+  carries URL, status, headers and the reqwest cause chain), `mcp_operation`,
+  and the TUI's own error entries.
+- Created and kept at mode `0600`: blocks carry endpoints and request ids.
+- Implementation: `crates/agent-types/src/common/error_log.rs`.
+
 ### Request Admission Gate: `[llm.rate_limit]` (Daemon only)
 
 > ⚠️ **Daemon-only**: `[llm.rate_limit]` is parsed **only by the daemon**

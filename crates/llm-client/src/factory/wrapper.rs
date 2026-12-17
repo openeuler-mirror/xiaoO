@@ -747,11 +747,14 @@ impl LlmProviderWrapper {
                 Some(policy) => {
                     crate::request_policy::run_with_budget(
                         |_| self.inner.complete(request),
-                        policy.attempt_timeout,
-                        policy.overall_timeout,
-                        policy.retry_count,
-                        policy.retry_count,
-                        None,
+                        crate::request_policy::RetryPolicy {
+                            attempt_budget: policy.attempt_timeout,
+                            overall_budget: policy.overall_timeout,
+                            max_retries: policy.retry_count,
+                            rate_limit_retries: policy.retry_count,
+                            backoff_cap: None,
+                            timeout_hint: crate::request_policy::TimeoutHint::None,
+                        },
                         || true,
                     )
                     .await
@@ -787,14 +790,15 @@ impl LlmProviderWrapper {
         };
         match self.transport_policy() {
             Some(policy) => {
-                crate::request_policy::run_with_budget(
+                crate::request_policy::run_stream_with_policy(
                     call,
-                    None,
-                    None,
-                    policy.retry_count,
-                    policy.retry_count,
-                    None,
                     can_retry,
+                    crate::request_policy::StreamRetries {
+                        transport: policy.retry_count,
+                        rate_limited: policy.retry_count,
+                    },
+                    // The ACP policy owns the retry count, so the hint must not name the env knob.
+                    crate::request_policy::TimeoutHint::Stream { env_retries: None },
                 )
                 .await
             }
