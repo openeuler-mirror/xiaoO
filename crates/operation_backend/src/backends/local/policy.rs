@@ -780,30 +780,41 @@ fn normalize_for_write(path: &Path) -> Result<PathBuf, OperationError> {
     let mut existing = normalized.as_path();
     let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
     loop {
-        match std::fs::canonicalize(existing) {
-            Ok(canonical) => {
-                let mut resolved = normalize_absolute_host_path(canonical.as_path())?;
-                for part in tail.iter().rev() {
-                    resolved.push(part);
+        // `canonicalize` also reports NotFound for a dangling symlink (the
+        // entry exists, but its target does not). Check the entry itself
+        // first and fail closed when an existing component cannot be
+        // resolved; only a genuinely absent component may be walked past.
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => match std::fs::canonicalize(existing) {
+                Ok(canonical) => {
+                    let mut resolved = normalize_absolute_host_path(canonical.as_path())?;
+                    for part in tail.iter().rev() {
+                        resolved.push(part);
+                    }
+                    return Ok(resolved);
                 }
-                return Ok(resolved);
-            }
-            // Only a missing component means "keep walking up". Any other
-            // canonicalize failure (permission, symlink loop, ...) must not
-            // degrade the path to a lexical check, otherwise an unresolved
-            // ancestor could silently escape the writable roots.
+                Err(error) => {
+                    return Err(OperationError::InvalidPath {
+                        message: format!("cannot resolve path {}: {error}", existing.display()),
+                    });
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(OperationError::InvalidPath {
-                    message: format!("cannot resolve path {}: {error}", existing.display()),
+                    message: format!("cannot stat path {}: {error}", existing.display()),
                 });
             }
         }
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-            return Ok(normalized);
+            return Err(OperationError::InvalidPath {
+                message: format!("cannot resolve path without parent: {}", existing.display()),
+            });
         };
         if parent == existing {
-            return Ok(normalized);
+            return Err(OperationError::InvalidPath {
+                message: format!("cannot resolve path without parent: {}", existing.display()),
+            });
         }
         tail.push(name);
         existing = parent;

@@ -511,6 +511,60 @@ fn cancelled_pool_queued_write_does_not_open_a_file() {
     );
 }
 
+/// A dangling symlink under the writable root cannot be resolved, so write
+/// admission must fail closed instead of treating it as an absent component.
+#[cfg(unix)]
+#[test]
+fn create_dir_all_through_dangling_symlink_ancestor_is_denied() {
+    let root = test_root();
+    let workspace = root.join("workspace");
+    let temp = workspace.join("tmp");
+    let missing_target = root.join("missing-target");
+    let fs = filesystem(root.as_path());
+    let link = temp.join("link");
+    std::os::unix::fs::symlink(missing_target.as_path(), link.as_path()).unwrap();
+
+    let escaped = link.join("deep").join("dir");
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.create_dir_all(&BackendPath::from_raw(escaped.display().to_string())));
+
+    let target_created = missing_target.join("deep").exists();
+    let _ = std::fs::remove_dir_all(root.as_path());
+    assert!(
+        matches!(result, Err(OperationError::InvalidPath { .. })),
+        "expected fail-closed invalid path, got {result:?}"
+    );
+    assert!(
+        !target_created,
+        "create_dir_all followed a dangling symlink"
+    );
+}
+
+/// Multi-level creation inside the writable root must still be allowed after
+/// resolving the deepest existing ancestor.
+#[cfg(unix)]
+#[test]
+fn create_dir_all_multilevel_inside_workspace_is_allowed() {
+    let root = test_root();
+    let workspace = root.join("workspace");
+    let fs = filesystem(root.as_path());
+    let new_dir = workspace.join("tmp").join("new").join("deep").join("dir");
+
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.create_dir_all(&BackendPath::from_raw(new_dir.display().to_string())));
+
+    assert!(
+        result.is_ok(),
+        "expected allowed create_dir_all, got {result:?}"
+    );
+    assert!(new_dir.is_dir());
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
 /// A symlink under the writable root must not let `create_dir_all` build a
 /// path outside it when the intermediate components do not exist yet.
 #[cfg(unix)]
