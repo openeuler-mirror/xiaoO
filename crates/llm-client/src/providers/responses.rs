@@ -398,26 +398,21 @@ impl ResponsesProvider {
         Ok(body)
     }
 
-    async fn send(
+    fn build_request(
         &self,
         request: &LlmRequest,
         stream: bool,
-    ) -> Result<reqwest::Response, LlmError> {
-        let response = self
-            .client
+    ) -> Result<reqwest::Request, LlmError> {
+        self.client
             .post(self.endpoint.clone())
             .headers(self.headers.clone())
             .bearer_auth(&self.key)
             .json(&self.body(request, stream)?)
-            .send()
-            .await
-            .map_err(|err| {
-                if err.is_timeout() {
-                    LlmError::Timeout
-                } else {
-                    LlmError::HttpError("Responses connection failed".into())
-                }
-            })?;
+            .build()
+            .map_err(send_error)
+    }
+
+    fn classify(&self, response: reqwest::Response) -> Result<reqwest::Response, LlmError> {
         let mut redactor = crate::error::ErrorRedactor::new(self.endpoint.as_str(), &self.key);
         redactor.headers(&self.headers);
         redactor.headers(response.headers());
@@ -440,6 +435,26 @@ impl ResponsesProvider {
                 status.as_u16()
             ))),
         }
+    }
+
+    async fn send(&self, request: &LlmRequest) -> Result<reqwest::Response, LlmError> {
+        let response = self
+            .client
+            .execute(self.build_request(request, false)?)
+            .await
+            .map_err(send_error)?;
+        self.classify(response)
+    }
+
+    /// Streaming head under the shared first-chunk deadline.
+    async fn send_stream(&self, request: &LlmRequest) -> Result<reqwest::Response, LlmError> {
+        let response = crate::request_policy::execute_stream_request(
+            &self.client,
+            self.build_request(request, true)?,
+            send_error,
+        )
+        .await?;
+        self.classify(response)
     }
 
     fn parse(&self, reply: Value) -> Result<LlmResponse, LlmError> {
@@ -569,10 +584,18 @@ fn interrupted() -> LlmError {
     }
 }
 
+fn send_error(err: reqwest::Error) -> LlmError {
+    if err.is_timeout() {
+        LlmError::Timeout
+    } else {
+        LlmError::HttpError("Responses connection failed".into())
+    }
+}
+
 #[async_trait]
 impl LlmProvider for ResponsesProvider {
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        let mut response = self.send(request, false).await?;
+        let mut response = self.send(request).await?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| interrupted())? {
             if body.len() + chunk.len() > MAX_REPLY_BYTES {
@@ -588,11 +611,18 @@ impl LlmProvider for ResponsesProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        let mut response = self.send(request, true).await?;
+        let response = self.send_stream(request).await?;
         let mut buffer = Vec::new();
         let mut data = Vec::new();
         let mut total_bytes = 0;
-        while let Some(chunk) = response.chunk().await.map_err(|_| interrupted())? {
+        let mut body = response.bytes_stream();
+        loop {
+            let Some(chunk) =
+                crate::request_policy::next_stream_chunk(&mut body, total_bytes).await?
+            else {
+                break;
+            };
+            let chunk = chunk.map_err(|_| interrupted())?;
             total_bytes += chunk.len();
             if total_bytes > MAX_REPLY_BYTES {
                 return Err(malformed());

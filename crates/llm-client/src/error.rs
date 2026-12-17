@@ -50,6 +50,14 @@ pub(crate) fn record_model_timeout() {
     let _ = MODEL_FAILURE.try_with(|slot| slot.borrow_mut().timed_out = true);
 }
 
+/// Request id recorded for the running attempt, when the response head carried one.
+pub(crate) fn current_request_id() -> Option<String> {
+    MODEL_FAILURE
+        .try_with(|slot| slot.borrow().request_id.clone())
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn record_model_response(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,

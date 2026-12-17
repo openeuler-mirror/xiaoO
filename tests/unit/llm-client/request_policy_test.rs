@@ -1,5 +1,31 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Pinned deadlines plus a per-test log file; keep the `TempDir` alive.
+fn read_policy(
+    first_chunk: Option<Duration>,
+    idle: Option<Duration>,
+) -> (StreamReadPolicy, tempfile::TempDir) {
+    let log_dir = tempfile::tempdir().unwrap();
+    let policy = StreamReadPolicy {
+        deadlines: StreamDeadlines { first_chunk, idle },
+        timeout_log: Some(log_dir.path().join("error.log")),
+    };
+    (policy, log_dir)
+}
+
+/// Evidence of a logged idle stall, for the hint assertions below.
+fn idle_evidence(block_logged: bool) -> StreamTimeoutEvidence {
+    StreamTimeoutEvidence {
+        block_logged,
+        phase: Some(StreamTimeoutPhase::StreamIdle),
+        deadlines: Some(StreamDeadlines {
+            first_chunk: Some(Duration::from_secs(300)),
+            idle: Some(Duration::from_secs(300)),
+        }),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn hung_calls_stop_at_overall_budget() {
     let calls = AtomicU32::new(0);
@@ -98,28 +124,8 @@ fn backoff_jitter_spreads_and_stays_within_twenty_percent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_headers_and_prefill_use_independent_io_budgets() {
-    let calls = AtomicU32::new(0);
-    let started = tokio::time::Instant::now();
-    let result = run_stream(|_| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        async {
-            tokio::time::sleep(Duration::from_secs(50)).await;
-            let mut body = Box::pin(futures::stream::once(async {
-                tokio::time::sleep(Duration::from_secs(50)).await;
-                Ok::<_, LlmError>(vec![1u8])
-            }));
-            next_stream_chunk(&mut body, 0).await?.unwrap()
-        }
-    })
-    .await;
-    assert_eq!(result.unwrap(), vec![1]);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(started.elapsed(), Duration::from_secs(100));
-}
-
-#[tokio::test(start_paused = true)]
 async fn raw_ping_chunks_keep_slow_body_reads_alive() {
+    let (policy, _log) = read_policy(Some(Duration::from_secs(60)), Some(Duration::from_secs(60)));
     let started = tokio::time::Instant::now();
     let mut body = Box::pin(async_stream::stream! {
         tokio::time::sleep(Duration::from_secs(23)).await;
@@ -130,7 +136,10 @@ async fn raw_ping_chunks_keep_slow_body_reads_alive() {
         }
     });
     let mut received = 0;
-    while let Some(chunk) = next_stream_chunk(&mut body, received).await.unwrap() {
+    while let Some(chunk) = next_stream_chunk_with(&mut body, received, policy.clone())
+        .await
+        .unwrap()
+    {
         received += chunk.unwrap().len();
     }
     assert!(received > 0);
@@ -138,38 +147,46 @@ async fn raw_ping_chunks_keep_slow_body_reads_alive() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stalled_first_body_read_times_out_at_sixty_seconds() {
-    let started = tokio::time::Instant::now();
-    let mut body = futures::stream::pending::<Result<Vec<u8>, LlmError>>();
-    assert!(matches!(
-        next_stream_chunk(&mut body, 0).await,
-        Err(LlmError::Timeout)
-    ));
-    assert_eq!(started.elapsed(), Duration::from_secs(60));
-}
-
-#[tokio::test(start_paused = true)]
-async fn stalled_flowing_body_times_out_at_thirty_seconds() {
-    let started = tokio::time::Instant::now();
-    let mut body = futures::stream::pending::<Result<Vec<u8>, LlmError>>();
-    assert!(matches!(
-        next_stream_chunk(&mut body, 10).await,
-        Err(LlmError::Timeout)
-    ));
-    assert_eq!(started.elapsed(), Duration::from_secs(30));
+async fn stalled_body_reads_time_out_at_their_phase_deadline() {
+    // Bytes already received, and the deadline of the phase governing the read.
+    for (bytes_received, deadline) in [(0, 600), (10, 300)] {
+        let (policy, _log) = read_policy(
+            Some(Duration::from_secs(600)),
+            Some(Duration::from_secs(300)),
+        );
+        let started = tokio::time::Instant::now();
+        let mut body = futures::stream::pending::<Result<Vec<u8>, LlmError>>();
+        assert!(matches!(
+            next_stream_chunk_with(&mut body, bytes_received, policy).await,
+            Err(LlmError::Timeout)
+        ));
+        assert_eq!(started.elapsed(), Duration::from_secs(deadline));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn stalled_transport_retries_at_most_three_times() {
+    let (policy, _log) = read_policy(Some(Duration::from_secs(60)), Some(Duration::from_secs(30)));
     let calls = AtomicU32::new(0);
-    let result: Result<(), _> = run_stream(|_| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        async {
-            let mut body = futures::stream::pending::<Result<Vec<u8>, LlmError>>();
-            next_stream_chunk(&mut body, 0).await?;
-            Ok(())
-        }
-    })
+    let result: Result<(), _> = run_stream_with_policy(
+        |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let policy = policy.clone();
+            async move {
+                let mut body = futures::stream::pending::<Result<Vec<u8>, LlmError>>();
+                next_stream_chunk_with(&mut body, 0, policy).await?;
+                Ok(())
+            }
+        },
+        || true,
+        StreamRetries {
+            transport: 3,
+            rate_limited: MAX_STREAM_RATE_LIMIT_RETRIES,
+        },
+        TimeoutHint::Stream {
+            env_retries: Some(3),
+        },
+    )
     .await;
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(matches!(
@@ -193,8 +210,8 @@ async fn stream_rate_limited_retries_draw_their_own_allowance() {
         }
     })
     .await;
-    // One initial attempt plus the dedicated rate-limit allowance; the plain
-    // transport cap of MAX_STREAM_RETRIES would have stopped at four calls.
+    // One initial attempt plus the dedicated rate-limit allowance; the default
+    // transport cap would have stopped at four calls.
     assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert!(matches!(
         result,
@@ -252,4 +269,91 @@ async fn non_stream_rate_limited_waits_stay_inside_overall_budget() {
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_secs(300));
     assert!(elapsed < REQUEST_OVERALL_BUDGET);
+}
+
+#[test]
+fn env_deadline_reads_the_process_env() {
+    // A dedicated key: the real knobs are read once per process.
+    const KEY: &str = "XIAOO_TEST_STREAM_DEADLINE_SECS";
+    const DEFAULT: u64 = 600;
+
+    temp_env::with_var_unset(KEY, || {
+        assert_eq!(
+            env_deadline(KEY, DEFAULT),
+            Some(Duration::from_secs(DEFAULT))
+        );
+    });
+    // Any value parsing to zero disables the deadline, a typo must not.
+    for (raw, expected) in [
+        ("120", Some(120)),
+        ("  120  ", Some(120)),
+        ("0", None),
+        ("00", None),
+        ("ten minutes", Some(DEFAULT)),
+    ] {
+        temp_env::with_var(KEY, Some(raw), || {
+            assert_eq!(
+                env_deadline(KEY, DEFAULT),
+                expected.map(Duration::from_secs),
+                "value {raw:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn exhausted_message_advertises_stream_knobs_only_for_stream_timeouts() {
+    let hint = TimeoutHint::Stream {
+        env_retries: Some(3),
+    };
+    let stream = exhausted_message(&LlmError::Timeout, hint, idle_evidence(true));
+    for knob in [
+        "XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS",
+        "XIAOO_LLM_STREAM_MAX_RETRIES",
+    ] {
+        assert!(stream.contains(knob), "{stream}");
+    }
+    assert!(stream.contains("source=llm_stream_timeout"), "{stream}");
+    // The TUI keeps only the first line, under a 400-character cut.
+    assert!(!stream.contains('\n'), "{stream}");
+    const TUI_MAX_SUMMARY_CHARS: usize = 400;
+    const OUTER_PREFIX: &str = "core runtime execution failed: LLM provider error: ";
+    let chain = LlmError::RetryExhausted {
+        attempts: 11,
+        message: stream.clone(),
+        timed_out: true,
+    }
+    .to_string();
+    assert!(
+        chain.len() + OUTER_PREFIX.len() <= TUI_MAX_SUMMARY_CHARS,
+        "{} chars: {chain}",
+        chain.len() + OUTER_PREFIX.len()
+    );
+
+    // No block on disk means no pointer to it.
+    let unlogged = exhausted_message(&LlmError::Timeout, hint, idle_evidence(false));
+    assert!(!unlogged.contains("error.log"), "{unlogged}");
+    // A timeout that arrived by another route never writes that block.
+    let foreign = exhausted_message(
+        &LlmError::HttpError("Request timeout: stalled".into()),
+        hint,
+        idle_evidence(true),
+    );
+    assert!(!foreign.contains("source=llm_stream_timeout"), "{foreign}");
+    // The ACP policy owns the retry count, so the env knob does nothing.
+    let acp = exhausted_message(
+        &LlmError::Timeout,
+        TimeoutHint::Stream { env_retries: None },
+        idle_evidence(true),
+    );
+    assert!(!acp.contains("XIAOO_LLM_STREAM_MAX_RETRIES"), "{acp}");
+    // Non-streaming paths own their guidance; a non-timeout has nothing to tune.
+    assert_eq!(
+        exhausted_message(&LlmError::Timeout, TimeoutHint::None, idle_evidence(true)),
+        "timeout"
+    );
+    assert_eq!(
+        exhausted_message(&LlmError::Cancelled, hint, idle_evidence(true)),
+        "cancelled"
+    );
 }

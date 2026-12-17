@@ -455,19 +455,42 @@ deadline so one hung call cannot consume the entire turn. Background work
 overall. Retries back off exponentially from 200 ms and a `Retry-After` hint is
 honoured up to a 5-second cap.
 
-Streaming calls have **no total budget**: liveness is enforced per read. The
-first byte is allowed **60 seconds** for the response head and again for the
-first chunk (slow prefill), then each chunk gap must stay under **30 seconds**.
-These are separate phase budgets: response headers start a fresh first-body-byte
-wait; connection and header waiting do not consume the body's 60-second budget.
-Every nonempty body chunk resets the idle timer, including SSE keep-alives,
-reasoning/tool-call data and incomplete frames. Concurrent requests have
-independent timers, and healthy streams have no total duration limit.
-Deadlines are enforced by each provider's actual HTTP send/read operations;
-there is no outer activity-reporting watchdog or task-local reporting contract.
-Custom providers must enforce equivalent transport deadlines themselves.
-Streaming allows at most **3 retries**, so a dead peer is cut off instead of
-pinning the interactive path.
+Streaming calls have **no total budget**: liveness is enforced per read. By
+default the first byte is allowed **300 seconds** for the response head and
+again for the first chunk (slow prefill), then each chunk gap must stay under
+**300 seconds**. These are separate phase budgets: response headers start a
+fresh first-body-byte wait; connection and header waiting do not consume the
+body's first-chunk budget. Every nonempty body chunk resets the idle timer,
+including SSE keep-alives, reasoning/tool-call data and incomplete frames.
+Concurrent requests have independent timers, and healthy streams have no total
+duration limit. Deadlines are enforced by each provider's actual HTTP send/read
+operations; there is no outer activity-reporting watchdog or task-local
+reporting contract. Custom providers must enforce equivalent transport
+deadlines themselves. Streaming allows at most **3 retries** by default — but
+because there is no total budget, a peer that never answers is only cut off
+after roughly `attempts × (first-chunk + idle)`, i.e. about **40 minutes** with
+the defaults (4 × 600 s). Lower `XIAOO_LLM_STREAM_MAX_RETRIES`, or the two
+deadlines, when a stalled gateway must fail fast.
+
+All three numbers are tunable through the environment — read once, before the
+first LLM call, so the daemon must be restarted for a change to take effect:
+
+| Variable | Default | Covers |
+|----------|---------|---------|
+| `XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS` | `300` | Response head and first body chunk (each gets its own budget); error-body reads use it but are capped at 60 s |
+| `XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS` | `300` | Gap between two body chunks once data is flowing |
+| `XIAOO_LLM_STREAM_MAX_RETRIES` | `3` | Transport retries after the initial attempt (4 attempts in total) |
+
+`0` disables a deadline down to a safety ceiling (3600 s for the response head
+and body chunks); a retry count above `10` is clamped. Error-body reads are
+always capped at 60 s, so neither knob can stretch them. An unparsable value
+falls back to the default and logs a warning. When a stream times out, the
+exhausted chain leads with a one-line hint naming the phase that stalled, the
+deadline that actually bounded it and the knob to raise, and a
+`source=llm_stream_timeout` block lands in the shared error log. A chain that
+stops without a retry keeps the raw `timeout` error and writes the same
+guidance as a `source=llm_stream_timeout_hint` block instead. See
+[Streaming Read Deadlines and Retries](./config_file_guide.md#streaming-read-deadlines-and-retries).
 
 Transient transport, stream, rate-limit and recoverable server errors are
 retried; authentication/configuration errors and cancellation are not.

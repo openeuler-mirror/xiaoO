@@ -365,6 +365,29 @@ mod wrapper_tests {
         caps: ProviderCapabilities,
     }
 
+    /// The provider-side read deadline this mock models.
+    const MODELLED_FIRST_CHUNK_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Pinned so attempt counts do not depend on `XIAOO_LLM_STREAM_MAX_RETRIES`.
+    const PINNED_STREAM_RETRIES: u32 = 3;
+
+    fn pinned_stream_policy() -> crate::RequestPolicy {
+        crate::RequestPolicy {
+            max_tokens: None,
+            background_max_tokens: None,
+            attempt_timeout: None,
+            overall_timeout: None,
+            retry_count: PINNED_STREAM_RETRIES,
+        }
+    }
+
+    fn assert_pinned_stream_attempts(error: LlmError) {
+        assert!(matches!(
+            error,
+            LlmError::RetryExhausted { attempts, .. } if attempts == PINNED_STREAM_RETRIES + 1
+        ));
+    }
+
     impl PendingStreamProvider {
         fn new() -> Arc<Self> {
             Arc::new(Self {
@@ -386,11 +409,7 @@ mod wrapper_tests {
             _on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
         ) -> Result<LlmResponse, LlmError> {
             *self.captured.lock().unwrap() = Some(request.clone());
-            // The provider layer owns stream liveness (no total budget in the
-            // retry policy), so model the tiered read deadline here: a stalled
-            // stream is cut at the first-chunk budget instead of pending
-            // forever, which keeps the retry loop terminating.
-            tokio::time::sleep(crate::request_policy::STREAM_FIRST_CHUNK_TIMEOUT).await;
+            tokio::time::sleep(MODELLED_FIRST_CHUNK_BUDGET).await;
             Err(LlmError::Timeout)
         }
 
@@ -1327,32 +1346,25 @@ mod wrapper_tests {
             mock,
             vec![RecoverErrorHooker::boxed("agent", "stream-fallback")],
             "agent",
-        );
+        )
+        .with_request_policy(pinned_stream_policy());
         let result = wrapper
             .complete_stream(&make_request("hi"), &|_| {})
             .await
             .unwrap_err();
-        assert!(matches!(
-            result,
-            LlmError::RetryExhausted { attempts, .. }
-                if attempts == crate::request_policy::MAX_STREAM_RETRIES + 1
-        ));
+        assert_pinned_stream_attempts(result);
     }
 
     /// Stream: without a runtime view, errors propagate directly.
     #[tokio::test]
     async fn stream_no_runtime_error_propagates() {
         let mock = MockLlmProvider::err(LlmError::Timeout);
-        let wrapper = wrapper_without_runtime(mock);
+        let wrapper = wrapper_without_runtime(mock).with_request_policy(pinned_stream_policy());
         let err = wrapper
             .complete_stream(&make_request("hi"), &|_| {})
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            LlmError::RetryExhausted { attempts, .. }
-                if attempts == crate::request_policy::MAX_STREAM_RETRIES + 1
-        ));
+        assert_pinned_stream_attempts(err);
     }
 
     #[tokio::test]
@@ -1377,7 +1389,8 @@ mod wrapper_tests {
     }
     #[tokio::test(start_paused = true)]
     async fn hung_stream_exhausts_budget_and_resets_each_retry() {
-        let wrapper = wrapper_without_runtime(PendingStreamProvider::new());
+        let wrapper = wrapper_without_runtime(PendingStreamProvider::new())
+            .with_request_policy(pinned_stream_policy());
         let resets = AtomicUsize::new(0);
         let started = tokio::time::Instant::now();
         let error = wrapper
@@ -1388,28 +1401,18 @@ mod wrapper_tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(
-            error,
-            LlmError::RetryExhausted { attempts, .. }
-                if attempts == crate::request_policy::MAX_STREAM_RETRIES + 1
-        ));
+        assert_pinned_stream_attempts(error);
         assert_eq!(
             resets.load(Ordering::SeqCst),
-            crate::request_policy::MAX_STREAM_RETRIES as usize
+            PINNED_STREAM_RETRIES as usize
         );
-        // Attempts run to the provider's first-chunk deadline; the retry
-        // backoff adds a small fixed amount on top.
-        assert!(
-            started.elapsed()
-                >= std::time::Duration::from_secs(
-                    (crate::request_policy::MAX_STREAM_RETRIES as u64 + 1)
-                        * crate::request_policy::STREAM_FIRST_CHUNK_TIMEOUT.as_secs()
-                )
-        );
+        // Attempts run to the modelled first-chunk deadline plus a small backoff.
+        assert!(started.elapsed() >= MODELLED_FIRST_CHUNK_BUDGET * (PINNED_STREAM_RETRIES + 1));
     }
     #[tokio::test(start_paused = true)]
     async fn cancelling_during_retry_stops_the_remaining_budget() {
-        let wrapper = wrapper_without_runtime(PendingStreamProvider::new());
+        let wrapper = wrapper_without_runtime(PendingStreamProvider::new())
+            .with_request_policy(pinned_stream_policy());
         let started = tokio::time::Instant::now();
         let error = wrapper
             .complete_stream_scoped_with_cancel(None, &make_request("hi"), &|_| {}, async {
