@@ -21,9 +21,12 @@ pub(crate) const REQUEST_TOTAL_BUDGET: Duration = Duration::from_secs(180);
 /// (600s) so one hung call cannot consume the whole turn budget.
 pub(crate) const REQUEST_OVERALL_BUDGET: Duration = Duration::from_secs(360);
 
-/// Retry allowance for a background call: exactly two attempts, no overall
-/// budget — the per-attempt timeout and capped backoff bound the wall clock.
+/// Retry allowance for background transport errors.
 pub(crate) const BACKGROUND_MAX_RETRIES: u32 = 1;
+
+/// Allow a second quota window if the first retry is still rate-limited.
+/// Background calls have no overall deadline, so keep this allowance small.
+const BACKGROUND_RATE_LIMIT_RETRIES: u32 = 2;
 
 /// Default per-attempt timeout for a background non-streaming call; the
 /// `[compact] summary_llm_attempt_timeout_secs` default derives from it.
@@ -442,7 +445,7 @@ pub(crate) struct RetryPolicy {
     pub(crate) max_retries: u32,
     /// Retries after the initial attempt, for `RateLimited`.
     pub(crate) rate_limit_retries: u32,
-    /// Backoff ceiling; `None` = the per-error default.
+    /// Optional ceiling on transport backoff after jitter.
     pub(crate) backoff_cap: Option<Duration>,
     pub(crate) timeout_hint: TimeoutHint,
 }
@@ -460,14 +463,13 @@ impl RetryPolicy {
         }
     }
 
-    /// Background non-streaming: two attempts, caller-supplied per-attempt
-    /// budget, capped backoff.
+    /// Background calls use a caller-supplied timeout for each attempt.
     pub(crate) fn background(attempt_timeout: Duration) -> Self {
         Self {
             attempt_budget: Some(attempt_timeout),
             overall_budget: None,
             max_retries: BACKGROUND_MAX_RETRIES,
-            rate_limit_retries: BACKGROUND_MAX_RETRIES,
+            rate_limit_retries: BACKGROUND_RATE_LIMIT_RETRIES,
             backoff_cap: Some(MAX_RETRY_BACKOFF),
             timeout_hint: TimeoutHint::None,
         }
@@ -494,9 +496,8 @@ where
     run_with_budget(call, RetryPolicy::non_streaming(), || true).await
 }
 
-/// Background variant of [`run`]: two attempts with a caller-supplied
-/// per-attempt budget; backoff is capped at [`MAX_RETRY_BACKOFF`] so the
-/// wall-clock bound stays `2 * attempt_timeout + 5s`.
+/// Background variant of [`run`]. Rate limits can extend the wait beyond
+/// the transport budget of two attempts and one short backoff.
 pub(crate) async fn run_background_with_budget<T, F, Fut>(
     call: F,
     attempt_timeout: Duration,
@@ -660,13 +661,14 @@ where
         }
         // Compare the shared attempt counter with the cap for the current error.
         // ACP supplies the same retry count for rate limits and transport errors.
-        let effective_max_retries = if matches!(error, LlmError::RateLimited { .. }) {
-            policy.rate_limit_retries
+        let (effective_max_retries, cap) = if matches!(error, LlmError::RateLimited { .. }) {
+            // retry_backoff already caps the server hint before applying jitter.
+            (policy.rate_limit_retries, None)
         } else {
-            policy.max_retries
+            (policy.max_retries, policy.backoff_cap)
         };
         let backoff = retry_backoff(&error, attempt);
-        let backoff = policy.backoff_cap.map_or(backoff, |cap| backoff.min(cap));
+        let backoff = cap.map_or(backoff, |cap| backoff.min(cap));
         // Sleeping past the overall deadline cannot succeed: report the
         // failure now instead of stalling the caller for nothing.
         let out_of_budget = overall_deadline.is_some_and(|deadline| {

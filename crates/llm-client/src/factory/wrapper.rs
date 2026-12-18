@@ -65,8 +65,8 @@ pub enum RetryBudget {
     /// Default for user-facing completions: tolerates slow-but-healthy
     /// gateways at the cost of a longer worst-case wait.
     Foreground,
-    /// Background work: two attempts, each bounded by `attempt_timeout`,
-    /// with no overall budget.
+    /// Background work bounds each attempt by `attempt_timeout` with no
+    /// overall deadline. Rate limits allow an extra retry.
     Background { attempt_timeout: Duration },
 }
 
@@ -83,7 +83,7 @@ impl RetryBudget {
         crate::request_policy::BACKGROUND_ATTEMPT_TIMEOUT
     }
 
-    /// Total attempts a background call runs (initial plus retries).
+    /// Attempt limit for background transport errors, including the first call.
     pub fn background_attempts() -> u32 {
         crate::request_policy::BACKGROUND_MAX_RETRIES.saturating_add(1)
     }
