@@ -1127,10 +1127,15 @@ async fn run_prompt(
         Ok(TurnOutcome::BudgetExhausted) => acp::StopReason::MaxTokens,
         Ok(TurnOutcome::Cancelled) => acp::StopReason::Cancelled,
         Err(_) if cancel.is_cancelled() => acp::StopReason::Cancelled,
-        Err(_) if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) => {
-            return Err(delivery_interrupted());
+        Err(error) => {
+            if let Some(reason) = error.compression_failure() {
+                return Err(Error::new(-32000, reason).data(error_data()));
+            }
+            if output.has_current_output() && (text_bytes != 0 || reasoning_bytes != 0) {
+                return Err(delivery_interrupted());
+            }
+            return Err(Error::new(-32000, "prompt failed").data(error_data()));
         }
-        Err(_) => return Err(Error::new(-32000, "prompt failed").data(error_data())),
     };
     capture.permission_rejected = matches!(result, Ok(TurnOutcome::Cancelled))
         && rejected.load(Ordering::Acquire)

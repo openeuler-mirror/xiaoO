@@ -1224,15 +1224,17 @@ impl SessionSupervisor {
                     }
                 }
                 Err(error) => {
-                    let error_message = error.to_string();
+                    let error_message = error
+                        .compression_failure()
+                        .map_or_else(|| error.to_string(), str::to_owned);
                     let terminal = SubagentTerminalSnapshot {
                         status: SubagentTerminalKind::Failed,
                         reply: None,
-                        error: Some(error_message.clone()),
+                        error: Some(error_message),
                         completed_at_ms: current_time_ms(),
                     };
                     if let Err(mark_error) = supervisor
-                        .mark_subagent_terminal(&agent_id, terminal, Some(error_message))
+                        .mark_subagent_terminal(&agent_id, terminal, Some(error))
                         .await
                     {
                         tracing::error!(
@@ -1256,7 +1258,7 @@ impl SessionSupervisor {
         self: &Arc<Self>,
         agent_id: &AgentId,
         terminal: SubagentTerminalSnapshot,
-        last_error: Option<String>,
+        failure: Option<SessionServiceError>,
     ) -> Result<(), SubagentControlError> {
         let mut session = self.session.lock().await;
         let Some(agent_record) = session.agents.get_mut(&agent_id.0) else {
@@ -1264,7 +1266,20 @@ impl SessionSupervisor {
                 agent_id: agent_id.to_string(),
             });
         };
-        agent_record.last_error = last_error;
+        // Keep the failed turn's original history with the terminal record,
+        // just as the root worker does before reporting a compression error.
+        if let Some(SessionServiceError::CoreRunWithState {
+            partial_loop_state,
+            partial_memory_snapshot,
+            tool_manifest,
+            ..
+        }) = failure.filter(|error| error.compression_failure().is_some())
+        {
+            agent_record.loop_state = Some(*partial_loop_state);
+            agent_record.memory_snapshot = Some(*partial_memory_snapshot);
+            agent_record.tool_manifest = Some(tool_manifest);
+        }
+        agent_record.last_error = terminal.error.clone();
         agent_record.updated_at_ms = terminal.completed_at_ms;
         let actions = self.coordinator.on_terminal(
             &mut session.subagent_state,

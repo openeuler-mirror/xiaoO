@@ -123,7 +123,24 @@ async fn overrides_are_applied() {
 
 struct SummaryProvider {
     capabilities: ProviderCapabilities,
-    response: String,
+    responses: std::sync::Mutex<std::collections::VecDeque<(agent_types::StopReason, String)>>,
+    requests: std::sync::Mutex<Vec<LlmRequest>>,
+}
+
+impl SummaryProvider {
+    fn scripted(json: bool, responses: Vec<(agent_types::StopReason, String)>) -> Arc<Self> {
+        Arc::new(Self {
+            capabilities: ProviderCapabilities {
+                supports_streaming: false,
+                supports_tool_calls: false,
+                supports_json_mode: json,
+                max_context_window: 4096,
+                model_name: "summary-model".into(),
+            },
+            responses: std::sync::Mutex::new(responses.into()),
+            requests: Default::default(),
+        })
+    }
 }
 
 #[async_trait]
@@ -137,13 +154,20 @@ impl LlmProvider for SummaryProvider {
             self.capabilities.supports_json_mode,
             "summary request must honor the provider's JSON capability"
         );
+        self.requests.lock().unwrap().push(request.clone());
+        let (stop_reason, text) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected summary retry");
         Ok(LlmResponse {
             message: agent_types::AssistantMessage {
-                text: Some(self.response.clone()),
+                text: Some(text),
                 reasoning_content: None,
                 tool_calls: vec![],
                 usage: Default::default(),
-                stop_reason: agent_types::StopReason::EndTurn,
+                stop_reason,
             },
             kv_cache_chunk_hashes: vec![],
         })
@@ -194,19 +218,57 @@ async fn compact_with_capability(
     response: &str,
 ) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
     compact_with_provider(
-        Arc::new(SummaryProvider {
-            capabilities: ProviderCapabilities {
-                supports_streaming: false,
-                supports_tool_calls: false,
-                supports_json_mode: json,
-                max_context_window: 4096,
-                model_name: "summary-model".into(),
-            },
-            response: response.into(),
-        }),
+        SummaryProvider::scripted(
+            json,
+            vec![(agent_types::StopReason::EndTurn, response.into())],
+        ),
         None,
     )
     .await
+}
+
+#[tokio::test]
+async fn incomplete_summaries_retry_once_with_a_smaller_target_and_the_same_ceiling() {
+    use agent_types::StopReason::{EndTurn, MaxTokens};
+    let valid = r#"{"previous_context":[],"new_context":["resume the task"]}"#;
+    let partial = r#"{"previous_context":[],"new_context":["private"#;
+    for first in [
+        (MaxTokens, partial.into()),
+        (MaxTokens, valid.to_string()),
+        (EndTurn, partial.into()),
+    ] {
+        let provider = SummaryProvider::scripted(true, vec![first, (EndTurn, valid.into())]);
+        let overrides = CompactOverrides {
+            summary_max_tokens: Some(768),
+            ..Default::default()
+        };
+        let result = compact_with_provider(provider.clone(), Some(&overrides))
+            .await
+            .unwrap();
+        assert!(result.summary.unwrap().contains("resume the task"));
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, target) in requests.iter().zip([768, 384]) {
+            assert_eq!(request.max_tokens, Some(DEFAULT_SUMMARY_LLM_MAX_TOKENS));
+            let ContentBlock::Text { text } = &request.messages[1].blocks[0] else {
+                panic!()
+            };
+            assert!(text.contains(&target.to_string()));
+            assert!(!text.contains("private"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn summary_errors_exclude_response_and_provider_details() {
+    let error = compact_with_capability(true, r#"{"previous_context":"private","new_context":[]}"#)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("private"));
+    let error = agent_contracts::CompressionError::from(crate::CompactError::Llm(
+        LlmError::ApiError("private".into()),
+    ));
+    assert!(!error.to_string().contains("private"));
 }
 
 #[tokio::test]

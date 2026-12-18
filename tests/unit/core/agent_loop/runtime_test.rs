@@ -849,7 +849,26 @@ fn pruning_invalidates_cached_message_estimates_and_is_idempotent() {
     assert_eq!(estimator.estimate_history_messages(&messages), after);
 }
 
-struct CompactSummaryProvider(ProviderCapabilities);
+struct CompactSummaryProvider {
+    caps: ProviderCapabilities,
+    truncate: bool,
+    calls: StdMutex<usize>,
+}
+
+impl CompactSummaryProvider {
+    fn new(truncate: bool) -> Self {
+        Self {
+            caps: ProviderCapabilities {
+                supports_json_mode: true,
+                max_context_window: 20_000,
+                model_name: "summary-model".into(),
+                ..StreamingTestProvider::new().capabilities
+            },
+            truncate,
+            calls: StdMutex::new(0),
+        }
+    }
+}
 
 #[async_trait]
 impl LlmProvider for CompactSummaryProvider {
@@ -858,13 +877,23 @@ impl LlmProvider for CompactSummaryProvider {
             request.response_format,
             agent_types::ResponseFormat::JsonObject
         ));
+        assert_eq!(request.max_tokens, Some(4096));
+        *self.calls.lock().unwrap() += 1;
+        let (stop_reason, text) = if self.truncate {
+            (StopReason::MaxTokens, r#"{"previous_context":["private"#)
+        } else {
+            (
+                StopReason::EndTurn,
+                r#"{"previous_context":[],"new_context":["Retain the task and tool outcomes."]}"#,
+            )
+        };
         Ok(LlmResponse {
             message: AssistantMessage {
-                text: Some(r#"{"previous_context":[],"new_context":["Retain the task and tool outcomes."]}"#.into()),
+                text: Some(text.into()),
                 reasoning_content: None,
                 tool_calls: vec![],
                 usage: Default::default(),
-                stop_reason: StopReason::EndTurn,
+                stop_reason,
             },
             kv_cache_chunk_hashes: vec![],
         })
@@ -877,19 +906,63 @@ impl LlmProvider for CompactSummaryProvider {
         panic!("summary completion is non-streaming")
     }
     fn capabilities(&self) -> &ProviderCapabilities {
-        &self.0
+        &self.caps
+    }
+}
+
+#[tokio::test]
+async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
+    let warning = 1300;
+    for (trigger, size, cancelled, changed) in [
+        (CompressionTrigger::Automatic, warning, false, false),
+        (CompressionTrigger::Automatic, warning, false, true),
+        (CompressionTrigger::Automatic, warning, true, false),
+        (CompressionTrigger::Automatic, 1600, false, false),
+        (CompressionTrigger::PreCheckExceeded, warning, false, false),
+        (CompressionTrigger::ContextLimitRetry, warning, false, false),
+    ] {
+        let model = Arc::new(CompactSummaryProvider::new(true));
+        let provider = wrapped(model.clone());
+        let mut snapshot = test_runtime(provider.clone()).snapshot();
+        snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
+        let estimator = TokenEstimator::new();
+        let mut state = LoopState::new("history".into());
+        let mut original = vec![ChatMessage::user("x".repeat(size)); 8];
+        *state.messages.write() = original.clone();
+        state.compression_meta.compact_summary = Some("previous".into());
+        let meta = state.compression_meta.clone();
+        let input = AgentLoopInput::new("next");
+        let mut ctx = loop_context(snapshot, &mut state, input, &estimator);
+        if cancelled {
+            ctx.state.cancel.cancel();
+        }
+        let result = compress(&mut ctx, trigger).await;
+        let error = if !cancelled && !trigger.is_forced() && size == warning {
+            result.unwrap();
+            if changed {
+                original[1] = ChatMessage::user("y".repeat(size));
+                ctx.state.messages.write()[1] = original[1].clone();
+            }
+            ctx.snapshot.system_prompt = Arc::from("s".repeat(4096));
+            pre_check_token_budget(&mut ctx, &estimator)
+                .await
+                .unwrap_err()
+        } else {
+            result.unwrap_err()
+        };
+        assert_eq!(*model.calls.lock().unwrap(), if changed { 4 } else { 2 });
+        assert!(matches!(error, AgentError::Compression(_)));
+        assert!(error.to_string().contains("truncated"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(*ctx.state.messages.read(), original);
+        assert_eq!(ctx.state.compression_meta, meta);
+        assert!(ctx.turn.compression_output.is_none());
     }
 }
 
 #[tokio::test]
 async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
-    let provider = wrapped(Arc::new(CompactSummaryProvider(ProviderCapabilities {
-        supports_streaming: false,
-        supports_tool_calls: true,
-        supports_json_mode: true,
-        max_context_window: 20_000,
-        model_name: "summary-model".into(),
-    })));
+    let provider = wrapped(Arc::new(CompactSummaryProvider::new(false)));
     let runtime = test_runtime(provider.clone());
     let mut snapshot = runtime.snapshot();
     snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
