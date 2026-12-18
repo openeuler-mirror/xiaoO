@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{io::Write, sync::Arc};
 
 use agent_contracts::{CompressionError, CompressionPipeline, TokenBudgetPolicy, TokenEstimator};
 use agent_llm::{ChatMessageExt, CompletionConfigExt};
@@ -233,11 +233,28 @@ impl CompressionPipeline for ContextManager {
             .await
             .map_err(CompressionError::from)?;
 
+        // Controlled sessions use stdout for protocol traffic. Report only
+        // numeric measurements, and skip attempts with no eligible history.
+        if self.summary_provider.request_policy().is_some()
+            && result.updated_meta.last_compact_turn != meta.last_compact_turn
+        {
+            let limit = CompactionPolicy::from_budget(&budget).history_limit()?;
+            let event = serde_json::json!({
+                "event": "context_compacted",
+                "messages_before": messages.len(),
+                "messages_after": result.messages.len(),
+                "estimated_tokens_before": analysis.estimated_tokens,
+                "estimated_tokens_after": result.estimated_tokens,
+                "auto_compact_threshold": self.service.auto_compact_threshold(limit),
+            });
+            let _ = writeln!(std::io::stderr().lock(), "{event}");
+        }
+
         let working_messages = result.messages;
         let removed_count = messages.len().saturating_sub(working_messages.len());
 
         Ok(CompressedView {
-            estimated_tokens: self.estimator.estimate_messages_tokens(&working_messages),
+            estimated_tokens: result.estimated_tokens,
             messages: working_messages,
             removed_count,
             summary: result.summary,

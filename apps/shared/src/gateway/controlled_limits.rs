@@ -19,6 +19,7 @@ pub struct ControlledLimits {
     pub retry_count: u32,
     pub llm_attempt_timeout_ms: Option<u64>,
     pub llm_total_timeout_ms: Option<u64>,
+    /// Override the summary request's own limit only when set by the launcher.
     pub summary_llm_max_tokens: Option<u32>,
     pub history_max_events: Option<usize>,
     pub history_max_bytes: Option<usize>,

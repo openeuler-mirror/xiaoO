@@ -115,7 +115,7 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
         api_key_file: None,
         context_window: None,
         max_tokens: Some(llm.max_tokens),
-        reserved_for_output: Some(llm.max_tokens),
+        reserved_for_output: None,
         default_reasoning: llm.reasoning_effort,
         reasoning_efforts: Some(vec![llm.reasoning_effort]),
     };
@@ -130,6 +130,7 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
     let budget = resolve_model_token_budget(&config, &path, context_window).await?;
     let profile = ControlledModelProfile {
         context_window: u32::try_from(budget.total_budget).ok(),
+        reserved_for_output: u32::try_from(budget.reserved_for_output).ok(),
         ..profile
     };
     Ok((profile, input, budget))

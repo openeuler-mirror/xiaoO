@@ -836,6 +836,76 @@ async fn open_text_fixture(mut agent: Agent) -> (Agent, String) {
 }
 
 #[tokio::test]
+async fn compaction_reports_only_counts_and_honors_the_summary_override() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = profile("test", "test-model", &endpoint, "ACP_TEST_KEY");
+    let settings =
+        format!("[limits]\nsummary_llm_max_tokens = 320\n{model}context_window = 4096\n");
+    let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
+    let provider = tokio::spawn(async move {
+        for _ in 0..6 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = receive_request(&mut socket).await;
+            if request["stream"] == true {
+                reply(&mut socket, "test-model", "reply", None).await;
+                continue;
+            }
+            assert_eq!(request["max_tokens"], 320);
+            let summary = json!({"previous_context":[],"new_context":["private summary"]});
+            let body = json!({
+                "id":"test","object":"chat.completion","created":0,"model":"test-model",
+                "choices":[{"index":0,"finish_reason":"stop",
+                    "message":{"role":"assistant","content":summary.to_string()}}]
+            })
+            .to_string();
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    for id in 3..8 {
+        let prompt = json!([{"type":"text","text":"private input ".repeat(65)}]);
+        let reply = agent
+            .request(
+                id,
+                "session/prompt",
+                json!({"sessionId":session,"prompt":prompt}),
+            )
+            .await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    }
+    drop(agent.input);
+    let output = tokio::time::timeout(DEADLINE, agent.child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("private") && !stderr.contains("isolated-test-token"));
+    let mut events = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "context_compacted");
+    let event = events.next().expect("completed compaction");
+    assert!(events.next().is_none());
+    assert_eq!(event["messages_before"], 9);
+    assert!(event["messages_after"].as_u64().unwrap() < 9);
+    assert_eq!(event["auto_compact_threshold"], 1036);
+    assert!(event["estimated_tokens_before"].as_u64().unwrap() >= 1036);
+    assert!(event["estimated_tokens_after"].as_u64().unwrap() < 1036);
+    tokio::time::timeout(DEADLINE, provider)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn close_cancels_in_flight_compaction_before_releasing_session() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -853,6 +923,7 @@ async fn close_cancels_in_flight_compaction_before_releasing_session() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
         assert_ne!(request["stream"], true);
+        assert_eq!(request["max_tokens"], 4096);
         assert!(request["messages"]
             .to_string()
             .contains("covered_message_count"));

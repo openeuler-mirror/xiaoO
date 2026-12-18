@@ -19,6 +19,7 @@ use xiaoo_api::chat::{
     system_reserve, validate_max_tokens_against_window, FeatureFlags, ReasoningEffort,
     TokenBudgetConfig,
 };
+use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, LlmAssemblyInput};
 use xiaoo_shared::gateway::tool_assembly::{
     apply_role_tools_mask, discover_tool_names, ToolAssemblyInput,
 };
@@ -393,7 +394,7 @@ pub(crate) async fn build_runtime_config_from_inputs(
     let token_budget =
         resolve_model_token_budget(&inputs.agent_config, &inputs.config_path, None).await?;
 
-    let runtime_config = HostedSessionRuntimeConfig {
+    let mut runtime_config = HostedSessionRuntimeConfig {
         descriptor: SessionRuntimeDescriptor {
             agent_id: AgentId(agent_id),
             model: inputs.agent_config.llm.model.clone(),
@@ -477,6 +478,25 @@ pub(crate) async fn build_runtime_config_from_inputs(
         memory_automation: inputs.agent_config.memory_automation.clone(),
     };
 
+    // The default prompt builder uses the reserve as the request limit.
+    // Keep the configured generation limit on agent turns when they differ.
+    let max_tokens = inputs.agent_config.llm.max_tokens;
+    let budget = &runtime_config.descriptor.token_budget;
+    if budget.reserved_for_output != max_tokens as usize {
+        let (provider, _) = build_llm_provider(LlmAssemblyInput {
+            provider: runtime_config.provider.clone(),
+            model: runtime_config.model.clone(),
+            api_base: runtime_config.api_base.clone(),
+            api_key: None,
+            api_key_env: runtime_config.api_key_env.clone(),
+            request_headers: runtime_config.request_headers.clone(),
+            context_window_override: Some(u32::try_from(budget.total_budget).unwrap_or(u32::MAX)),
+            agent_id: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        runtime_config.llm_provider = Some(Arc::new(provider.with_turn_max_tokens(max_tokens)));
+    }
     Ok(runtime_config)
 }
 
@@ -493,11 +513,14 @@ pub(crate) async fn resolve_model_token_budget(
             .ok_or_else(|| unresolved_window_error(&llm.provider, &llm.model, config_path))?,
     };
     evaluate_max_tokens_against_window(total_budget, llm.max_tokens, &llm.model, config_path)?;
-    let reserved_for_output = usize::try_from(llm.max_tokens)
-        .map_err(|_| "invalid TUI runtime state: invalid [llm].max_tokens".to_string())?;
+    // Reserve at most a normal reply for history planning. Validate the full
+    // request limit above so a small window cannot hide an invalid setting.
+    let reserved_for_output = llm
+        .max_tokens
+        .min(crate::config::LlmConfig::default().max_tokens);
     Ok(TokenBudgetConfig {
         total_budget,
-        reserved_for_output,
+        reserved_for_output: reserved_for_output as usize,
         reserved_for_system: system_reserve(total_budget),
         hard_limit_ratio: 1.0,
     })

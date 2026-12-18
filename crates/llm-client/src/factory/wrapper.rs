@@ -36,6 +36,7 @@ pub struct LlmProviderWrapper {
     trace_redactor: Option<Arc<crate::error::ErrorRedactor>>,
     protocol: Option<ProtocolFamily>,
     output_limit: Option<usize>,
+    turn_max_tokens: Option<usize>,
     completion_cancel: Option<CancellationToken>,
     responses: Option<crate::providers::responses::ResponsesState>,
     request_policy: Option<RequestPolicy>,
@@ -46,6 +47,7 @@ pub struct LlmProviderWrapper {
 #[derive(Clone, Copy)]
 pub struct RequestPolicy {
     pub max_tokens: Option<usize>,
+    /// An explicit override. Otherwise preserve the background caller's limit.
     pub background_max_tokens: Option<usize>,
     pub attempt_timeout: Option<Duration>,
     pub overall_timeout: Option<Duration>,
@@ -103,6 +105,7 @@ impl LlmProviderWrapper {
             trace_redactor: None,
             protocol: None,
             output_limit: None,
+            turn_max_tokens: None,
             completion_cancel: None,
             responses: None,
             request_policy: None,
@@ -145,6 +148,7 @@ impl LlmProviderWrapper {
             trace_redactor: self.trace_redactor.clone(),
             protocol: self.protocol,
             output_limit: self.output_limit,
+            turn_max_tokens: self.turn_max_tokens,
             completion_cancel: self.completion_cancel.clone(),
             responses: self.responses.clone(),
             request_policy: self.request_policy,
@@ -166,6 +170,15 @@ impl LlmProviderWrapper {
         self.request_policy = Some(policy);
         self.use_default_request_transport = false;
         self
+    }
+
+    /// Set the generation budget for runtime turns without changing transport
+    /// or overriding separate requests such as summaries and side questions.
+    pub fn with_turn_max_tokens(&self, max_tokens: u32) -> Self {
+        Self {
+            turn_max_tokens: Some(max_tokens as usize),
+            ..self.clone()
+        }
     }
 
     /// Keep output limits and use the standard model transport deadlines and retries.
@@ -917,19 +930,17 @@ impl LlmProviderWrapper {
         } else {
             None
         };
-        if let (
-            Some(policy),
+        let max_tokens = match &call {
             ScopedCall::Complete {
                 budget: RetryBudget::Background { .. },
-            },
-        ) = (self.request_policy, &call)
-        {
-            let max_tokens = policy.background_max_tokens;
-            if request.max_tokens != max_tokens {
-                effective_request
-                    .get_or_insert_with(|| request.clone())
-                    .max_tokens = max_tokens;
-            }
+            } => self.request_policy.and_then(|p| p.background_max_tokens),
+            _ if runtime_view.is_some() => self.turn_max_tokens,
+            _ => None,
+        };
+        if let Some(limit) = max_tokens.filter(|limit| Some(*limit) != request.max_tokens) {
+            effective_request
+                .get_or_insert_with(|| request.clone())
+                .max_tokens = Some(limit);
         }
         let effective_request_ref: &LlmRequest = effective_request.as_ref().unwrap_or(request);
         let mut trace_span = begin_trace_span(

@@ -136,21 +136,24 @@ impl CompactionPolicyService {
         &self.thresholds
     }
 
+    pub(crate) fn auto_compact_threshold(&self, history_limit: usize) -> usize {
+        (history_limit as f64 * self.thresholds.auto_compact_ratio).floor() as usize
+    }
+
     pub fn analyze(
         &self,
         estimated_tokens: usize,
         policy: &CompactionPolicy,
     ) -> CompactResult<ContextAnalysis> {
-        let history_limit = policy.history_limit()? as f64;
-        if history_limit <= 0.0 {
+        let history_limit = policy.history_limit()?;
+        if history_limit == 0 {
             return Err(CompactError::InvalidConfiguration {
                 message: "history_limit must be greater than zero (check total_budget vs reserved tokens)".to_string(),
             });
         }
-        let history_limit_usize = history_limit as usize;
-        let auto_compact_threshold =
-            (history_limit * self.thresholds.auto_compact_ratio).floor() as usize;
-        let blocking_threshold = (history_limit * self.thresholds.blocking_ratio).floor() as usize;
+        let auto_compact_threshold = self.auto_compact_threshold(history_limit);
+        let blocking_threshold =
+            (history_limit as f64 * self.thresholds.blocking_ratio).floor() as usize;
 
         let severity = if estimated_tokens >= blocking_threshold {
             ContextSeverity::Blocking
@@ -165,8 +168,8 @@ impl CompactionPolicyService {
             should_compact: !matches!(severity, ContextSeverity::Normal),
             severity,
             total_tokens: estimated_tokens,
-            available_tokens: history_limit_usize.saturating_sub(estimated_tokens),
-            usage_ratio: estimated_tokens as f64 / history_limit,
+            available_tokens: history_limit.saturating_sub(estimated_tokens),
+            usage_ratio: estimated_tokens as f64 / history_limit as f64,
         })
     }
 }
