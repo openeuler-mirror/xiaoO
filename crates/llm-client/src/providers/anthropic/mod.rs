@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk};
+use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk, DeltaPolicy};
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error, LlmError,
 };
@@ -342,6 +342,31 @@ impl LlmProvider for AnthropicProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Forward).await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Discard).await
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.capabilities
+    }
+}
+
+impl AnthropicProvider {
+    /// One streamed `messages` call; a discarding `policy` rejects a truncated
+    /// stream.
+    async fn stream(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        policy: DeltaPolicy,
+    ) -> Result<LlmResponse, LlmError> {
         let started = std::time::Instant::now();
         let url = format!("{}/messages", self.base_url);
         let mut redactor = crate::error::ErrorRedactor::new(&url, &self.api_key);
@@ -403,6 +428,7 @@ impl LlmProvider for AnthropicProvider {
             let mut full_reasoning = String::new();
             let mut full_tool_calls: Vec<crate::wire_types::WireToolCall> = Vec::new();
             let mut final_stop_reason = StopReason::EndTurn;
+            let mut saw_terminal = false;
 
             let mut decoder = StreamUtf8Decoder::default();
             let mut buffer = String::new();
@@ -412,7 +438,7 @@ impl LlmProvider for AnthropicProvider {
             // on the same shared provider don't race on a shared Mutex.
             let mut stream = AnthropicStreamState::default();
 
-            loop {
+            'stream: loop {
                 let chunk_result = match crate::request_policy::next_stream_chunk(
                     &mut byte_stream,
                     bytes_received,
@@ -449,23 +475,34 @@ impl LlmProvider for AnthropicProvider {
                         continue;
                     }
 
-                    if let Some(parsed) = Self::parse_anthropic_stream_line(&mut stream, line)? {
-                        if let Some(ref content) = parsed.content {
-                            full_text.push_str(content);
-                        }
-                        if let Some(ref reasoning) = parsed.reasoning {
-                            full_reasoning.push_str(reasoning);
-                        }
-                        if let Some(ref reason) = parsed.finish_reason {
-                            final_stop_reason = anthropic_stop_reason(reason);
-                        }
-                        super::openai_family::accumulate_tool_call_deltas_pub(
-                            &mut full_tool_calls,
-                            &parsed,
-                        );
+                    match Self::parse_anthropic_stream_line(&mut stream, line)? {
+                        Some(parsed) => {
+                            if let Some(ref content) = parsed.content {
+                                full_text.push_str(content);
+                            }
+                            if let Some(ref reasoning) = parsed.reasoning {
+                                full_reasoning.push_str(reasoning);
+                            }
+                            if let Some(ref reason) = parsed.finish_reason {
+                                // A gateway may close right after the stop reason.
+                                saw_terminal |= !reason.is_empty();
+                                final_stop_reason = anthropic_stop_reason(reason);
+                            }
+                            super::openai_family::accumulate_tool_call_deltas_pub(
+                                &mut full_tool_calls,
+                                &parsed,
+                            );
 
-                        let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
-                        on_chunk(stream_chunk);
+                            on_chunk(parsed_chunk_to_stream_chunk(&parsed));
+                            if saw_terminal {
+                                break 'stream;
+                            }
+                        }
+                        // `message_stop` or `[DONE]`.
+                        None => {
+                            saw_terminal = true;
+                            break 'stream;
+                        }
                     }
                 }
                 // Drop the consumed prefix in place; no per-line allocation.
@@ -475,6 +512,12 @@ impl LlmProvider for AnthropicProvider {
             }
 
             decoder.finish(&mut buffer);
+
+            if !saw_terminal && policy.discards_deltas() {
+                return Err(LlmError::StreamError {
+                    message: "stream ended without a message_stop event or stop_reason".to_string(),
+                });
+            }
 
             let tool_use_blocks = if matches!(final_stop_reason, StopReason::MaxTokens) {
                 Vec::new()
@@ -511,10 +554,6 @@ impl LlmProvider for AnthropicProvider {
         .await;
         redactor.error_result(result)
     }
-
-    fn capabilities(&self) -> &ProviderCapabilities {
-        &self.capabilities
-    }
 }
 
 #[derive(Default)]
@@ -540,10 +579,19 @@ impl AnthropicProvider {
             None => return Ok(Some(ParsedChunk::default())),
         };
 
+        // `[DONE]` and a `message_stop` without its `event:` line both terminate.
+        if data.trim() == "[DONE]" {
+            return Ok(None);
+        }
+
         let json: serde_json::Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => return Ok(Some(ParsedChunk::default())),
         };
+
+        if json["type"].as_str() == Some("message_stop") {
+            return Ok(None);
+        }
 
         match stream.event.as_deref() {
             Some("message_start") => {
@@ -637,7 +685,6 @@ fn anthropic_usage(value: &serde_json::Value) -> Usage {
         cached_tokens,
         cache_write_tokens,
         explicitly_reported: input.is_some() && output.is_some(),
-        ..Usage::default()
     }
 }
 

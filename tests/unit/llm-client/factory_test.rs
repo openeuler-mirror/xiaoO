@@ -356,6 +356,28 @@ mod wrapper_tests {
         }
     }
 
+    /// Every call never returns, so only a wrapper deadline or cancellation ends it.
+    struct StalledProvider(ProviderCapabilities);
+
+    #[async_trait]
+    impl LlmProvider for StalledProvider {
+        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            std::future::pending().await
+        }
+
+        async fn complete_stream(
+            &self,
+            _: &LlmRequest,
+            _: &(dyn Fn(StreamChunk) + Send + Sync),
+        ) -> Result<LlmResponse, LlmError> {
+            std::future::pending().await
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.0
+        }
+    }
+
     /// A provider whose `complete_stream` records the request and then emits
     /// nothing until the first-chunk read deadline fires — models a stream
     /// that stalls after the handshake. `complete` is never reached on the
@@ -1164,32 +1186,11 @@ mod wrapper_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn background_completion_keeps_its_deadline_with_foreground_policy() {
+    async fn background_stream_keeps_its_deadline_and_rides_the_turn_token() {
         use std::time::Duration;
 
-        struct StalledCompletion(ProviderCapabilities);
-
-        #[async_trait]
-        impl LlmProvider for StalledCompletion {
-            async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
-                std::future::pending().await
-            }
-
-            async fn complete_stream(
-                &self,
-                _: &LlmRequest,
-                _: &(dyn Fn(StreamChunk) + Send + Sync),
-            ) -> Result<LlmResponse, LlmError> {
-                unreachable!("expected non-streaming completion")
-            }
-
-            fn capabilities(&self) -> &ProviderCapabilities {
-                &self.0
-            }
-        }
-
         let foreground = Duration::from_secs(1);
-        let provider = wrapper_without_runtime(Arc::new(StalledCompletion(default_caps())))
+        let provider = wrapper_without_runtime(Arc::new(StalledProvider(default_caps())))
             .with_request_policy(crate::RequestPolicy {
                 max_tokens: None,
                 background_max_tokens: None,
@@ -1205,11 +1206,16 @@ mod wrapper_tests {
         ));
         assert_eq!(start.elapsed(), foreground);
 
-        // The background budget is independent of the foreground policy.
+        // The off-path streaming budget is independent of the foreground policy.
         let attempt_timeout = Duration::from_secs(2);
         let start = tokio::time::Instant::now();
         let result = provider
-            .complete_with_budget(&request, crate::RetryBudget::Background { attempt_timeout })
+            .complete_stream_background(
+                &request,
+                crate::BackgroundStreamBudget::from_secs(attempt_timeout.as_secs())
+                    .expect("valid budget"),
+                &|_| {},
+            )
             .await;
         assert!(matches!(result, Err(LlmError::RetryExhausted { .. })));
         // 2 attempts x 2s + a backoff below the 5s transport-error cap.
@@ -1218,6 +1224,15 @@ mod wrapper_tests {
             (2 * attempt_timeout..2 * attempt_timeout + Duration::from_secs(5)).contains(&elapsed),
             "{elapsed:?}"
         );
+
+        // The off-path stream also stops on the turn token.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let result = provider
+            .with_completion_cancel(cancel)
+            .complete_stream_background(&request, crate::BackgroundStreamBudget::default(), &|_| {})
+            .await;
+        assert!(matches!(result, Err(LlmError::Cancelled)));
     }
 
     #[tokio::test]

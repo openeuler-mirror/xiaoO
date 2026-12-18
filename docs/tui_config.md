@@ -694,11 +694,12 @@ grep = true
 # Context compression (common configuration; all modes honor [compact]).
 # The section is OPTIONAL and defaults to auto_compact=0.75 / blocking=0.9
 # when omitted. Compression is never silently disabled.
-# summary_llm_attempt_timeout_secs bounds each of the two summary-LLM
-# attempts (default 120) — raise it for slow models/gateways.
+# summary_llm_attempt_timeout_secs bounds each of the two streamed summary-LLM
+# attempts (default 600) — raise it for slow models/gateways, and keep it above
+# the streaming read deadlines.
 # [compact]
 # auto_compact_ratio = 0.75
-# summary_llm_attempt_timeout_secs = 120
+# summary_llm_attempt_timeout_secs = 600
 
 # Tracing (common configuration)
 [trace]

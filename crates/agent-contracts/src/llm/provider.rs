@@ -25,5 +25,16 @@ pub trait LlmProvider: Send + Sync {
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError>;
 
+    /// [`Self::complete_stream`] for a caller that discards every delta: no
+    /// consumer can observe a second attempt, so a stream that ends before its
+    /// terminal event must stay a retryable [`LlmError::StreamError`].
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.complete_stream(request, on_chunk).await
+    }
+
     fn capabilities(&self) -> &ProviderCapabilities;
 }

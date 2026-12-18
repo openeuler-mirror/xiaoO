@@ -836,16 +836,11 @@ async fn open_text_fixture(mut agent: Agent) -> (Agent, String) {
 }
 
 async fn reply_summary(socket: &mut TcpStream, finish: &str, text: &str) {
-    let body = json!({
-        "id":"test","object":"chat.completion","created":0,"model":"test-model",
-        "choices":[{"index":0,"finish_reason":finish,
-            "message":{"role":"assistant","content":text}}]
-    })
-    .to_string();
-    socket.write_all(format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    ).as_bytes()).await.unwrap();
+    let chunk = json!({
+        "id":"test","object":"chat.completion.chunk","created":0,"model":"test-model",
+        "choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]
+    });
+    send_sse(socket, format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
 }
 
 #[tokio::test]
@@ -871,14 +866,17 @@ async fn check_summary_truncation(precheck: bool) {
     let settings = format!("default_role = 'test'\n[roles.test]\nsystem_prompt = '{system}'\n{model}context_window = 16384\n");
     let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
     let provider = tokio::spawn(async move {
-        let calls = [true, true, true, true, false, false, true, false, false];
-        for &stream in &calls[..if precheck { 6 } else { 9 }] {
+        let summaries = [false, false, false, false, true, true, false, true, true];
+        for &summary in &summaries[..if precheck { 6 } else { 9 }] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = receive_request(&mut socket).await;
-            assert_eq!(request["stream"] == true, stream);
-            if stream {
+            assert_eq!(request["stream"], true);
+            if !summary {
                 reply(&mut socket, "test-model", "reply", None).await;
             } else {
+                assert!(request["messages"]
+                    .to_string()
+                    .contains("covered_message_count"));
                 assert_eq!(request["max_tokens"], 4096);
                 reply_summary(
                     &mut socket,
@@ -962,7 +960,11 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
         for _ in 0..7 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = receive_request(&mut socket).await;
-            if request["stream"] == true {
+            assert_eq!(request["stream"], true);
+            if !request["messages"]
+                .to_string()
+                .contains("covered_message_count")
+            {
                 reply(&mut socket, "test-model", "reply", None).await;
                 continue;
             }
@@ -1029,7 +1031,7 @@ async fn close_cancels_in_flight_compaction_before_releasing_session() {
 
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
-        assert_ne!(request["stream"], true);
+        assert_eq!(request["stream"], true);
         assert_eq!(request["max_tokens"], 4096);
         assert!(request["messages"]
             .to_string()

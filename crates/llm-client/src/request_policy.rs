@@ -21,16 +21,23 @@ pub(crate) const REQUEST_TOTAL_BUDGET: Duration = Duration::from_secs(180);
 /// (600s) so one hung call cannot consume the whole turn budget.
 pub(crate) const REQUEST_OVERALL_BUDGET: Duration = Duration::from_secs(360);
 
-/// Retry allowance for background transport errors.
-pub(crate) const BACKGROUND_MAX_RETRIES: u32 = 1;
+/// Retry allowance for an off-path streaming call (context compaction): exactly
+/// two attempts, no overall budget.
+pub(crate) const OFF_PATH_STREAM_MAX_RETRIES: u32 = 1;
 
 /// Allow a second quota window if the first retry is still rate-limited.
-/// Background calls have no overall deadline, so keep this allowance small.
-const BACKGROUND_RATE_LIMIT_RETRIES: u32 = 2;
+/// Off-path calls have no overall deadline, so keep this allowance small.
+const OFF_PATH_STREAM_RATE_LIMIT_RETRIES: u32 = 2;
 
-/// Default per-attempt timeout for a background non-streaming call; the
-/// `[compact] summary_llm_attempt_timeout_secs` default derives from it.
-pub(crate) const BACKGROUND_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default per-attempt timeout for an off-path streaming call. This outer
+/// budget starts before the provider's read deadlines and covers the whole
+/// attempt, so it must stay above the streaming read deadlines (300s by
+/// default) for a stalled read to be attributed to its own deadline and logged
+/// as `llm_stream_timeout`. Raise it together with `XIAOO_LLM_STREAM_*`.
+pub(crate) const OFF_PATH_STREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Sanity ceiling (24h) for a caller-supplied off-path per-attempt budget.
+pub(crate) const OFF_PATH_STREAM_ATTEMPT_TIMEOUT_MAX: Duration = Duration::from_secs(86_400);
 
 /// TCP/TLS connect budget. Connect is fast and never the bottleneck.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -194,6 +201,9 @@ pub(crate) enum TimeoutHint {
     Stream {
         env_retries: Option<u32>,
     },
+    /// An off-path chain: only a read deadline that fired inside an attempt may
+    /// advertise the stream-read knobs.
+    OffPath,
 }
 
 /// Which streaming read ran out its deadline.
@@ -272,6 +282,23 @@ tokio::task_local! {
     static STREAM_ATTEMPT: Cell<u32>;
 }
 
+/// The env retries a hint may name; `None` when no knob of this chain governs
+/// the failure.
+fn advertised_env_retries(
+    error: &LlmError,
+    hint: TimeoutHint,
+    evidence: StreamTimeoutEvidence,
+) -> Option<Option<u32>> {
+    if !error.is_timeout() {
+        return None;
+    }
+    match hint {
+        TimeoutHint::Stream { env_retries } => Some(env_retries),
+        TimeoutHint::OffPath if evidence.phase.is_some() => Some(None),
+        TimeoutHint::OffPath | TimeoutHint::None => None,
+    }
+}
+
 /// Message for a `RetryExhausted` chain: the hint leads (the TUI keeps only the
 /// first line) for a stream timeout, then the last error.
 fn exhausted_message(
@@ -279,12 +306,12 @@ fn exhausted_message(
     hint: TimeoutHint,
     evidence: StreamTimeoutEvidence,
 ) -> String {
-    match hint {
-        TimeoutHint::Stream { env_retries } if error.is_timeout() => format!(
+    match advertised_env_retries(error, hint, evidence) {
+        Some(env_retries) => format!(
             "{}; last error: {error}",
             stream_timeout_hint(error, env_retries, evidence)
         ),
-        _ => error.to_string(),
+        None => error.to_string(),
     }
 }
 
@@ -370,12 +397,9 @@ async fn log_stream_timeout_hint(
     hint: TimeoutHint,
     evidence: StreamTimeoutEvidence,
 ) {
-    let TimeoutHint::Stream { env_retries } = hint else {
+    let Some(env_retries) = advertised_env_retries(error, hint, evidence) else {
         return;
     };
-    if !error.is_timeout() {
-        return;
-    }
     let hint = stream_timeout_hint(error, env_retries, evidence);
     tracing::error!(
         error = %error,
@@ -394,6 +418,7 @@ async fn terminal_error(
     attempts: u32,
     hint: TimeoutHint,
     evidence: StreamTimeoutEvidence,
+    attempt_budget_exhausted: bool,
 ) -> LlmError {
     if attempts <= 1 {
         log_stream_timeout_hint(&error, hint, evidence).await;
@@ -403,6 +428,7 @@ async fn terminal_error(
         attempts,
         message: exhausted_message(&error, hint, evidence),
         timed_out: error.is_timeout(),
+        attempt_budget_exhausted,
     }
 }
 
@@ -463,15 +489,17 @@ impl RetryPolicy {
         }
     }
 
-    /// Background calls use a caller-supplied timeout for each attempt.
-    pub(crate) fn background(attempt_timeout: Duration) -> Self {
+    /// Off-path streaming (compaction): two attempts under a caller-supplied
+    /// per-attempt budget, capped transport backoff. Rate limits may wait out
+    /// a second quota window.
+    pub(crate) fn off_path_stream(attempt_timeout: Duration) -> Self {
         Self {
             attempt_budget: Some(attempt_timeout),
             overall_budget: None,
-            max_retries: BACKGROUND_MAX_RETRIES,
-            rate_limit_retries: BACKGROUND_RATE_LIMIT_RETRIES,
+            max_retries: OFF_PATH_STREAM_MAX_RETRIES,
+            rate_limit_retries: OFF_PATH_STREAM_RATE_LIMIT_RETRIES,
             backoff_cap: Some(MAX_RETRY_BACKOFF),
-            timeout_hint: TimeoutHint::None,
+            timeout_hint: TimeoutHint::OffPath,
         }
     }
 }
@@ -496,9 +524,10 @@ where
     run_with_budget(call, RetryPolicy::non_streaming(), || true).await
 }
 
-/// Background variant of [`run`]. Rate limits can extend the wait beyond
-/// the transport budget of two attempts and one short backoff.
-pub(crate) async fn run_background_with_budget<T, F, Fut>(
+/// Off-path variant of [`run_stream`]: two attempts under a caller-supplied
+/// per-attempt budget with capped transport backoff. Rate limits can extend
+/// the wait beyond that transport budget.
+pub(crate) async fn run_stream_background<T, F, Fut>(
     call: F,
     attempt_timeout: Duration,
 ) -> Result<T, LlmError>
@@ -506,7 +535,7 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, LlmError>>,
 {
-    run_with_budget(call, RetryPolicy::background(attempt_timeout), || true).await
+    run_with_budget(call, RetryPolicy::off_path_stream(attempt_timeout), || true).await
 }
 
 /// Streaming has no wrapper-level duration cap. Providers enforce response
@@ -613,6 +642,7 @@ where
                 attempts: attempt,
                 message: "request budget exhausted before the next attempt".to_string(),
                 timed_out: false,
+                attempt_budget_exhausted: false,
             });
         }
         // Keep each attempt inside what is left of the overall budget so one
@@ -622,28 +652,34 @@ where
         // so a saturated gate can surface as `Timeout` even though the gateway
         // never received the request. The gate logs throttling separately;
         // see `crate::rate_limit`.
-        let budget = match (policy.attempt_budget, remaining) {
-            (Some(attempt), Some(remaining)) => Some(attempt.min(remaining)),
-            (Some(attempt), None) => Some(attempt),
-            (None, remaining) => remaining,
+        let (budget, budget_is_attempt) = match (policy.attempt_budget, remaining) {
+            (Some(attempt), Some(remaining)) => {
+                (Some(attempt.min(remaining)), attempt <= remaining)
+            }
+            (Some(attempt), None) => (Some(attempt), true),
+            (None, remaining) => (remaining, false),
         };
         begin_model_attempt();
         // Per-attempt evidence, scoped so a concurrent stream cannot overwrite it.
-        let (outcome, evidence) = STREAM_ATTEMPT
+        let (outcome, evidence, attempt_budget_exhausted) = STREAM_ATTEMPT
             .scope(
                 Cell::new(attempt),
                 STREAM_TIMEOUT_EVIDENCE.scope(Cell::new(StreamTimeoutEvidence::default()), async {
-                    let result = match budget {
+                    let (result, budget_exhausted) = match budget {
                         Some(budget) => match tokio::time::timeout(budget, call(attempt)).await {
-                            Ok(result) => result,
+                            Ok(result) => (result, false),
                             Err(_) => {
                                 record_model_timeout();
-                                Err(LlmError::Timeout)
+                                (Err(LlmError::Timeout), budget_is_attempt)
                             }
                         },
-                        None => call(attempt).await,
+                        None => (call(attempt).await, false),
                     };
-                    (result, STREAM_TIMEOUT_EVIDENCE.with(|slot| slot.get()))
+                    (
+                        result,
+                        STREAM_TIMEOUT_EVIDENCE.with(|slot| slot.get()),
+                        budget_exhausted,
+                    )
                 }),
             )
             .await;
@@ -680,6 +716,7 @@ where
                 attempt.saturating_add(1),
                 policy.timeout_hint,
                 evidence,
+                attempt_budget_exhausted,
             )
             .await);
         }

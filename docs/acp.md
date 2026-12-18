@@ -48,7 +48,7 @@ xiaoO's usual context-window discovery and fallback otherwise. It reserves
 | `models.<id>.max_tokens` | Omitted from the provider request where the protocol permits | Output per model request. Anthropic Messages requires a value and uses its existing default of 16384 tokens. |
 | `roles.<id>.max_turns` | Unlimited | Model turns per prompt. |
 | `limits.summary_llm_max_tokens` | Unlimited where the provider protocol permits | Output per compression summary request. |
-| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each foreground non-streaming attempt and the full call including retries. Background requests retain their own deadlines. |
+| `limits.llm_attempt_timeout_ms`, `limits.llm_total_timeout_ms` | Unlimited | Each foreground non-streaming attempt and the full call including retries. Off-path compression summaries are streamed and retain their own deadlines. |
 | `limits.history_max_events`, `limits.history_max_bytes` | Portable state budget when both are omitted | Limits on in-memory replay and imported history. The default evicts older events and uses the remaining portable state budget on export. |
 | `limits.retry_count` | 3 | Additional attempts for transient foreground model errors, context recovery, invalid tool call repair and MCP initialization rate limiting. Set to 0 to disable these retries. |
 | `delegation.question_timeout_ms`, `delegation.permission_timeout_ms` | Unlimited | Wait for a form answer or permission in `ask` mode. |

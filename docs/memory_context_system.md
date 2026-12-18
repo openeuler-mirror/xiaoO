@@ -134,7 +134,7 @@ Compression-related options are also described in [daemon_config.md](./daemon_co
 | `[compact].summary_max_tokens` | summary token budget |
 | `[compact].summary_preserve_tail` | tail preserved during summary |
 | `[compact].summary_llm_max_tokens` | max tokens for summary generation |
-| `[compact].summary_llm_attempt_timeout_secs` | per-attempt timeout for the summary LLM call (2 attempts, default 120) |
+| `[compact].summary_llm_attempt_timeout_secs` | per-attempt timeout for the streamed summary LLM call (2 attempts, default 600) |
 
 Example:
 
@@ -151,7 +151,7 @@ blocking_ratio = 0.9
 summary_max_tokens = 1024
 summary_preserve_tail = 4
 summary_llm_max_tokens = 4096
-summary_llm_attempt_timeout_secs = 120
+summary_llm_attempt_timeout_secs = 600
 ```
 
 ## Usage Guide

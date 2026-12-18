@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 
 use super::openai_family::parse_openai_family_stream_line;
-use crate::convert::{chat_messages_to_wire, parsed_chunk_to_stream_chunk, wire_usage_to_usage};
+use crate::convert::{
+    chat_messages_to_wire, parsed_chunk_to_stream_chunk, wire_usage_to_usage, DeltaPolicy,
+};
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error, LlmError,
 };
@@ -155,6 +157,31 @@ impl LlmProvider for OllamaProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Forward).await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Discard).await
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.capabilities
+    }
+}
+
+impl OllamaProvider {
+    /// One streamed `/api/chat` call; a discarding `policy` rejects a truncated
+    /// stream.
+    async fn stream(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        policy: DeltaPolicy,
+    ) -> Result<LlmResponse, LlmError> {
         let started = std::time::Instant::now();
         let url = format!("{}/api/chat", self.base_url);
         let mut redactor = crate::error::ErrorRedactor::new(&url, "");
@@ -195,13 +222,14 @@ impl LlmProvider for OllamaProvider {
             let mut full_text = String::new();
             let mut final_usage = None;
             let mut final_stop_reason = StopReason::EndTurn;
+            let mut saw_terminal = false;
 
             let mut decoder = StreamUtf8Decoder::default();
             let mut buffer = String::new();
             let mut byte_stream = response.bytes_stream();
             let mut bytes_received: usize = 0;
 
-            loop {
+            'stream: loop {
                 let chunk_result = match crate::request_policy::next_stream_chunk(
                     &mut byte_stream,
                     bytes_received,
@@ -233,26 +261,50 @@ impl LlmProvider for OllamaProvider {
                         continue;
                     }
 
-                    if let Some(parsed) = parse_ollama_stream_line(&line)? {
-                        if let Some(ref content) = parsed.content {
-                            full_text.push_str(content);
+                    // Only the native dialect ends the read at its `done: true`
+                    // chunk; the compatible one may still send a usage-only chunk.
+                    let native_dialect = {
+                        let trimmed = line.trim();
+                        !(trimmed.starts_with("data:") || trimmed == "[DONE]")
+                    };
+
+                    match parse_ollama_stream_line(&line)? {
+                        Some(parsed) => {
+                            if let Some(ref content) = parsed.content {
+                                full_text.push_str(content);
+                            }
+                            if let Some(ref usage) = parsed.usage {
+                                final_usage = Some(wire_usage_to_usage(usage));
+                            }
+                            if let Some(ref reason) = parsed.finish_reason {
+                                saw_terminal = true;
+                                final_stop_reason = match reason.as_str() {
+                                    "stop" | "end_turn" => StopReason::EndTurn,
+                                    "length" | "max_tokens" => StopReason::MaxTokens,
+                                    _ => StopReason::EndTurn,
+                                };
+                            }
+                            on_chunk(parsed_chunk_to_stream_chunk(&parsed));
+                            if saw_terminal && native_dialect {
+                                break 'stream;
+                            }
                         }
-                        if let Some(ref usage) = parsed.usage {
-                            final_usage = Some(wire_usage_to_usage(usage));
+                        // `[DONE]` from the OpenAI-compatible dialect.
+                        None => {
+                            saw_terminal = true;
+                            break 'stream;
                         }
-                        if let Some(ref reason) = parsed.finish_reason {
-                            final_stop_reason = match reason.as_str() {
-                                "stop" | "end_turn" => StopReason::EndTurn,
-                                "length" | "max_tokens" => StopReason::MaxTokens,
-                                _ => StopReason::EndTurn,
-                            };
-                        }
-                        on_chunk(parsed_chunk_to_stream_chunk(&parsed));
                     }
                 }
             }
 
             decoder.finish(&mut buffer);
+
+            if !saw_terminal && policy.discards_deltas() {
+                return Err(LlmError::StreamError {
+                    message: "stream ended without a done chunk or [DONE]".to_string(),
+                });
+            }
 
             Ok(LlmResponse {
                 message: AssistantMessage {
@@ -271,10 +323,6 @@ impl LlmProvider for OllamaProvider {
         }
         .await;
         redactor.error_result(result)
-    }
-
-    fn capabilities(&self) -> &ProviderCapabilities {
-        &self.capabilities
     }
 }
 

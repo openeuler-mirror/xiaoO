@@ -329,6 +329,20 @@ pub(crate) fn wire_usage_to_usage(wire: &WireUsage) -> Usage {
     }
 }
 
+/// Whether a streaming caller forwards its deltas; a discarding caller never
+/// sees a second attempt, so a truncated stream stays retryable.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeltaPolicy {
+    Forward,
+    Discard,
+}
+
+impl DeltaPolicy {
+    pub(crate) fn discards_deltas(self) -> bool {
+        matches!(self, Self::Discard)
+    }
+}
+
 pub(crate) fn parsed_chunk_to_stream_chunk(chunk: &ParsedChunk) -> StreamChunk {
     let delta_tool_call = chunk.tool_calls.as_ref().and_then(|tcs| {
         tcs.first().and_then(|tc| {

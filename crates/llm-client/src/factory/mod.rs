@@ -15,5 +15,6 @@ pub use create::{
     PreparedProvider,
 };
 pub use wrapper::{
-    complete_stream_scoped_with_retry_guard, LlmProviderWrapper, RequestPolicy, RetryBudget,
+    complete_stream_scoped_with_retry_guard, BackgroundStreamBudget, LlmProviderWrapper,
+    RequestPolicy,
 };

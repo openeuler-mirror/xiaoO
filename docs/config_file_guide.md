@@ -504,7 +504,9 @@ export XIAOO_LLM_STREAM_MAX_RETRIES=0
   head through `execute_stream_request`. Custom providers must enforce
   equivalent transport deadlines themselves.
 - Non-streaming calls are unaffected: they keep their own fixed budgets
-  (180 s per attempt, 360 s overall) and the background compaction call keeps
+  (180 s per attempt, 360 s overall). The off-path compaction call is streamed
+  like any other call, so these read deadlines apply to it as well; on top of
+  them each of its two attempts is bounded by
   `[compact] summary_llm_attempt_timeout_secs`.
 - Implementation: `crates/llm-client/src/request_policy.rs`.
 
@@ -780,17 +782,33 @@ blocking_ratio = 0.9                 # Ratio entering blocking stage
 summary_max_tokens = 1024            # Token budget for summary
 summary_preserve_tail = 4            # Recent messages to preserve after summary
 summary_llm_max_tokens = 4096        # Summary LLM call max_tokens
-summary_llm_attempt_timeout_secs = 120  # Per-attempt timeout for the summary LLM call (2 attempts)
+summary_llm_attempt_timeout_secs = 600  # Per-attempt timeout for the streamed summary LLM call (2 attempts)
 ```
 
 `summary_llm_attempt_timeout_secs`: when the context window fills up, the
-auto-compact background call asks the model for a structured summary. The call
-runs at most **two attempts, each bounded by this timeout** (worst case
-≈ 2×timeout + ≤5s backoff, even when the upstream is rate-limited). Valid
-range: greater than 0 and at most 86400 (24h) — values beyond that are
-rejected as typos. If your model or gateway is slow and the turn
-fails with `compression error: ... llm error: ... timeout`, increase this
-value (e.g. `300`).
+auto-compact background call streams a structured summary from the model. The
+call runs at most **two attempts, each bounded by this timeout** (default
+`600`; worst case ≈ 2×timeout + ≤5s backoff, even when the upstream is
+rate-limited); the streaming read deadlines above apply inside each attempt.
+Valid range: greater than 0 and at most 86400 (24h) — values beyond that are
+rejected as typos. This budget covers the whole attempt and starts before the
+provider's read deadlines, so keep it above those deadlines: only then is a
+stalled read attributed to its own deadline and logged as `llm_stream_timeout`.
+Which knob to raise depends on which deadline fired:
+
+- The turn fails with `compression error: ... summary LLM attempt timeout is
+  Ns (2 attempts); increase [compact] summary_llm_attempt_timeout_secs`: the
+  per-attempt budget ran out, so raise this value (e.g. `1200`).
+- The turn fails with `compression error: ... llm error: summary model request
+  timeout inside an attempt: a streaming read deadline may have fired; raise
+  XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS / XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS
+  ...`: a streaming read deadline fired inside an attempt, so raising this value
+  alone cannot help — raise the env knobs it names instead.
+
+With the default `600` a read that stalls for its full 300s deadline is still
+reported by the read deadline, unless the response head already consumed its own
+300s before the first chunk stalls; raise this value further (and keep it above
+any `XIAOO_LLM_STREAM_*` override) when that case must be attributed as well.
 
 ---
 

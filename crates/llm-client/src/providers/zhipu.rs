@@ -113,6 +113,17 @@ impl LlmProvider for ZhipuProvider {
         self.inner.complete_stream(&transformed, on_chunk).await
     }
 
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        let transformed = Self::transform_request(request);
+        self.inner
+            .complete_stream_discarding_deltas(&transformed, on_chunk)
+            .await
+    }
+
     fn capabilities(&self) -> &ProviderCapabilities {
         self.inner.capabilities()
     }

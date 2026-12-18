@@ -654,20 +654,29 @@ async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
     }
     #[async_trait]
     impl LlmProvider for Model {
-        async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-            assert_eq!(request.max_tokens, Some(4096));
-            self.summaries.fetch_add(1, Ordering::Relaxed);
-            let mut response = reply_response();
-            response.message.text = Some(r#"{"previous_context":["private summary"#.into());
-            response.message.stop_reason = StopReason::MaxTokens;
-            Ok(response)
+        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            panic!("compaction summaries are streamed")
         }
 
         async fn complete_stream(
             &self,
-            _: &LlmRequest,
+            request: &LlmRequest,
             _: &(dyn Fn(StreamChunk) + Send + Sync),
         ) -> Result<LlmResponse, LlmError> {
+            // The compaction summary is streamed like any other call.
+            let is_summary = request.messages.iter().any(|message| {
+                message.blocks.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text } if text.contains("covered_message_count"))
+                })
+            });
+            if is_summary {
+                assert_eq!(request.max_tokens, Some(4096));
+                self.summaries.fetch_add(1, Ordering::Relaxed);
+                let mut response = reply_response();
+                response.message.text = Some(r#"{"previous_context":["private summary"#.into());
+                response.message.stop_reason = StopReason::MaxTokens;
+                return Ok(response);
+            }
             let turn = self.turns.fetch_add(1, Ordering::Relaxed);
             let mut response = reply_response();
             if turn == 3 {
