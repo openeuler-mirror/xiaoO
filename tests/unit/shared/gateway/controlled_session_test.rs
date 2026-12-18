@@ -483,6 +483,16 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
         *stub.max_tokens.lock().unwrap(),
         vec![Some(4096), Some(4096), Some(320)]
     );
+    let defaults = ControlledLimits::default().request_policy(&profile);
+    provider
+        .with_default_request_transport(defaults)
+        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
+        .await
+        .unwrap();
+    assert_eq!(
+        stub.max_tokens.lock().unwrap().last(),
+        Some(&Some(compact::DEFAULT_SUMMARY_LLM_MAX_TOKENS))
+    );
     let legacy = profile.resolve(usage, limits).await.unwrap();
     assert_eq!(legacy.provider.repair_retries(), 0);
     let policy = legacy.provider.request_policy().unwrap();

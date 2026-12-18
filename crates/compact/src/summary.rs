@@ -241,7 +241,7 @@ fn build_summary_request(
     let schema_hint = serde_json::to_string(&compact_summary_response_schema()).unwrap_or_default();
     let mut request = LlmRequest::new(vec![
         ChatMessage::system(
-            "You compress conversation history into structured recall JSON. Use only the supplied source lines. Preserve concrete decisions, current state, failures, corrections, file references, and tool outcomes that still matter. Keep every string concise. Do not add markdown bullets or headings inside field values. Return ONLY a valid JSON object, no markdown fences.",
+            "You compress conversation history into structured recall JSON. Use only the supplied source lines. Retain the current role, its responsibilities, and the status of required deliverables. Preserve concrete decisions, current state, failures, corrections, file references, and tool outcomes that still matter. Keep every string concise. Do not add markdown bullets or headings inside field values. Return ONLY a valid JSON object, no markdown fences.",
         ),
         ChatMessage::user(format!(
             "Summarize this compact source into structured JSON matching this schema:\n{schema_hint}\n\nSource:\n{source_json}"

@@ -909,6 +909,30 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn turn_output_limit_survives_rebinding_and_leaves_side_requests_alone() {
+        let mock = MockLlmProvider::ok(make_response("ok"));
+        let wrapper = wrapper_without_runtime(mock.clone())
+            .with_turn_max_tokens(65_536)
+            .for_agent("main".into());
+        let runtime = TestRuntimeView::new(MockHookerRegistry::with_hookers(vec![]));
+        let mut request = make_request("turn");
+        request.max_tokens = Some(16_384);
+        wrapper
+            .complete_scoped(Some(runtime.as_ref()), &request)
+            .await
+            .unwrap();
+        assert_eq!(mock.last_request().unwrap().max_tokens, Some(65_536));
+        wrapper
+            .complete_stream_scoped(Some(runtime.as_ref()), &request, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(mock.last_request().unwrap().max_tokens, Some(65_536));
+        request.max_tokens = Some(512);
+        wrapper.complete_stream(&request, &|_| {}).await.unwrap();
+        assert_eq!(mock.last_request().unwrap().max_tokens, Some(512));
+    }
+
+    #[tokio::test]
     async fn scoped_runtime_view_records_llm_call_on_each_runtime() {
         let mock = MockLlmProvider::ok(make_response("ok"));
         let wrapper = wrapper_without_runtime(mock);

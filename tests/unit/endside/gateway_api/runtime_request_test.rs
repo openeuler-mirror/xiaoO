@@ -155,6 +155,84 @@ fn tui_entry_context_carries_instance_id_for_remote() {
     assert_eq!(entry.instance_id.as_deref(), Some("http://127.0.0.1:18080"));
 }
 
+#[tokio::test]
+async fn tui_sends_the_full_reply_limit_when_the_reserve_is_capped() {
+    let root = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let _catalog = server
+        .mock("GET", "/v1/models")
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"data":[{"id":"large-reply","context_length":128000}]}"#)
+        .create_async()
+        .await;
+    let turn = server
+        .mock("POST", "/v1/chat/completions")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({"max_tokens":65536})))
+        .with_header("content-type", "text/event-stream")
+        .with_body("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        .create_async()
+        .await;
+    let mut config = Config::default();
+    config.llm.provider = "local".into();
+    config.llm.model = "large-reply".into();
+    config.llm.api_base = format!("{}/v1/chat/completions", server.url());
+    config.llm.max_tokens = 65_536;
+    let mut state = AppState::new_with_config(
+        &config,
+        root.path().join("config.toml"),
+        root.path().into(),
+        None,
+    )
+    .unwrap();
+    let mut gateway = super::GatewayRuntime::new("test".into());
+    gateway
+        .start_turn(&mut state, "hello".into())
+        .await
+        .unwrap();
+    gateway.settle_in_flight_turn(&mut state).await;
+    turn.assert_async().await;
+}
+
+#[tokio::test]
+async fn large_replies_keep_history_without_relaxing_window_validation() {
+    use xiaoo_api::llm::{CompactionPolicy, DEFAULT_AUTO_COMPACT_RATIO};
+
+    let mut config = Config::default();
+    let path = std::path::Path::new("config.toml");
+    config.llm.max_tokens = 65_536;
+    let budget = super::resolve_model_token_budget(&config, path, Some(128_000))
+        .await
+        .unwrap();
+    assert_eq!(budget.reserved_for_output, 16_384);
+    let history = CompactionPolicy::from_budget(&budget)
+        .history_limit()
+        .unwrap();
+    assert_eq!(
+        (history as f64 * DEFAULT_AUTO_COMPACT_RATIO) as usize,
+        82_176
+    );
+    assert!(
+        super::resolve_model_token_budget(&config, path, Some(67_584))
+            .await
+            .is_err()
+    );
+
+    config.llm.max_tokens = 2047;
+    let budget = super::resolve_model_token_budget(&config, path, Some(4096))
+        .await
+        .unwrap();
+    assert_eq!(
+        CompactionPolicy::from_budget(&budget)
+            .history_limit()
+            .unwrap(),
+        1
+    );
+    config.llm.max_tokens += 1;
+    assert!(super::resolve_model_token_budget(&config, path, Some(4096))
+        .await
+        .is_err());
+}
+
 /// Decision table for `evaluate_max_tokens_against_window`: a roomy
 /// max_tokens passes; anything at/over the window (or within the system
 /// reserve band below it) is rejected with a message that must name the
