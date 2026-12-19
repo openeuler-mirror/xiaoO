@@ -1,5 +1,6 @@
 use crate::backend::GatewayBackendConfig;
 use crate::gateway::prompt_utils::{compose_subagent_delegation_rules, generate_skills_dirs_table};
+use crate::gateway::tool_assembly::SubagentPolicy;
 use crate::gateway::{
     compose_repo_map, compose_workspace_system_prompt, MemoryAutomationConfig, ResolvedBtwRuntime,
     ResolvedSessionRuntime, SessionRecord, SessionRuntimeBindings, SessionRuntimeBuildInput,
@@ -34,16 +35,8 @@ pub struct SubagentRoleConfigEntry {
 /// Slim system prompt for spawned exploration subagents, instead of the parent's
 /// full composed prompt (identity, output-economy rules, delegation guidance the
 /// child cannot act on, skills catalog), which would be re-sent every child turn.
-const SUBAGENT_SYSTEM_PROMPT: &str =
+pub const SUBAGENT_SYSTEM_PROMPT: &str =
     include_str!("../../../endside/src/prompts/subagent_system_prompt.txt");
-
-/// Tools a read-only exploration subagent receives: the minimal search/read set.
-/// Allowlist, not blocklist — every other tool (mutation, side effects, user
-/// interaction, further delegation, web access) is dead weight in the child's
-/// per-turn tool-spec overhead, or a way to waste its final turn and lose its reply.
-fn is_subagent_allowed_tool(name: &str) -> bool {
-    matches!(name, "file_read" | "glob" | "grep")
-}
 
 #[derive(Clone)]
 pub struct HostedSessionRuntimeConfig {
@@ -138,8 +131,7 @@ impl HostedSessionRuntimeResolver {
     fn build_tool_registry(
         &self,
         agent_id: &AgentId,
-        apply_readonly_profile: bool,
-        subagent_role_tools: Option<(&str, &BTreeMap<String, bool>)>,
+        policy: SubagentPolicy<'_>,
         services: ToolRuntimeServices,
     ) -> Result<Option<Arc<dyn ToolRegistry>>, SessionRuntimeResolveError> {
         let tool_sources = load_tool_sources_with_services(services.clone());
@@ -149,26 +141,16 @@ impl HostedSessionRuntimeResolver {
             .map(|tool| tool.spec.name().0.clone())
             .collect();
 
-        // Base set: the config-level visible list when present (the main
-        // agent's mask), otherwise everything discovered. Default
-        // exploration subagents get the read-only search/read allowlist;
-        // the main agent and custom-role subagents keep the full toolset.
         let mut visible_names: BTreeSet<String> = self
             .config
             .visible_tool_names
             .as_ref()
             .map(|configured| configured.iter().cloned().collect())
             .unwrap_or_else(|| available_names.clone());
-        if apply_readonly_profile {
-            visible_names.retain(|name| is_subagent_allowed_tool(name));
-        }
-        // A custom-role subagent's `[subagent.<role>.tools]` mask edits the
-        // base set: `false` removes, `true` re-inserts bounded by the
-        // discovered set (the registry builder rejects unknown names).
         super::tool_assembly::apply_subagent_role_tools(
             &mut visible_names,
             &available_names,
-            subagent_role_tools,
+            policy,
         );
         if visible_names.is_empty() {
             return Ok(None);
@@ -308,15 +290,14 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
         descriptor.agent_id = agent_id.clone();
 
         let is_subagent = agent_id != self.config.descriptor.agent_id;
-        let is_default_subagent = is_subagent && request.subagent_role_id.is_none();
-        let subagent_role_tools = super::tool_assembly::resolve_subagent_role_tools(
+        let policy = super::tool_assembly::resolve_subagent_role_tools(
             is_subagent,
             request.subagent_role_id.as_deref(),
             &self.config.subagent_roles,
             |role| &role.tools,
         );
 
-        if is_default_subagent {
+        if policy.is_exploration() {
             // The child gets the slim exploration prompt, not the parent's full
             // composed one (re-billed every child turn). Its task arrives via the
             // spawn_subagent template as the first user message, so the system
@@ -339,9 +320,7 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             }
         }
 
-        if request.max_turns_override.is_some() {
-            descriptor.max_turns = request.max_turns_override;
-        }
+        descriptor.max_turns = request.max_turns_override.or(descriptor.max_turns);
 
         if !is_subagent {
             if let Some(rules) = compose_subagent_delegation_rules(&descriptor.subagent_roles) {
@@ -361,16 +340,8 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
             descriptor,
             entry_kind: request.entry.kind.clone(),
             llm_provider,
-            tool_registry: self.build_tool_registry(
-                &agent_id,
-                is_default_subagent,
-                subagent_role_tools,
-                services,
-            )?,
-            // The default exploration child doesn't get the skills catalog: more
-            // per-turn prompt surface, and the `skill` tool is outside its allowlist
-            // anyway. Custom-role subagents keep skills, like the main agent.
-            skill_registry: if is_default_subagent {
+            tool_registry: self.build_tool_registry(&agent_id, policy, services)?,
+            skill_registry: if policy.is_exploration() {
                 None
             } else {
                 Some(Self::build_skill_registry(&self.config.skills_config))
@@ -404,3 +375,7 @@ impl SessionRuntimeResolver for HostedSessionRuntimeResolver {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/shared/gateway/hosted_runtime_resolver_test.rs"]
+mod tests;

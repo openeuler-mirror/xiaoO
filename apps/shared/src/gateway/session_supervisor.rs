@@ -464,26 +464,12 @@ impl SessionSupervisor {
 
     pub async fn spawn_subagent(
         self: &Arc<Self>,
-        request: SpawnSubagentRequest,
+        mut request: SpawnSubagentRequest,
     ) -> Result<SpawnSubagentResult, SubagentControlError> {
         self.ensure_session_match(&request.session_id).await?;
 
         let child_agent_id = AgentId(uuid::Uuid::new_v4().to_string());
         let now_ms = current_time_ms();
-
-        let mut request = request;
-        if let Some(role_id) = &request.subagent_role_id {
-            let session = self.session.lock().await;
-            if let Some(role) = session.runtime.subagent_roles.get(role_id) {
-                request.predefined_prompt = role.prompt.clone();
-                request.max_turns = role.max_turns;
-                request.description = if request.description.is_empty() {
-                    role.description.clone()
-                } else {
-                    request.description.clone()
-                };
-            }
-        }
 
         // Snapshot the root-turn context BEFORE taking the session lock
         // (never held together): the child lane's effort is resolved from
@@ -494,6 +480,21 @@ impl SessionSupervisor {
         let root_turn = self.current_root_turn.lock().await.clone();
 
         let mut session = self.session.lock().await;
+        if let Some(role) = request
+            .subagent_role_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| session.runtime.subagent_roles.get(id))
+        {
+            request.predefined_prompt = role.prompt.clone();
+            // A role fixes the budget only when configured. Otherwise keep
+            // the caller's explicit limit or the spawn tool's default.
+            request.max_turns = role.max_turns.or(request.max_turns);
+            if request.description.is_empty() {
+                request.description.clone_from(&role.description);
+            }
+        }
         let decision = self.coordinator.spawn(
             &mut session.subagent_state,
             &request,

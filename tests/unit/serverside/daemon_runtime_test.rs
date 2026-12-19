@@ -5,12 +5,13 @@ use super::{
     RuntimeCapabilityProfile, MCP_CHATBOT_TOOLS,
 };
 use crate::daemon_config::{AgentRoleConfig, DaemonConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use tempfile::{tempdir, TempDir};
 use xiaoo_api::chat::{AgentId, ReasoningEffort, ToolName};
 use xiaoo_shared::backend::GatewayBackendConfig;
+use xiaoo_shared::gateway::tool_assembly::SubagentPolicy;
 use xiaoo_shared::gateway::{
     GatewayEntryContext, LlmRuntimeConfig, SessionRuntimeBuildInput, SessionRuntimeResolveError,
     SessionRuntimeResolver,
@@ -89,7 +90,8 @@ fn resolve_allowed_tool_names_requires_exact_tool_names() {
         ]),
     };
 
-    let allowed = resolve_allowed_tool_names(&all_tool_names, Some(&agent_role), None);
+    let allowed =
+        resolve_allowed_tool_names(&all_tool_names, Some(&agent_role), SubagentPolicy::Root);
     let allowed: Vec<_> = allowed.into_iter().map(|tool| tool.0).collect();
 
     assert!(allowed.contains(&"file_edit".to_string()));
@@ -116,13 +118,21 @@ fn mcp_profiles_apply_strict_tool_boundaries() {
     .map(|name| ToolName(name.to_string()))
     .collect::<Vec<_>>();
 
-    let chatbot =
-        resolve_profile_allowed_tool_names(&all, RuntimeCapabilityProfile::McpChatbot, None, None);
+    let chatbot = resolve_profile_allowed_tool_names(
+        &all,
+        RuntimeCapabilityProfile::McpChatbot,
+        None,
+        SubagentPolicy::Root,
+    );
     let chatbot = chatbot.into_iter().map(|name| name.0).collect::<Vec<_>>();
     assert_eq!(chatbot, MCP_CHATBOT_TOOLS.map(str::to_string));
 
-    let agent =
-        resolve_profile_allowed_tool_names(&all, RuntimeCapabilityProfile::McpAgent, None, None);
+    let agent = resolve_profile_allowed_tool_names(
+        &all,
+        RuntimeCapabilityProfile::McpAgent,
+        None,
+        SubagentPolicy::Root,
+    );
     let agent = agent.into_iter().map(|name| name.0).collect::<Vec<_>>();
     assert!(agent.contains(&"file_write".to_string()));
     assert!(agent.contains(&"spawn_subagent".to_string()));
@@ -140,7 +150,7 @@ fn mcp_profiles_apply_strict_tool_boundaries() {
         &all,
         RuntimeCapabilityProfile::McpAgent,
         Some(&restricted_role),
-        None,
+        SubagentPolicy::Root,
     )
     .into_iter()
     .map(|name| name.0)
@@ -311,13 +321,8 @@ fn e2b_api_runtime_forces_fixed_remote_roots() {
     assert_eq!(backend.options["api_key_env"], "E2B_API_KEY");
 }
 
-/// Pins that when `agent_id_override` is set, the resolved
-/// `descriptor.agent_id` equals the override (so
-/// `SharedToolEventSink` scopes subagent tool-lifecycle events
-/// with the subagent's id, not the root's), and the tool registry
-/// exposes visible tools for the subagent's agent_id.
 #[tokio::test]
-async fn resolve_honors_agent_id_override_for_subagent_lanes() {
+async fn exploration_child_has_only_read_tools_and_its_own_turn_limit() {
     let (config, _workspace_temp) = minimal_test_config().await;
     let resolver = ConfiguredRuntimeResolver::from_config(&config)
         .await
@@ -330,6 +335,7 @@ async fn resolve_honors_agent_id_override_for_subagent_lanes() {
     request.conversation_id = "test-session".to_string();
     request.sender_id = "test-user".to_string();
     request.agent_id_override = Some(subagent_agent_id.clone());
+    request.max_turns_override = Some(5);
 
     let resolved = resolver
         .resolve(&request, None)
@@ -346,11 +352,54 @@ async fn resolve_honors_agent_id_override_for_subagent_lanes() {
         .as_ref()
         .expect("tool_registry must be Some for a subagent lane");
     let filter = registry.filter_for(&subagent_agent_id);
-    let visible = filter.visible_tools();
-    assert!(
-        !visible.is_empty(),
-        "subagent lane must have visible tools after the build_tool_registry fix"
+    let names: BTreeSet<_> = filter
+        .visible_tools()
+        .into_iter()
+        .map(|tool| tool.name().0.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["file_read", "glob", "grep"]));
+    assert!(resolved.skill_registry.is_none());
+    assert_eq!(resolved.descriptor.max_turns, Some(5));
+}
+
+#[tokio::test]
+async fn configured_child_overrides_parent_tools_and_turns() {
+    let (mut config, _workspace) = minimal_test_config().await;
+    config.app.agent.insert(
+        "parent".into(),
+        AgentRoleConfig {
+            max_turns: Some(45),
+            tools: BTreeMap::from([("file_write".into(), false)]),
+            ..Default::default()
+        },
     );
+    config.app.subagent.insert(
+        "writer".into(),
+        crate::daemon_config::SubagentRoleConfig {
+            tools: BTreeMap::from([("file_write".into(), true), ("grep".into(), false)]),
+            ..Default::default()
+        },
+    );
+    let resolver = ConfiguredRuntimeResolver::from_config(&config)
+        .await
+        .unwrap();
+    let mut request = build_input(GatewayEntryContext {
+        runtime_profile_id: Some("parent".into()),
+        ..GatewayEntryContext::tui(None)
+    });
+    request.agent_id_override = Some(AgentId("child".into()));
+    request.subagent_role_id = Some("writer".into());
+    request.max_turns_override = Some(7);
+
+    let resolved = resolver.resolve(&request, None).await.unwrap();
+    let tools = resolved
+        .tool_registry
+        .unwrap()
+        .filter_for(&resolved.descriptor.agent_id);
+    assert!(tools.allows_tool_name("file_write"));
+    assert!(!tools.allows_tool_name("grep"));
+    assert!(resolved.skill_registry.is_some());
+    assert_eq!(resolved.descriptor.max_turns, Some(7));
 }
 
 #[tokio::test]
