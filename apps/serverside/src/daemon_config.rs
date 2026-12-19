@@ -10,14 +10,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use xiaoo_api::chat::{HookerRegistryConfig, ReasoningEffort};
-use xiaoo_api::llm::{
-    apply_global_settings, CompactOverrides, FlatLlmConnection, FlatLlmConnectionTarget,
-    LlmModelEntry, RateLimitSection, RequestHeadersConfig,
-};
+use xiaoo_api::chat::HookerRegistryConfig;
+use xiaoo_api::llm::{apply_global_settings, CompactOverrides, LlmModelEntry, RateLimitSection};
 use xiaoo_shared::backend::GatewayBackendConfig;
 use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
 use xiaoo_shared::cron::{CronExpression, CronJobConfig};
+pub use xiaoo_shared::gateway::llm_assembly::config::LlmProfileConfig;
+use xiaoo_shared::gateway::llm_assembly::config::{require_model, UserLlmConfig};
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::lsp_support::LspServiceRegistry;
 use xiaoo_shared::mcp_support::{
@@ -77,82 +76,44 @@ pub struct VaultConfig {
     pub use_sdf: bool,
 }
 
+/// Active connection and the named profiles available for session routing.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "UserLlmConfig")]
 pub struct LlmConfig {
-    #[serde(default)]
     pub active_profile: Option<String>,
-    #[serde(default)]
     pub profiles: BTreeMap<String, LlmProfileConfig>,
-    /// Ordered `[[llm.models]]` entries; entry 0 is active.
-    #[serde(default)]
     pub models: Vec<LlmModelEntry>,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub api_base: Option<String>,
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    #[serde(flatten)]
-    pub request_headers: xiaoo_api::llm::RequestHeadersConfig,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub context_window: Option<usize>,
-    #[serde(default)]
-    pub max_tokens: Option<usize>,
-    #[serde(default)]
-    pub kvcache_enabled: Option<bool>,
-    #[serde(default)]
-    pub kvcache_debug_enabled: Option<bool>,
-    /// Optional in-process request admission gate (concurrency + rate).
-    /// `None` means the section is absent: the built-in defaults still apply
-    /// to remote endpoints while local endpoints (Ollama) stay exempt. Full
-    /// semantics, including how presence lifts that exemption, live on
-    /// [`RateLimitSection`].
-    #[serde(default)]
     pub rate_limit: Option<RateLimitSection>,
-    #[serde(skip)]
-    models_normalized: bool,
+    active: LlmProfileConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct LlmProfileConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    pub provider: String,
-    #[serde(default)]
-    pub api_base: Option<String>,
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    #[serde(flatten)]
-    pub request_headers: xiaoo_api::llm::RequestHeadersConfig,
-    pub model: String,
-    #[serde(default)]
-    pub context_window: Option<usize>,
-    #[serde(default)]
-    pub max_tokens: Option<usize>,
-    #[serde(default)]
-    pub reasoning_effort: ReasoningEffort,
-    #[serde(default)]
-    pub kvcache_enabled: Option<bool>,
-    #[serde(default)]
-    pub kvcache_debug_enabled: Option<bool>,
+impl std::ops::Deref for LlmConfig {
+    type Target = LlmProfileConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.active
+    }
 }
 
-impl LlmProfileConfig {
-    pub(crate) fn from_model_entry(entry: &LlmModelEntry) -> Self {
+impl From<UserLlmConfig> for LlmConfig {
+    fn from(raw: UserLlmConfig) -> Self {
         Self {
-            enabled: true,
-            provider: entry.provider.clone(),
-            api_base: entry.api_base.clone(),
-            api_key_env: entry.api_key_env.clone(),
-            request_headers: entry.request_headers.clone(),
-            model: entry.model.clone(),
-            context_window: None,
-            max_tokens: None,
-            reasoning_effort: Default::default(),
-            kvcache_enabled: None,
-            kvcache_debug_enabled: None,
+            active_profile: raw.active_profile,
+            profiles: raw.profiles,
+            models: raw.models,
+            rate_limit: raw.rate_limit.map(|limit| limit.settings),
+            active: LlmProfileConfig {
+                enabled: true,
+                provider: raw.provider.unwrap_or_default(),
+                model: raw.model.unwrap_or_default(),
+                api_base: raw.api_base,
+                api_key_env: raw.api_key_env,
+                request_headers: raw.request_headers,
+                context_window: raw.context_window.map(|n| n as usize),
+                max_tokens: raw.max_tokens.map(|n| n as usize),
+                reasoning_effort: raw.reasoning_effort.unwrap_or_default(),
+                kvcache_enabled: raw.kvcache_enabled,
+                kvcache_debug_enabled: raw.kvcache_debug_enabled,
+            },
         }
     }
 }
@@ -173,88 +134,37 @@ impl LlmConfig {
         Ok(profile)
     }
 
-    pub fn activate_profile(&mut self, requested: Option<&str>) -> Result<Option<String>> {
+    fn activate_profile(&mut self) -> Result<()> {
         if !self.models.is_empty() {
-            // The array form has no named profiles to select.
-            if let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) {
-                bail!(
-                    "profile selection ('{requested}') is not supported in the [[llm.models]] form; reorder the entries or use [llm.profiles] instead"
-                );
-            }
-            return self.activate_first_model_entry();
+            let flat = xiaoo_api::llm::FlatLlmConnection::from_parts(
+                Some(self.provider.clone()),
+                Some(self.model.clone()),
+                self.api_key_env.clone(),
+                self.api_base.clone(),
+                self.request_headers.clone(),
+                self.profiles.len(),
+                self.active_profile.as_deref(),
+            );
+            let entry = LlmModelEntry::activate_entry(&self.models, &flat)?.trimmed();
+            self.active.provider = entry.provider;
+            self.active.model = entry.model;
+            self.active.api_base = entry.api_base;
+            self.active.api_key_env = entry.api_key_env;
+            self.active.request_headers = entry.request_headers;
+        } else if !self.profiles.is_empty() {
+            let id = self
+                .active_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("llm.active_profile is required when profiles exist")
+                })?
+                .to_owned();
+            self.active = self.profile(&id)?.clone();
+            self.active_profile = Some(id);
         }
-
-        if self.profiles.is_empty() {
-            if self.provider.trim().is_empty() {
-                bail!("llm.provider is required when llm.profiles is empty");
-            }
-            if self.model.trim().is_empty() {
-                bail!("llm.model is required when llm.profiles is empty");
-            }
-            return Ok(None);
-        }
-
-        let profile_id = requested
-            .or(self.active_profile.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("llm.active_profile is required when profiles exist"))?
-            .to_string();
-        let profile = self.profile(&profile_id)?.clone();
-        if profile.provider.trim().is_empty() {
-            bail!("llm profile `{profile_id}` provider is required");
-        }
-        if profile.model.trim().is_empty() {
-            bail!("llm profile `{profile_id}` model is required");
-        }
-
-        self.provider = profile.provider.clone();
-        self.api_base = profile.api_base.clone();
-        self.api_key_env = profile.api_key_env.clone();
-        self.model = profile.model.clone();
-        self.context_window = profile.context_window;
-        self.max_tokens = profile.max_tokens;
-        self.kvcache_enabled = profile.kvcache_enabled;
-        self.kvcache_debug_enabled = profile.kvcache_debug_enabled;
-        self.active_profile = Some(profile_id.clone());
-        Ok(Some(profile_id))
-    }
-
-    fn activate_first_model_entry(&mut self) -> Result<Option<String>> {
-        if self.models_normalized {
-            return Ok(None);
-        }
-        let flat = FlatLlmConnection::from_parts(
-            Some(self.provider.clone()),
-            Some(self.model.clone()),
-            self.api_key_env.clone(),
-            self.api_base.clone(),
-            self.request_headers.clone(),
-            self.profiles.len(),
-            self.active_profile.as_deref(),
-        );
-        let entry = LlmModelEntry::activate_entry(&self.models, &flat)?;
-        entry.copy_into_flat(self);
-        self.models_normalized = true;
-        Ok(None)
-    }
-}
-
-impl FlatLlmConnectionTarget for LlmConfig {
-    fn set_provider(&mut self, provider: String) {
-        self.provider = provider;
-    }
-    fn set_model(&mut self, model: String) {
-        self.model = model;
-    }
-    fn set_api_base(&mut self, api_base: Option<String>) {
-        self.api_base = api_base;
-    }
-    fn set_api_key_env(&mut self, api_key_env: Option<String>) {
-        self.api_key_env = api_key_env;
-    }
-    fn set_request_headers(&mut self, request_headers: RequestHeadersConfig) {
-        self.request_headers = request_headers;
+        require_model(&self.provider, &self.model)
     }
 }
 
@@ -585,7 +495,7 @@ impl DaemonConfig {
             )
         })?;
         app.llm
-            .activate_profile(None)
+            .activate_profile()
             .with_context(|| format!("invalid llm config {}", config_path.display()))?;
         // Gate settings are process-global state, so they must be fixed before
         // the first provider is created. Every config load path funnels through

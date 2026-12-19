@@ -1,6 +1,6 @@
 use crate::daemon_config::SubagentRoleConfig as ConfigSubagentRole;
 use crate::daemon_config::{
-    AgentRoleConfig, CompactConfig, DaemonConfig, LlmConfig, ResolvedAgentConfig,
+    AgentRoleConfig, CompactConfig, DaemonConfig, LlmConfig, LlmProfileConfig, ResolvedAgentConfig,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -85,6 +85,7 @@ struct EffectiveLlmConfig {
 
 #[derive(Hash, Eq, PartialEq, Clone)]
 struct ProviderConfigSig {
+    context_window: Option<usize>,
     provider: String,
     model: String,
     api_base: Option<String>,
@@ -99,6 +100,35 @@ struct CachedProvider {
 }
 
 impl EffectiveLlmConfig {
+    fn from_profile(
+        llm: &LlmConfig,
+        default_output_tokens: usize,
+        profile_id: Option<String>,
+        profile: Option<&LlmProfileConfig>,
+    ) -> Self {
+        let selected = profile.unwrap_or(llm);
+        Self {
+            profile_id,
+            provider: selected.provider.clone(),
+            model: selected.model.clone(),
+            api_base: optional_non_empty(selected.api_base.as_ref()),
+            api_key_env: optional_non_empty(selected.api_key_env.as_ref()),
+            api_key: None,
+            request_headers: selected.request_headers.clone(),
+            context_window: selected.context_window.or(llm.context_window),
+            max_output_tokens: selected.max_tokens.unwrap_or(default_output_tokens),
+            kvcache_enabled: selected
+                .kvcache_enabled
+                .or(llm.kvcache_enabled)
+                .unwrap_or_default(),
+            kvcache_debug_enabled: selected
+                .kvcache_debug_enabled
+                .or(llm.kvcache_debug_enabled)
+                .unwrap_or_default(),
+            reasoning_effort: selected.reasoning_effort,
+        }
+    }
+
     fn session_config(&self) -> xiaoo_shared::gateway::LlmRuntimeConfig {
         xiaoo_shared::gateway::LlmRuntimeConfig {
             profile_id: self.profile_id.clone(),
@@ -113,6 +143,7 @@ impl EffectiveLlmConfig {
 
     fn signature(&self) -> ProviderConfigSig {
         ProviderConfigSig {
+            context_window: self.context_window,
             provider: self.provider.clone(),
             model: self.model.clone(),
             api_base: self.api_base.clone(),
@@ -125,11 +156,7 @@ impl EffectiveLlmConfig {
     /// Build the shared coarse-grained LLM assembly input from this config.
     /// `context_window_override` is `usize` in the local config but the shared
     /// facade speaks `u32` (model context windows are far below `u32::MAX`).
-    fn to_assembly_input(
-        &self,
-        context_window_override: Option<usize>,
-        agent_id: Option<AgentId>,
-    ) -> LlmAssemblyInput {
+    fn to_assembly_input(&self, agent_id: Option<AgentId>) -> LlmAssemblyInput {
         LlmAssemblyInput {
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -137,7 +164,7 @@ impl EffectiveLlmConfig {
             api_key: self.api_key.clone(),
             request_headers: self.request_headers.clone(),
             api_key_env: self.api_key_env.clone(),
-            context_window_override: context_window_override.and_then(|w| u32::try_from(w).ok()),
+            context_window_override: self.context_window.and_then(|w| u32::try_from(w).ok()),
             agent_id,
         }
     }
@@ -155,6 +182,7 @@ struct ResolvedLlmRuntime {
 pub struct ConfiguredRuntimeResolver {
     agent: ResolvedAgentConfig,
     llm: LlmConfig,
+    default_output_tokens: usize,
     /// Env-var names this daemon may resolve an api key from: the global
     /// `[llm].api_key_env` plus every enabled profile's `api_key_env`.
     /// The merge (see `effective_llm_config`) derives `api_key_env` from
@@ -165,7 +193,7 @@ pub struct ConfiguredRuntimeResolver {
     /// (`default_api_key_env`) stay allowed: they are static per-provider
     /// names reached only when the daemon's own config picked the provider.
     allowed_api_key_env: HashSet<String>,
-    startup_request_headers: xiaoo_api::llm::RequestHeadersConfig,
+    startup_signature: ProviderConfigSig,
     config_path: PathBuf,
     effective_context_window: usize,
     llm_provider: Arc<LlmProviderWrapper>,
@@ -213,64 +241,28 @@ impl ConfiguredRuntimeResolver {
             .map(|id| config.app.llm.profile(id))
             .transpose()?;
 
-        let startup_llm = EffectiveLlmConfig {
-            profile_id: agent.profile_id.clone(),
-            request_headers: startup_profile
-                .map(|profile| &profile.request_headers)
-                .unwrap_or(&config.app.llm.request_headers)
-                .clone(),
-            provider: startup_profile
-                .map(|profile| profile.provider.clone())
-                .unwrap_or_else(|| config.app.llm.provider.clone()),
-            model: agent.model.clone(),
-            // Normalized through `optional_non_empty` to match the merge in
-            // `effective_llm_config`: padded config values would otherwise
-            // compare unequal in `effective_config_matches_startup` and send
-            // every session down the duplicate-provider override path.
-            api_base: optional_non_empty(
-                startup_profile.and_then(|profile| profile.api_base.as_ref()),
-            )
-            .or_else(|| optional_non_empty(config.app.llm.api_base.as_ref())),
-            api_key_env: optional_non_empty(
-                startup_profile.and_then(|profile| profile.api_key_env.as_ref()),
-            )
-            .or_else(|| optional_non_empty(config.app.llm.api_key_env.as_ref())),
-            api_key: None,
-            context_window: startup_profile
-                .and_then(|profile| profile.context_window)
-                .or(config.app.llm.context_window),
-            max_output_tokens: startup_profile
-                .and_then(|profile| profile.max_tokens)
-                .or(config.app.llm.max_tokens)
-                .unwrap_or(16_384),
-            kvcache_enabled: startup_profile
-                .and_then(|profile| profile.kvcache_enabled)
-                .or(config.app.llm.kvcache_enabled)
-                .unwrap_or(false),
-            kvcache_debug_enabled: startup_profile
-                .and_then(|profile| profile.kvcache_debug_enabled)
-                .or(config.app.llm.kvcache_debug_enabled)
-                .unwrap_or(false),
-            reasoning_effort: startup_profile
-                .map(|profile| profile.reasoning_effort)
-                .unwrap_or_default(),
-        };
-        let (llm_provider, context_window) = build_llm_provider(startup_llm.to_assembly_input(
-            config.app.llm.context_window,
-            Some(AgentId(agent.id.clone())),
-        ))
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
-        .context("failed to resolve llm provider config")?;
+        let default_output_tokens = config.max_output_tokens();
+        let mut startup_llm = EffectiveLlmConfig::from_profile(
+            &config.app.llm,
+            default_output_tokens,
+            agent.profile_id.clone(),
+            startup_profile,
+        );
+        startup_llm.model = agent.model.clone();
+        let (llm_provider, context_window) =
+            build_llm_provider(startup_llm.to_assembly_input(Some(AgentId(agent.id.clone()))))
+                .await
+                .context("failed to resolve llm provider config")?;
         let effective_context_window = context_window as usize;
-        let token_budget = build_token_budget(effective_context_window, config.max_output_tokens());
+        let token_budget =
+            build_token_budget(effective_context_window, startup_llm.max_output_tokens);
 
         validate_token_budget_config(
             &token_budget,
-            config.max_output_tokens(),
+            startup_llm.max_output_tokens,
             &agent.model,
             config.config_path(),
-        );
+        )?;
 
         let trace = config.resolve_trace_config();
         let skills_config = config.resolve_skills_config();
@@ -302,8 +294,9 @@ impl ConfiguredRuntimeResolver {
         Ok(Self {
             agent,
             llm: config.app.llm.clone(),
+            default_output_tokens,
             allowed_api_key_env,
-            startup_request_headers: startup_llm.request_headers,
+            startup_signature: startup_llm.signature(),
             config_path: config.config_path().to_path_buf(),
             effective_context_window,
             llm_provider,
@@ -331,15 +324,16 @@ impl ConfiguredRuntimeResolver {
     ) -> Result<ResolvedLlmRuntime, SessionRuntimeResolveError> {
         let effective = self.effective_llm_config(request, existing)?;
 
-        let (llm_provider, effective_context_window) =
-            if self.effective_config_matches_startup(&effective) {
-                (
-                    Arc::clone(&self.llm_provider),
-                    self.effective_context_window,
-                )
-            } else {
-                self.resolve_override_provider(&effective).await?
-            };
+        let signature = effective.signature();
+        let (llm_provider, effective_context_window) = if signature == self.startup_signature {
+            (
+                Arc::clone(&self.llm_provider),
+                self.effective_context_window,
+            )
+        } else {
+            self.resolve_override_provider(&effective, signature)
+                .await?
+        };
         let token_budget =
             build_token_budget(effective_context_window, effective.max_output_tokens);
 
@@ -348,7 +342,7 @@ impl ConfiguredRuntimeResolver {
             effective.max_output_tokens,
             &effective.model,
             &self.config_path,
-        );
+        )?;
 
         let compression_pipeline = build_compression_pipeline(self.compact.as_ref(), &llm_provider)
             .map_err(|error| SessionRuntimeResolveError::ResolveFailed {
@@ -370,25 +364,11 @@ impl ConfiguredRuntimeResolver {
         })
     }
 
-    fn effective_config_matches_startup(&self, effective: &EffectiveLlmConfig) -> bool {
-        // `api_base` / `api_key_env` compare in normalized (trimmed) form:
-        // `effective_llm_config` trims its candidates, so comparing against
-        // the raw config values would mismatch whenever they carry padding.
-        effective.provider == self.llm.provider
-            && effective.model == self.agent.model
-            && effective.api_base == optional_non_empty(self.llm.api_base.as_ref())
-            && effective.api_key_env == optional_non_empty(self.llm.api_key_env.as_ref())
-            && effective.request_headers == self.startup_request_headers
-            && effective.context_window == self.llm.context_window
-            && effective.api_key.is_none()
-    }
-
     async fn resolve_override_provider(
         &self,
         effective: &EffectiveLlmConfig,
+        sig: ProviderConfigSig,
     ) -> Result<(Arc<LlmProviderWrapper>, usize), SessionRuntimeResolveError> {
-        let sig = effective.signature();
-
         if let Ok(guard) = self.provider_pool.read() {
             if let Some(cached) = guard.get(&sig) {
                 tracing::debug!(
@@ -400,14 +380,12 @@ impl ConfiguredRuntimeResolver {
             }
         }
 
-        let (created, context_window) = build_llm_provider(effective.to_assembly_input(
-            effective.context_window,
-            Some(AgentId(self.agent.id.clone())),
-        ))
-        .await
-        .map_err(|error| SessionRuntimeResolveError::ResolveFailed {
-            message: format!("failed to create llm provider: {error}"),
-        })?;
+        let (created, context_window) =
+            build_llm_provider(effective.to_assembly_input(Some(AgentId(self.agent.id.clone()))))
+                .await
+                .map_err(|error| SessionRuntimeResolveError::ResolveFailed {
+                    message: format!("failed to create llm provider: {error}"),
+                })?;
         let context_window = context_window as usize;
 
         if let Ok(mut guard) = self.provider_pool.write() {
@@ -474,9 +452,13 @@ impl ConfiguredRuntimeResolver {
         // endpoint/key rotations propagate to existing sessions.
         // `optional_non_empty` trims the candidates so padded config values
         // match the (trimmed) allowlist entries instead of tripping it.
-        let api_key_env = optional_non_empty(profile.and_then(|item| item.api_key_env.as_ref()))
-            .or_else(|| optional_non_empty(self.llm.api_key_env.as_ref()));
-        if let Some(env_name) = api_key_env.as_deref() {
+        let mut effective = EffectiveLlmConfig::from_profile(
+            &self.llm,
+            self.default_output_tokens,
+            profile_id,
+            profile,
+        );
+        if let Some(env_name) = effective.api_key_env.as_deref() {
             if !self.allowed_api_key_env.contains(env_name) {
                 return Err(SessionRuntimeResolveError::ResolveFailed {
                     message: format!(
@@ -487,58 +469,36 @@ impl ConfiguredRuntimeResolver {
                 });
             }
         }
-        let request_headers = profile
-            .map(|profile| &profile.request_headers)
-            .unwrap_or(&self.llm.request_headers);
-        let configured_provider = profile.map_or(&self.llm.provider, |item| &item.provider);
-        let provider = optional_non_empty(override_llm.and_then(|llm| llm.provider.as_ref()))
-            .or_else(|| existing_value(existing_llm.and_then(|llm| llm.provider.as_ref())))
-            .unwrap_or_else(|| configured_provider.clone());
-        if !request_headers.is_empty() && !provider.eq_ignore_ascii_case(configured_provider.trim())
+        if let Some(provider) =
+            optional_non_empty(override_llm.and_then(|llm| llm.provider.as_ref()))
+                .or_else(|| existing_value(existing_llm.and_then(|llm| llm.provider.as_ref())))
         {
-            return Err(SessionRuntimeResolveError::ResolveFailed {
-                message: "provider overrides are unavailable for configurations with custom request headers".into(),
-            });
+            if !provider.eq_ignore_ascii_case(effective.provider.trim())
+                && (!effective.request_headers.is_empty()
+                    || effective.api_key_env.is_some()
+                    || effective.api_base.is_some())
+            {
+                return Err(SessionRuntimeResolveError::ResolveFailed {
+                    message:
+                        "provider override conflicts with the configured endpoint or credentials"
+                            .into(),
+                });
+            }
+            effective.provider = provider;
         }
-        Ok(EffectiveLlmConfig {
-            profile_id,
-            provider,
-            request_headers: request_headers.clone(),
-            model: optional_non_empty(override_llm.and_then(|llm| llm.model.as_ref()))
-                .or_else(|| existing_value(existing_llm.and_then(|llm| llm.model.as_ref())))
-                .or_else(|| profile.map(|item| item.model.clone()))
-                .unwrap_or_else(|| self.agent.model.clone()),
-            api_base: optional_non_empty(profile.and_then(|item| item.api_base.as_ref()))
-                .or_else(|| optional_non_empty(self.llm.api_base.as_ref())),
-            api_key_env,
-            // Inline keys never enter assembly: daemon configuration only
-            // names env vars, and neither requests nor records are sources.
-            api_key: None,
-            context_window: profile
-                .and_then(|item| item.context_window)
-                .or(self.llm.context_window),
-            max_output_tokens: profile
-                .and_then(|item| item.max_tokens)
-                .or(self.llm.max_tokens)
-                .unwrap_or(16_384),
-            kvcache_enabled: profile
-                .and_then(|item| item.kvcache_enabled)
-                .or(self.llm.kvcache_enabled)
-                .unwrap_or(false),
-            kvcache_debug_enabled: profile
-                .and_then(|item| item.kvcache_debug_enabled)
-                .or(self.llm.kvcache_debug_enabled)
-                .unwrap_or(false),
-            reasoning_effort: override_llm
-                .and_then(|llm| llm.reasoning_effort)
-                .or_else(|| {
-                    keep_existing_values
-                        .then(|| existing_llm.and_then(|llm| llm.reasoning_effort))
-                        .flatten()
-                })
-                .or_else(|| profile.map(|item| item.reasoning_effort))
-                .unwrap_or_default(),
-        })
+        effective.model = optional_non_empty(override_llm.and_then(|llm| llm.model.as_ref()))
+            .or_else(|| existing_value(existing_llm.and_then(|llm| llm.model.as_ref())))
+            .or_else(|| profile.map(|item| item.model.clone()))
+            .unwrap_or_else(|| self.agent.model.clone());
+        effective.reasoning_effort = override_llm
+            .and_then(|llm| llm.reasoning_effort)
+            .or_else(|| {
+                keep_existing_values
+                    .then(|| existing_llm.and_then(|llm| llm.reasoning_effort))
+                    .flatten()
+            })
+            .unwrap_or(effective.reasoning_effort);
+        Ok(effective)
     }
 
     async fn resolve_e2b_bootstrap(
@@ -1169,20 +1129,13 @@ fn build_token_budget(total_budget: usize, configured_output_tokens: usize) -> T
     }
 }
 
-/// Startup/override-time `max_tokens` gate. The rejection predicate and the
-/// user-facing text come from the shared `validate_max_tokens_against_window`
-/// (the same single source the TUI turn gate uses), so the two enforcement
-/// points cannot drift; only the failure handling differs — the daemon is a
-/// long-lived shared process, so an unusable config aborts instead of
-/// rejecting a single turn. The ratio warning is daemon-side only: the TUI
-/// turn path emits no ratio warning and only hard-rejects on zero input
-/// space.
+/// Reject an unusable startup configuration or session without terminating the daemon.
 fn validate_token_budget_config(
     budget: &TokenBudgetConfig,
     configured_max_tokens: usize,
     model: &str,
     config_path: &Path,
-) {
+) -> Result<(), SessionRuntimeResolveError> {
     let max_reasonable_output_tokens =
         (budget.total_budget as f64 * MAX_REASONABLE_OUTPUT_RATIO) as usize;
 
@@ -1198,19 +1151,16 @@ fn validate_token_budget_config(
         );
     }
 
-    if let Err(error) = validate_max_tokens_against_window(
+    validate_max_tokens_against_window(
         configured_max_tokens,
         budget.total_budget,
-        // build_token_budget clamps the output reserve, so the abort line
-        // stays at "output >= the entire window" (reserve 0).
+        // The daemon clips the output reserve to preserve input space.
         0,
         model,
         config_path,
-        "[app.llm]",
-    ) {
-        eprintln!("Config Error: {}", error);
-        std::process::abort();
-    }
+        "[llm]",
+    )
+    .map_err(|message| SessionRuntimeResolveError::ResolveFailed { message })
 }
 
 fn build_system_prompt(

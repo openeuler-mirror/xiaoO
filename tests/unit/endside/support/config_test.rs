@@ -43,7 +43,7 @@ fn valid_config() -> Config {
     let mut config = Config::default();
     config.llm.provider = "openai".to_string();
     config.llm.model = "gpt-4o".to_string();
-    config.llm.max_tokens = 128000;
+    config.llm.max_tokens = Some(128000);
     config
 }
 

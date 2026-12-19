@@ -144,20 +144,28 @@ is absent from `allowed_agent_roles` deliberately skips recall and ingest.
 
 ## [llm] - LLM Provider Configuration
 
-**Applicable to**: Basic keys CLI ✅ | TUI ✅ | Daemon ✅ — see the profile note below.
+The local CLI, TUI, user-configured ACP and daemon read the same `[llm]`
+settings. ACP profiles supplied with `xiaoo acp --config` use a separate
+configuration format.
 
-| `[llm]` key | CLI | TUI | Daemon |
-|-------------|-----|-----|--------|
-| `provider`, `model`, `api_key_env`, `api_base`, `kvcache_enabled`, `kvcache_debug_enabled` | ✅ | ✅ | ✅ |
-| `max_tokens` | ❌ | ✅ | ✅ |
-| `reasoning_effort` | ❌ | ✅ | ✅ (per-request HTTP field) |
-| `profiles`, `active_profile`, `context_window` | ❌ | 🔄 (round-tripped, not consumed) | ✅ |
-| `models` (`[[llm.models]]` array) | ✅ | ✅ | ✅ |
-| `rate_limit` | ❌ | 🔄 (round-tripped, not consumed) | ✅ |
+| `[llm]` key | Local CLI | TUI | User ACP | Daemon |
+|-------------|-----------|-----|----------|--------|
+| `provider`, `model`, `api_key_env`, `api_base` | ✅ | ✅ | ✅ | ✅ |
+| `max_tokens`, `context_window`, `reasoning_effort` | ✅ | ✅ | ✅ | ✅ |
+| `models` (`[[llm.models]]` array) | ✅ | ✅ | ✅ | ✅ |
+| `kvcache_enabled`, `kvcache_debug_enabled` | ✅ | ✅ | ❌ | ✅ |
+| `profiles`, `active_profile` | ❌ | ❌ | ❌ | ✅ |
+| `rate_limit` | ✅ | ❌ | ❌ | ✅ |
 
-> 🔄 = the TUI does not read the key, but a TUI rewrite of config.toml
-> (e.g. a `/connect` provider switch) re-serializes it verbatim instead of
-> dropping it, so a shared CLI/TUI/daemon config keeps working.
+Both `provider` and `model` are required after model selection and CLI
+overrides. Blank `api_base` values use the provider default. A configured
+`api_key_env` must name a nonempty credential available from the environment
+or secret store. Only an omitted credential reference permits lookup of the
+provider's default variable. An explicit CLI `--api-key` takes precedence.
+When changing provider or endpoint, the CLI drops custom headers and
+requires an explicit key or matching configuration if the file names a key
+variable. If the file has no selected provider, supplying `--provider`
+counts as a provider change. Invalid field types prevent use of the model.
 
 ### Ordered Model Entries: `[[llm.models]]` (CLI ✅ | TUI ✅ | Daemon ✅)
 
@@ -248,9 +256,8 @@ and apply to every entry; they do not switch with the entry.
   no migration is needed. The first-run env auto-save covers every
   declared `api_key_env` (flat key, `[[llm.models]]` entries and
   `[llm.profiles.*]` profiles alike).
-- TUI rewrites of config.toml round-trip the daemon-owned `[llm]` keys
-  (`context_window`, `[llm.rate_limit]`, `profiles`, `active_profile`)
-  verbatim instead of dropping them.
+- TUI model switches preserve `context_window`, `[llm.rate_limit]`,
+  `profiles` and `active_profile` in config.toml.
 - **One-way migration, plan for downgrade.** The first `/connect` after
   upgrading converts a flat-form config.toml to the array form **in
   place**: the flat connection keys are removed and only `[[llm.models]]`
@@ -271,17 +278,9 @@ the behavioral details above).
 
 ### Native Model Profiles (Daemon only)
 
-> ⚠️ **Daemon-only**: `[llm.profiles.*]`, `llm.active_profile`, and
-> `llm.context_window` are **consumed** only by the daemon
-> (`apps/serverside/src/daemon_config.rs`). The CLI `[llm]` struct
-> (`apps/endside/src/cli/config.rs`) has no profile or `context_window`
-> fields — the profile keys are silently ignored there (except next to a
-> non-empty `[[llm.models]]` array, where the mix is a hard error like in
-> the TUI and the daemon). The TUI parses
-> these keys only to round-trip them through its config.toml rewrites —
-> `/connect` never strips them — but never applies them: a TUI user who
-> sets `active_profile` still gets the `provider`/`model` values, with
-> no diagnostic.
+Only the daemon selects named profiles. A file shared with the TUI or
+user ACP also needs a flat `provider` and `model`. Local CLI runs can supply
+these through flags. A CLI run with `--attach` uses the daemon's model.
 
 Use native profiles when more than one model is required. `active_profile`
 selects the startup/default profile; disabled profiles remain in the file but
@@ -339,15 +338,28 @@ provider = "openrouter"              # Provider type (required)
 model = "z-ai/glm-5"                 # Model name (required)
 api_key_env = "OPENROUTER_API_KEY"   # API key environment variable (recommended)
 api_base = "https://..."             # Custom API base URL (optional)
-max_tokens = 128000                  # Maximum tokens per response (TUI/Daemon only; CLI ignores this field)
-reasoning_effort = "default"         # Reasoning effort: default, off, high, max (TUI only; CLI uses --reasoning-effort; Daemon uses HTTP API field)
+context_window = 128000              # Positive context window in tokens
+max_tokens = 8192                    # Positive reply limit in tokens
+reasoning_effort = "default"         # default, off, high, max
 kvcache_enabled = false              # KV cache enabled (optional)
 kvcache_debug_enabled = false        # KV cache debug (optional)
 ```
 
 ### Configuration Priority
 
-The effective context window is resolved dynamically:
+Local CLI flags `--context-window`, `--max-tokens` and `--reasoning-effort`
+override their respective file settings. Changing provider discards all
+three file settings and the previous API base. The file's `max_tokens`
+sets a generation budget for runtime turns. The `--max-tokens` flag enforces
+a per-completion ceiling and requires adapter support. For Ollama, use the
+file setting. The CLI checks an explicit window
+against the detected model limit when available. With no explicit reply
+limit, the CLI uses one tenth of the window. TUI, user ACP and daemon use
+16,384 tokens by default. The daemon can reduce its output reserve to leave
+room for input.
+
+When `context_window` is omitted, resolution uses the following order.
+
 1. Dynamic model query, for **any** provider whose profile sets
    `supports_model_catalog` (`crates/llm-client/src/models/mod.rs`) —
    this covers `openai`, `anthropic`, `gemini`, `ollama`, `zai`/`zhipu`,
@@ -516,12 +528,10 @@ export XIAOO_ERROR_LOG=/var/log/xiaoo/error.log   # default: ~/.xiaoo/log/error.
 - Created and kept at mode `0600`: blocks carry endpoints and request ids.
 - Implementation: `crates/agent-types/src/common/error_log.rs`.
 
-### Request Admission Gate: `[llm.rate_limit]` (Daemon only)
+### Request Admission Gate for CLI and Daemon
 
-> ⚠️ **Daemon-only**: `[llm.rate_limit]` is parsed **only by the daemon**
-> (`apps/serverside/src/daemon_config.rs`). CLI/TUI processes keep the
-> built-in defaults below; their single-lane traffic (~5 req/min peak) never
-> approaches them.
+The local CLI and daemon apply `[llm.rate_limit]`. TUI and user ACP keep
+the built-in defaults.
 
 An in-process admission gate wraps every remote LLM endpoint, capping two
 dimensions per `(api_base, api_key)` pair — requests to different keys never

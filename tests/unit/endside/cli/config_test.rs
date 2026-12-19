@@ -162,7 +162,8 @@ fn llm_rate_limit_section_parses_explicit_values_and_defaults_missing_fields() {
         let rate_limit = config
             .llm
             .and_then(|llm| llm.rate_limit)
-            .expect("llm.rate_limit");
+            .expect("llm.rate_limit")
+            .settings;
         assert_eq!(rate_limit.max_concurrent, expected_concurrent);
         assert_eq!(rate_limit.requests_per_minute, expected_rpm);
     }
@@ -208,23 +209,19 @@ enabled = true
     )
     .unwrap();
 
-    for config in [
-        FileConfig::load_from_path(temp.path(), false),
-        FileConfig::try_load_from_path(temp.path(), true).unwrap(),
-    ] {
-        assert!(config.llm.is_none());
-        assert!(config.request_headers_error.is_none());
-        let compact = config.compact.unwrap();
-        assert_eq!(compact.summary_max_tokens, Some(128));
-        assert_eq!(compact.summary_llm_attempt_timeout_secs, Some(300));
-        assert_eq!(config.trace.unwrap()["enabled"], true);
-        assert!(config.skills.is_some());
-        assert!(config.hooker.is_some());
-        assert_eq!(config.operation_backend.unwrap().kind, "local");
-        assert!(config.subagent.contains_key("review"));
-        assert_eq!(config.mcp.servers[0].name, "example");
-        assert!(config.memory_automation.enabled);
-    }
+    assert!(FileConfig::try_load_from_path(temp.path(), true).is_err());
+    let config = FileConfig::load_from_path(temp.path(), false);
+    assert!(config.llm.is_none());
+    let compact = config.compact.unwrap();
+    assert_eq!(compact.summary_max_tokens, Some(128));
+    assert_eq!(compact.summary_llm_attempt_timeout_secs, Some(300));
+    assert_eq!(config.trace.unwrap()["enabled"], true);
+    assert!(config.skills.is_some());
+    assert!(config.hooker.is_some());
+    assert_eq!(config.operation_backend.unwrap().kind, "local");
+    assert!(config.subagent.contains_key("review"));
+    assert_eq!(config.mcp.servers[0].name, "example");
+    assert!(config.memory_automation.enabled);
 }
 
 #[test]
@@ -245,8 +242,8 @@ description = "Reviewer"
         )
         .unwrap();
 
-        let config = FileConfig::try_load_from_path(temp.path(), true).unwrap();
-        let error = config.request_headers_error.expect("invalid header table");
+        let error = FileConfig::try_load_from_path(temp.path(), true).unwrap_err();
+        let config = FileConfig::load_from_path(temp.path(), false);
         assert!(error.contains(&format!("llm.{table}")));
         assert!(!error.contains("do-not-print-this-value"));
         assert!(config.subagent.contains_key("review"));
@@ -286,7 +283,6 @@ summary_max_tokens = 128
     assert_eq!(llm.api_key_env.as_deref(), Some("ZHIPU_API_KEY"));
     assert_eq!(llm.models.len(), 2);
     assert_eq!(llm.models[1].provider, "deepseek");
-    assert!(config.llm_models_error.is_none());
     assert_eq!(config.compact.unwrap().summary_max_tokens, Some(128));
 
     // Omitted optionals stay unset (no provider-default fill-in).
@@ -332,7 +328,9 @@ X-Gateway-Auth = "alpha"
 
 #[test]
 fn llm_models_conflicting_with_flat_keys_is_a_hard_error() {
-    let config = load_config(
+    let temp = NamedTempFile::new().unwrap();
+    std::fs::write(
+        temp.path(),
         r#"
 [llm]
 provider = "anthropic"
@@ -342,9 +340,10 @@ model = "claude-sonnet-4-20250514"
 provider = "zai"
 model = "glm-5"
 "#,
-    );
+    )
+    .unwrap();
 
-    let error = config.llm_models_error.expect("conflict must be reported");
+    let error = FileConfig::try_load_from_path(temp.path(), false).unwrap_err();
     assert!(error.contains("mutually exclusive"));
     assert!(error.contains("llm.provider"));
     assert!(error.contains("llm.model"));
@@ -367,9 +366,9 @@ description = "Reviewer"
     )
     .unwrap();
 
-    let config = FileConfig::try_load_from_path(temp.path(), true).unwrap();
+    let error = FileConfig::try_load_from_path(temp.path(), true).unwrap_err();
+    let config = FileConfig::load_from_path(temp.path(), false);
     assert!(config.llm.is_none());
-    let error = config.llm_models_error.expect("malformed array must error");
     assert!(error.contains("[[llm.models]]"));
     assert!(config.subagent.contains_key("review"));
 
@@ -377,9 +376,7 @@ description = "Reviewer"
     let temp = NamedTempFile::new().unwrap();
     std::fs::write(temp.path(), "\n[[llm.models]]\n").unwrap();
 
-    let config = FileConfig::try_load_from_path(temp.path(), true).unwrap();
-    assert!(config.llm.is_none());
-    assert!(config.llm_models_error.is_some());
+    assert!(FileConfig::try_load_from_path(temp.path(), true).is_err());
 }
 
 #[test]
@@ -397,5 +394,156 @@ models = []
     assert_eq!(llm.provider.as_deref(), Some("anthropic"));
     assert_eq!(llm.model.as_deref(), Some("claude-sonnet-4-20250514"));
     assert!(llm.models.is_empty());
-    assert!(config.llm_models_error.is_none());
+}
+
+#[path = "../../shared/user_llm_cases.rs"]
+mod cases;
+
+fn local_model(path: &Path) -> Result<UserLlmConfig, String> {
+    let config = FileConfig::try_load_from_path(path, false)?;
+    resolve_model(config.llm.unwrap_or_default(), None, None, None, None).map(|(model, _)| model)
+}
+
+async fn tui_model(path: &Path) -> anyhow::Result<crate::gateway::HostedSessionRuntimeConfig> {
+    use crate::gateway_api::runtime_request::{build_runtime_config_from_inputs, TurnConfigInputs};
+    let (config, _) = crate::config::Config::load_from_with_content(path)?;
+    let config = crate::config::require_tui_bootstrap_config(Some(config), path)?;
+    let state = crate::app_state::AppState::new_with_config(
+        &config,
+        path.to_owned(),
+        path.parent().unwrap().to_owned(),
+        None,
+    )?;
+    build_runtime_config_from_inputs(TurnConfigInputs::from_state(&state))
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
+#[tokio::test]
+async fn local_clients_use_the_same_user_model() {
+    use xiaoo_api::chat::ReasoningEffort;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(&path, cases::VALID).unwrap();
+    let cli = local_model(&path).unwrap();
+    let tui = tui_model(&path).await.unwrap();
+    let (acp, _, budget) = crate::acp::user_model_from_path(&path).await.unwrap();
+    assert_eq!(cli.max_tokens, Some(3072));
+    assert_eq!(cli.context_window, Some(49152));
+    assert_eq!(cli.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(cli.api_base, None);
+    assert_eq!(tui.api_base, cli.api_base);
+    assert!(tui.descriptor.feature_flags.kvcache_enabled);
+    assert!(tui.descriptor.feature_flags.kvcache_debug_enabled);
+    assert_eq!(acp.api_base, cli.api_base);
+    assert_eq!(acp.max_tokens, cli.max_tokens);
+    assert_eq!(acp.context_window, cli.context_window);
+    assert_eq!(Some(acp.default_reasoning), cli.reasoning_effort);
+    assert_eq!(
+        tui.descriptor.llm.unwrap().reasoning_effort,
+        cli.reasoning_effort
+    );
+    for budget in [tui.descriptor.token_budget, budget] {
+        assert_eq!(budget.total_budget, 49152);
+        assert_eq!(budget.reserved_for_output, 3072);
+    }
+}
+
+#[tokio::test]
+async fn local_clients_reject_invalid_settings_and_missing_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    for content in cases::invalid_configs() {
+        std::fs::write(&path, &content).unwrap();
+        let error = local_model(&path).unwrap_err();
+        assert!(!error.contains("sensitive-value"));
+        assert!(tui_model(&path).await.is_err(), "{content}");
+        assert!(
+            crate::acp::user_model_from_path(&path).await.is_err(),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn omitted_limits_stay_unset_and_flags_can_supply_the_model() {
+    let raw: UserLlmConfig = toml::from_str("").unwrap();
+    assert!(raw.kvcache_enabled.is_none());
+    assert!(raw.kvcache_debug_enabled.is_none());
+    let (llm, key) = resolve_model(
+        raw,
+        Some("openai".into()),
+        Some("test".into()),
+        None,
+        Some("explicit".into()),
+    )
+    .unwrap();
+    assert_eq!(key.as_deref(), Some("explicit"));
+    assert_eq!(llm.context_window, None);
+    assert_eq!(llm.max_tokens, None);
+    assert_eq!(llm.reasoning_effort, None);
+    assert!(resolve_model(UserLlmConfig::default(), None, None, None, None).is_err());
+}
+
+#[test]
+fn changing_provider_discards_the_previous_model_settings() {
+    let raw = load_config(cases::VALID).llm.unwrap();
+    let (same, _) = resolve_model(raw.clone(), Some("LOCAL".into()), None, None, None).unwrap();
+    assert_eq!(same.context_window, Some(49152));
+    assert_eq!(same.max_tokens, Some(3072));
+    assert_eq!(
+        same.reasoning_effort,
+        Some(xiaoo_api::chat::ReasoningEffort::High)
+    );
+
+    let (changed, _) = resolve_model(raw, Some("ollama".into()), None, None, None).unwrap();
+    assert_eq!(changed.context_window, None);
+    assert_eq!(changed.max_tokens, None);
+    assert_eq!(changed.reasoning_effort, None);
+}
+
+#[test]
+fn provider_override_does_not_adopt_unowned_connection_settings() {
+    let mut raw = load_config(
+        r#"
+[llm]
+api_base = "https://private.example/v1"
+api_key_env = "PRIVATE_API_KEY"
+[llm.request_header]
+x-route = "private"
+[llm.profiles.local]
+provider = "ollama"
+model = "llama3"
+"#,
+    )
+    .llm
+    .unwrap();
+    let provider = Some("openai".to_owned());
+    let model = Some("fixture".to_owned());
+    let error =
+        resolve_model(raw.clone(), provider.clone(), model.clone(), None, None).unwrap_err();
+    assert!(error.contains("--api-key"));
+
+    raw.api_key_env = None;
+    let (changed, key) = resolve_model(raw, provider, model, None, None).unwrap();
+    assert!(key.is_none());
+    assert!(changed.api_key_env.is_none());
+    assert!(changed.api_base.is_none());
+    assert!(changed.request_headers.is_empty());
+}
+
+#[test]
+fn connection_overrides_do_not_forward_file_credentials_or_headers() {
+    let raw: UserLlmConfig = toml::from_str(&format!(
+        "provider = 'openai'\nmodel = 'fixture'\napi_key_env = '{}'\n[request_header]\nx-route = 'private'",
+        cases::MISSING_KEY
+    )).unwrap();
+    let endpoint = Some("https://other.example/v1".to_owned());
+    assert!(resolve_model(raw.clone(), None, None, endpoint.clone(), None).is_err());
+    let (changed, key) =
+        resolve_model(raw, None, None, endpoint.clone(), Some("override".into())).unwrap();
+    assert_eq!(changed.api_base, endpoint);
+    assert!(changed.request_headers.is_empty());
+    assert!(changed.api_key_env.is_none());
+    assert_eq!(key.as_deref(), Some("override"));
 }

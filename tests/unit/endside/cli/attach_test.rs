@@ -1,4 +1,22 @@
-use super::{parse_sse_event, take_sse_frame};
+use super::{attach_token, parse_sse_event, take_sse_frame, DAEMON_TOKEN};
+
+#[test]
+fn attach_uses_the_selected_store_only_when_the_token_is_unset() {
+    use xiaoo_shared::llm_secrets::{llm_secrets_path, save_llm_secret};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    save_llm_secret(&path, DAEMON_TOKEN, "stored").unwrap();
+    assert_eq!(attach_token(Some(&path), None).as_deref(), Some("stored"));
+    assert_eq!(
+        attach_token(Some(&path), Some("exported".into())).as_deref(),
+        Some("exported")
+    );
+    assert_eq!(attach_token(Some(&path), Some("".into())), None);
+
+    std::fs::write(llm_secrets_path(&path), b"invalid").unwrap();
+    assert_eq!(attach_token(Some(&path), None), None);
+}
 
 #[test]
 fn take_sse_frame_extracts_frame_and_drains() {

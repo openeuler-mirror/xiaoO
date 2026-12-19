@@ -176,7 +176,7 @@ async fn tui_sends_the_full_reply_limit_when_the_reserve_is_capped() {
     config.llm.provider = "local".into();
     config.llm.model = "large-reply".into();
     config.llm.api_base = format!("{}/v1/chat/completions", server.url());
-    config.llm.max_tokens = 65_536;
+    config.llm.max_tokens = Some(65_536);
     let mut state = AppState::new_with_config(
         &config,
         root.path().join("config.toml"),
@@ -199,8 +199,9 @@ async fn large_replies_keep_history_without_relaxing_window_validation() {
 
     let mut config = Config::default();
     let path = std::path::Path::new("config.toml");
-    config.llm.max_tokens = 65_536;
-    let budget = super::resolve_model_token_budget(&config, path, Some(128_000))
+    config.llm.max_tokens = Some(65_536);
+    config.llm.context_window = Some(128_000);
+    let budget = super::resolve_model_token_budget(&config, path)
         .await
         .unwrap();
     assert_eq!(budget.reserved_for_output, 16_384);
@@ -211,14 +212,14 @@ async fn large_replies_keep_history_without_relaxing_window_validation() {
         (history as f64 * DEFAULT_AUTO_COMPACT_RATIO) as usize,
         82_176
     );
-    assert!(
-        super::resolve_model_token_budget(&config, path, Some(67_584))
-            .await
-            .is_err()
-    );
+    config.llm.context_window = Some(67_584);
+    assert!(super::resolve_model_token_budget(&config, path)
+        .await
+        .is_err());
 
-    config.llm.max_tokens = 2047;
-    let budget = super::resolve_model_token_budget(&config, path, Some(4096))
+    config.llm.max_tokens = Some(2047);
+    config.llm.context_window = Some(4096);
+    let budget = super::resolve_model_token_budget(&config, path)
         .await
         .unwrap();
     assert_eq!(
@@ -227,8 +228,8 @@ async fn large_replies_keep_history_without_relaxing_window_validation() {
             .unwrap(),
         1
     );
-    config.llm.max_tokens += 1;
-    assert!(super::resolve_model_token_budget(&config, path, Some(4096))
+    config.llm.max_tokens = Some(2048);
+    assert!(super::resolve_model_token_budget(&config, path)
         .await
         .is_err());
 }
