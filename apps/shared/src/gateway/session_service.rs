@@ -100,6 +100,38 @@ pub enum SessionServiceError {
 }
 
 impl SessionServiceError {
+    /// The worker stores AgentError as text alongside the partial state.
+    /// Only fixed diagnostics may cross the controlled session boundary.
+    pub fn compression_failure(&self) -> Option<&'static str> {
+        let (Self::CoreRun { message } | Self::CoreRunWithState { message, .. }) = self else {
+            return None;
+        };
+        let reason = message.strip_prefix("compression error: ")?;
+        let reason = reason
+            .strip_prefix("compression failed: ")
+            .unwrap_or(reason);
+        Some(match reason {
+            "summary truncated after compact retry" => {
+                "compression failed: summary truncated after compact retry"
+            }
+            "summary model request failed" => "compression failed: summary model request failed",
+            "summary cancelled" => "compression failed: summary cancelled",
+            _ if reason.starts_with("summary parse failed:") => {
+                "compression failed: invalid summary JSON"
+            }
+            _ if reason.starts_with("summary budget exhausted:") => {
+                "compression failed: summary budget exhausted"
+            }
+            _ if reason.starts_with("llm error:") && reason.contains("timeout") => {
+                "compression failed: summary model request timed out"
+            }
+            _ if reason.starts_with("invalid configuration:") => {
+                "compression failed: invalid configuration"
+            }
+            _ => "compression failed: unable to compact history",
+        })
+    }
+
     /// Convenience constructor for the
     /// `SessionAttachedByAnotherClient` variant from a `LeaseCheckFailure`.
     pub(crate) fn from_lease_check_failure(

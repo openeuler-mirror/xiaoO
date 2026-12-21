@@ -835,6 +835,116 @@ async fn open_text_fixture(mut agent: Agent) -> (Agent, String) {
     (agent, id)
 }
 
+async fn reply_summary(socket: &mut TcpStream, finish: &str, text: &str) {
+    let body = json!({
+        "id":"test","object":"chat.completion","created":0,"model":"test-model",
+        "choices":[{"index":0,"finish_reason":finish,
+            "message":{"role":"assistant","content":text}}]
+    })
+    .to_string();
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_summary_truncation_defers_then_blocks_and_rolls_back() {
+    check_summary_truncation(false).await;
+}
+
+#[tokio::test]
+async fn failed_precheck_does_not_repeat_or_report_deferred_compression() {
+    check_summary_truncation(true).await;
+}
+
+async fn check_summary_truncation(precheck: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = profile("test", "test-model", &endpoint, "ACP_TEST_KEY");
+    // Only the input pre-check counts the system prompt.
+    let system = "s".repeat(if precheck { 16_000 } else { 1 });
+    let settings = format!("default_role = 'test'\n[roles.test]\nsystem_prompt = '{system}'\n{model}context_window = 16384\n");
+    let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
+    let provider = tokio::spawn(async move {
+        let calls = [true, true, true, true, false, false, true, false, false];
+        for &stream in &calls[..if precheck { 6 } else { 9 }] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = receive_request(&mut socket).await;
+            assert_eq!(request["stream"] == true, stream);
+            if stream {
+                reply(&mut socket, "test-model", "reply", None).await;
+            } else {
+                assert_eq!(request["max_tokens"], 4096);
+                reply_summary(
+                    &mut socket,
+                    "length",
+                    r#"{"previous_context":["private summary"#,
+                )
+                .await;
+            }
+        }
+    });
+    let mut saved = Value::Null;
+    let failure = if precheck { 7 } else { 8 };
+    for id in 3..=failure {
+        let text = format!("private user {id} {}", "a".repeat(8000));
+        let response = agent
+            .request(
+                id,
+                "session/prompt",
+                json!({
+                    "sessionId":session,"prompt":[{"type":"text","text":text}]
+                }),
+            )
+            .await;
+        if id < failure {
+            assert_eq!(response["result"]["stopReason"], "end_turn");
+        } else {
+            let error = &response["error"];
+            assert_eq!(error["code"], -32000);
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("compression") && message.contains("truncated"));
+            assert!(error["data"]["usage"].is_object());
+            assert!(!error.to_string().contains("private"));
+        }
+        if id >= failure - 1 {
+            let export = agent
+                .request(
+                    id + 10,
+                    "_org.openeuler.xiaoo/session/export",
+                    json!({"sessionId":session}),
+                )
+                .await;
+            let state = &export["result"]["state"];
+            if id < failure {
+                let expected = (id - 2) as usize * 2;
+                assert_eq!(state["messages"].as_array().unwrap().len(), expected);
+                saved = state.clone();
+            } else {
+                assert_eq!(*state, saved);
+            }
+        }
+    }
+    tokio::time::timeout(DEADLINE, provider)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(agent.input);
+    let output = tokio::time::timeout(DEADLINE, agent.child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.contains("context_compaction_deferred"), !precheck);
+    assert!(!stderr.contains("private") && !stderr.contains("isolated-test-token"));
+}
+
 #[tokio::test]
 async fn compaction_reports_only_counts_and_honors_the_summary_override() {
     let root = tempfile::tempdir().unwrap();
@@ -848,7 +958,8 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
         format!("[limits]\nsummary_llm_max_tokens = 320\n{model}context_window = 4096\n");
     let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
     let provider = tokio::spawn(async move {
-        for _ in 0..6 {
+        let mut retry = false;
+        for _ in 0..7 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = receive_request(&mut socket).await;
             if request["stream"] == true {
@@ -856,17 +967,13 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
                 continue;
             }
             assert_eq!(request["max_tokens"], 320);
+            if !retry {
+                reply_summary(&mut socket, "length", r#"{"previous_context":["private"#).await;
+                retry = true;
+                continue;
+            }
             let summary = json!({"previous_context":[],"new_context":["private summary"]});
-            let body = json!({
-                "id":"test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"finish_reason":"stop",
-                    "message":{"role":"assistant","content":summary.to_string()}}]
-            })
-            .to_string();
-            socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ).as_bytes()).await.unwrap();
+            reply_summary(&mut socket, "stop", &summary.to_string()).await;
         }
     });
     for id in 3..8 {

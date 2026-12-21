@@ -4,7 +4,7 @@ use std::time::Duration;
 use agent_contracts::TokenEstimator;
 use agent_llm::{ChatMessageExt, CompletionConfigExt, LlmRequestExt, MessageRoleExt};
 use agent_types::{
-    ChatMessage, CompletionConfig, ContentBlock, LlmError, LlmRequest, ResponseFormat,
+    ChatMessage, CompletionConfig, ContentBlock, LlmError, LlmRequest, ResponseFormat, StopReason,
 };
 use llm_client::{LlmProviderWrapper, RetryBudget};
 use serde::{Deserialize, Serialize};
@@ -153,25 +153,45 @@ pub async fn summarize_messages_with_previous(
         });
     }
 
-    let request = build_summary_request(
-        &CompactSummarySource {
-            covered_message_count: messages.len(),
-            previous_context: previous_lines.clone(),
-            new_context: new_lines.clone(),
-        },
-        request_config,
-        provider.capabilities().supports_json_mode,
-    )?;
-    let response = provider
-        .complete_with_budget(
-            &request,
-            RetryBudget::Background {
-                attempt_timeout: Duration::from_secs(budget.llm_attempt_timeout_secs),
-            },
-        )
-        .await
-        .map_err(|error| map_summary_llm_error(error, budget.llm_attempt_timeout_secs))?;
-    let compact_summary = parse_compact_summary_response(response.message.text.as_deref())?;
+    let source = CompactSummarySource {
+        covered_message_count: messages.len(),
+        previous_context: previous_lines,
+        new_context: new_lines,
+    };
+    let target = budget.max_summary_tokens.min(
+        provider
+            .request_policy()
+            .and_then(|p| p.background_max_tokens)
+            .unwrap_or(request_config.max_tokens),
+    );
+    // Retry only incomplete output, from the original source. Transport
+    // failures and malformed but complete JSON are not truncation.
+    let generate = async |retry| {
+        let request = build_summary_request(
+            &source,
+            request_config,
+            provider.capabilities().supports_json_mode,
+            target,
+            retry,
+        )?;
+        let response = provider
+            .complete_with_budget(
+                &request,
+                RetryBudget::Background {
+                    attempt_timeout: Duration::from_secs(budget.llm_attempt_timeout_secs),
+                },
+            )
+            .await
+            .map_err(|error| map_summary_llm_error(error, budget.llm_attempt_timeout_secs))?;
+        if matches!(response.message.stop_reason, StopReason::MaxTokens) {
+            return Err(CompactError::SummaryTruncated);
+        }
+        parse_compact_summary_response(response.message.text.as_deref())
+    };
+    let compact_summary = match generate(false).await {
+        Err(CompactError::SummaryTruncated) => generate(true).await?,
+        result => result?,
+    };
     let merged_lines = build_summary_lines(
         messages.len(),
         &normalize_model_lines(compact_summary.previous_context),
@@ -233,18 +253,24 @@ fn build_summary_request(
     source: &CompactSummarySource,
     request_config: &CompletionConfig,
     supports_json_mode: bool,
+    target: usize,
+    retry: bool,
 ) -> CompactResult<LlmRequest> {
-    let source_json =
-        serde_json::to_string_pretty(source).map_err(|error| CompactError::SummaryParse {
-            message: format!("failed to serialize compact summary source: {error}"),
-        })?;
+    let source_json = serde_json::to_string(source).map_err(|_| CompactError::SummaryParse {
+        message: "cannot serialize summary source".into(),
+    })?;
+    let (target, priority) = if retry {
+        (target.div_ceil(2), "The previous output was cut off. Keep only essential facts for the next action. Omit examples and merge repeated details.")
+    } else {
+        (target, "Omit redundant details.")
+    };
     let schema_hint = serde_json::to_string(&compact_summary_response_schema()).unwrap_or_default();
     let mut request = LlmRequest::new(vec![
         ChatMessage::system(
             "You compress conversation history into structured recall JSON. Use only the supplied source lines. Retain the current role, its responsibilities, and the status of required deliverables. Preserve concrete decisions, current state, failures, corrections, file references, and tool outcomes that still matter. Keep every string concise. Do not add markdown bullets or headings inside field values. Return ONLY a valid JSON object, no markdown fences.",
         ),
         ChatMessage::user(format!(
-            "Summarize this compact source into structured JSON matching this schema:\n{schema_hint}\n\nSource:\n{source_json}"
+            "Fit the complete JSON object within {target} tokens, including syntax. Use compact JSON without indentation. {priority}\nSchema:\n{schema_hint}\n\nSource:\n{source_json}"
         )),
     ]);
     request.max_tokens = Some(request_config.max_tokens);
@@ -270,8 +296,14 @@ fn parse_compact_summary_response(text: Option<&str>) -> CompactResult<CompactSu
         .unwrap_or(cleaned);
     let cleaned = cleaned.strip_suffix("```").unwrap_or(cleaned).trim();
 
-    serde_json::from_str(cleaned).map_err(|error| CompactError::SummaryParse {
-        message: format!("summary provider returned invalid JSON: {error}"),
+    serde_json::from_str(cleaned).map_err(|error| {
+        if error.is_eof() && !cleaned.is_empty() {
+            CompactError::SummaryTruncated
+        } else {
+            CompactError::SummaryParse {
+                message: "summary provider returned invalid JSON".into(),
+            }
+        }
     })
 }
 

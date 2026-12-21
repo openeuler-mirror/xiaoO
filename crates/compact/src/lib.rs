@@ -33,6 +33,8 @@ pub enum CompactError {
     SummaryBudgetExhausted { message: String },
     #[error("summary parse failed: {message}")]
     SummaryParse { message: String },
+    #[error("summary truncated after compact retry")]
+    SummaryTruncated,
     #[error("compaction boundary not found: {pivot_message_id}")]
     BoundaryNotFound { pivot_message_id: String },
     #[error(transparent)]
@@ -41,9 +43,8 @@ pub enum CompactError {
     Io(#[from] std::io::Error),
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
-    /// Summary LLM timeout: keeps the `llm error: {source}` prefix and hints
-    /// at the configurable timeout.
-    #[error("llm error: {source}. summary LLM attempt timeout is {timeout_secs}s ({attempts} attempts); increase [compact] summary_llm_attempt_timeout_secs (e.g. {suggestion_secs}) in the config file for slow models/gateways")]
+    /// Keep the timeout guidance without echoing the provider's error body.
+    #[error("llm error: LLM request failed after {attempts} attempts: timeout. summary LLM attempt timeout is {timeout_secs}s ({attempts} attempts); increase [compact] summary_llm_attempt_timeout_secs (e.g. {suggestion_secs}) in the config file for slow models/gateways")]
     SummaryLlmTimeout {
         source: LlmError,
         timeout_secs: u64,
@@ -57,7 +58,15 @@ pub type CompactResult<T> = Result<T, CompactError>;
 impl From<CompactError> for CompressionError {
     fn from(error: CompactError) -> Self {
         match error {
-            CompactError::Io(error) => CompressionError::Io(error),
+            // Provider diagnostics and message identifiers can contain private data.
+            CompactError::Llm(LlmError::Cancelled) => {
+                CompressionError::Failed("summary cancelled".into())
+            }
+            CompactError::Llm(_) => CompressionError::Failed("summary model request failed".into()),
+            CompactError::BoundaryNotFound { .. } => {
+                CompressionError::Failed("compaction boundary not found".into())
+            }
+            CompactError::Io(error) => CompressionError::Io(error.kind().into()),
             other => CompressionError::Failed(other.to_string()),
         }
     }

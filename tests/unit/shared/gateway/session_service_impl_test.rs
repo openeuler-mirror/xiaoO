@@ -618,6 +618,186 @@ async fn existing_handle_does_not_bypass_bootstrap_binding_validation() {
     assert!(matches!(error, SessionServiceError::RuntimeConflict { .. }));
 }
 
+#[test]
+fn compression_failures_expose_only_recognized_causes() {
+    let fallback = "unable to compact history";
+    let truncated = "summary truncated after compact retry";
+    let request = "summary model request failed";
+    for (reason, cause) in [
+        (truncated, truncated),
+        (request, request),
+        ("summary cancelled", "summary cancelled"),
+        ("summary parse failed: private", "invalid summary JSON"),
+        ("summary budget exhausted: x", "summary budget exhausted"),
+        ("llm error: timeout", "summary model request timed out"),
+        ("invalid configuration: private", "invalid configuration"),
+        ("llm error: private", fallback),
+        ("unknown timeout: private", fallback),
+    ] {
+        let error = SessionServiceError::CoreRun {
+            message: format!("compression error: compression failed: {reason}"),
+        };
+        let expected = format!("compression failed: {cause}");
+        assert_eq!(error.compression_failure(), Some(expected.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
+    use crate::gateway::tool_assembly::{build_tool_registry, ToolAssemblyInput};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Model {
+        caps: ProviderCapabilities,
+        turns: AtomicUsize,
+        summaries: AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmProvider for Model {
+        async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            assert_eq!(request.max_tokens, Some(4096));
+            self.summaries.fetch_add(1, Ordering::Relaxed);
+            let mut response = reply_response();
+            response.message.text = Some(r#"{"previous_context":["private summary"#.into());
+            response.message.stop_reason = StopReason::MaxTokens;
+            Ok(response)
+        }
+
+        async fn complete_stream(
+            &self,
+            _: &LlmRequest,
+            _: &(dyn Fn(StreamChunk) + Send + Sync),
+        ) -> Result<LlmResponse, LlmError> {
+            let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+            let mut response = reply_response();
+            if turn == 3 {
+                response.message.text = Some("private findings ".repeat(650));
+            }
+            response.message.tool_calls.push(agent_types::ToolUseBlock {
+                call_id: format!("search-{turn}"),
+                tool_name: "glob".into(),
+                input: json!({"pattern":format!("part-{turn}*.txt")}),
+            });
+            response.message.stop_reason = StopReason::ToolUse;
+            Ok(response)
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+    }
+
+    struct ChildResolver(Arc<StubRuntimeResolver>, Arc<Model>);
+    #[async_trait]
+    impl SessionRuntimeResolver for ChildResolver {
+        async fn resolve(
+            &self,
+            request: &SessionRuntimeBuildInput,
+            existing: Option<&SessionRecord>,
+        ) -> Result<ResolvedSessionRuntime, SessionRuntimeResolveError> {
+            let mut runtime = self.0.resolve(request, existing).await?;
+            let child = request.agent_id_override.clone().unwrap();
+            runtime.descriptor.agent_id = child.clone();
+            runtime.descriptor.max_turns = request.max_turns_override;
+            runtime.llm_provider = Arc::new(LlmProviderWrapper::new(self.1.clone(), None, None));
+            runtime.tool_registry = Some(
+                build_tool_registry(
+                    ToolAssemblyInput {
+                        workspace_root: Some(self.0.workspace_root.clone()),
+                        disable_plugin_tools: true,
+                        ..Default::default()
+                    },
+                    HashMap::from([(child, vec![agent_types::ToolName("glob".into())])]),
+                )
+                .await
+                .unwrap(),
+            );
+            Ok(runtime)
+        }
+    }
+
+    let workspace = TempDir::new().unwrap();
+    let store = Arc::new(InMemorySessionStore::default());
+    let resolver = make_stub_resolver(workspace.path());
+    let session =
+        save_session_without_backend(&store, &resolver, "parent", SessionLifecycleStatus::Running)
+            .await;
+    let parent = session.runtime.agent_id.clone();
+    let model = Arc::new(Model {
+        caps: ProviderCapabilities {
+            supports_streaming: true,
+            supports_tool_calls: true,
+            supports_json_mode: true,
+            ..resolver.llm_provider.capabilities().clone()
+        },
+        turns: AtomicUsize::new(0),
+        summaries: AtomicUsize::new(0),
+    });
+    let supervisor = Arc::new(SessionSupervisor::new(
+        store,
+        Arc::new(ChildResolver(resolver, model.clone())),
+        Arc::new(BackendManager::new()),
+        session,
+        None,
+    ));
+    let child = supervisor
+        .spawn_subagent(SpawnSubagentRequest {
+            session_id: "parent".into(),
+            parent_agent_id: parent.clone(),
+            description: "search".into(),
+            task_goal: "find parts".into(),
+            task_context: String::new(),
+            output_schema: None,
+            subagent_role_id: None,
+            predefined_prompt: None,
+            max_turns: Some(6),
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    let state = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let state = supervisor.snapshot().await;
+            if state.subagent_state.agents[&child.0]
+                .last_terminal
+                .is_some()
+            {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = supervisor
+        .join_subagent(JoinSubagentRequest {
+            session_id: "parent".into(),
+            waiter_agent_id: parent,
+            target_agent_id: child.clone(),
+        })
+        .await
+        .unwrap();
+    let JoinSubagentResult::Ready { terminal } = result else {
+        panic!()
+    };
+    assert_eq!(terminal.status, subagent::SubagentTerminalKind::Failed);
+    let reason = terminal.error.unwrap();
+    assert!(
+        reason.contains("compression") && reason.contains("truncated"),
+        "{reason}"
+    );
+    assert!(!reason.contains("private"));
+    assert_eq!(model.summaries.load(Ordering::Relaxed), 2);
+    let history = state.agents[&child.0].loop_state.as_ref().unwrap();
+    assert!(history.compression_meta.compact_summary.is_none());
+    assert!(
+        text_blocks(&history.messages, agent_types::MessageRole::Assistant)
+            .iter()
+            .any(|text| text.contains("private findings"))
+    );
+    supervisor.force_close().await;
+}
+
 #[tokio::test]
 async fn open_session_preserves_imported_loop_state() {
     // Regression: `/load` imports a SessionRecord (with loop_state

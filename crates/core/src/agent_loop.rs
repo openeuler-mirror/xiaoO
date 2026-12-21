@@ -8,7 +8,7 @@ use agent_contracts::trace::{TraceOutcome, TraceSpanHandle, TraceSpanKind};
 use agent_contracts::{Hooker, RuntimeView};
 use agent_llm::{AssistantMessageExt, ChatMessageExt, MessageRoleExt};
 use agent_types::chat::{ChatSystemTransformInput, ChatSystemTransformResult, ModelRef};
-use agent_types::compression::CompressedView;
+use agent_types::compression::{CompressedView, ContextSeverity};
 use agent_types::context::prompt::result::PromptBuildResult;
 use agent_types::hook::{
     HookInvokeInput, HookInvokeMetadata, HookInvokeOutput, HookInvokePrimary, HookPointId,
@@ -48,9 +48,17 @@ pub enum LoopDecision {
     ReturnCancelled,
 }
 
+struct PendingCompression {
+    error: AgentError,
+    messages: Vec<ChatMessage>,
+    meta: agent_types::CompressionMeta,
+    estimated_tokens: usize,
+}
+
 pub struct TurnState {
     pub turn_number: u32,
     pub compression_output: Option<CompressedView>,
+    pending_compression: Option<PendingCompression>,
     pub build_messages_output: Option<PromptBuildResult>,
     pub assistant_message: Option<AssistantMessage>,
     pub tool_results: Vec<ToolExecutionResult>,
@@ -68,6 +76,7 @@ impl TurnState {
         Self {
             turn_number,
             compression_output: None,
+            pending_compression: None,
             build_messages_output: None,
             assistant_message: None,
             tool_results: Vec::new(),
@@ -696,12 +705,16 @@ async fn pre_check_token_budget(
     ctx: &mut LoopContext<'_>,
     estimator: &TokenEstimator,
 ) -> Result<(), AgentError> {
-    let estimated_input = ctx.state.with_messages(|messages| {
-        estimator.estimate_input_tokens(
+    let pending = ctx.turn.pending_compression.take();
+    let (estimated_input, failure) = ctx.state.with_messages(|messages| {
+        let estimated = estimator.estimate_input_tokens(
             &ctx.snapshot.system_prompt,
             ctx.snapshot.tool_registry.spec_count(),
             messages,
-        )
+        );
+        let unchanged =
+            pending.filter(|p| p.meta == ctx.state.compression_meta && p.messages == messages);
+        (estimated, unchanged)
     });
 
     let context_window = ctx.snapshot.token_budget_config.total_budget;
@@ -710,6 +723,28 @@ async fn pre_check_token_budget(
     let available_for_input = context_window
         .saturating_sub(max_tokens)
         .saturating_sub(reserved_for_system);
+
+    if let Some(failed) = failure {
+        if estimated_input > available_for_input || ctx.state.cancel.is_cancelled() {
+            return Err(failed.error);
+        }
+        let e = failed.error;
+        tracing::warn!(
+            error = %e,
+            estimated_tokens = failed.estimated_tokens,
+            messages = failed.messages.len(),
+            "automatic compression failed; continuing with unchanged history"
+        );
+        if ctx.snapshot.llm_provider.request_policy().is_some() {
+            use std::io::Write;
+            let event = json!({
+                "event": "context_compaction_deferred",
+                "messages": failed.messages.len(),
+                "estimated_tokens": failed.estimated_tokens,
+            });
+            let _ = writeln!(std::io::stderr().lock(), "{event}");
+        }
+    }
 
     if estimated_input <= available_for_input {
         tracing::debug!(
@@ -936,7 +971,20 @@ async fn compress(
                     .end_span(span, TraceOutcome::Error, json!({ "error": e.to_string() }))
                     .await;
             }
-            Err(e)
+            if trigger.is_forced()
+                || analysis.severity != ContextSeverity::AutoCompact
+                || ctx.state.cancel.is_cancelled()
+            {
+                return Err(e);
+            }
+            // Reuse the pipeline input until the pre-check accounts for system and tools.
+            ctx.turn.pending_compression = Some(PendingCompression {
+                error: e,
+                messages,
+                meta: ctx.state.compression_meta.clone(),
+                estimated_tokens: analysis.estimated_tokens,
+            });
+            Ok(())
         }
     }
 }
