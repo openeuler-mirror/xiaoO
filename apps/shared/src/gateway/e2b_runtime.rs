@@ -60,11 +60,14 @@ pub(crate) async fn finalize_e2b_runtime(
         }
     }
 
-    let parsed_skills = load_remote_skills(backend.as_ref(), &binding).await?;
-    resolved.skill_registry = Some(Arc::new(FileSkillRegistry::from_skills_with_limit(
-        parsed_skills,
-        skills_listing_limit,
-    )));
+    // Only replace the E2B placeholder for lanes that have skills enabled.
+    if resolved.skill_registry.is_some() {
+        let parsed_skills = load_remote_skills(backend.as_ref(), &binding).await?;
+        resolved.skill_registry = Some(Arc::new(FileSkillRegistry::from_skills_with_limit(
+            parsed_skills,
+            skills_listing_limit,
+        )));
+    }
     resolved.e2b_finalized = true;
     Ok(())
 }

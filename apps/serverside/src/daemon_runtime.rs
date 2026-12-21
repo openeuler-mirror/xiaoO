@@ -20,6 +20,7 @@ use xiaoo_api::skills::FileSkillRegistry;
 use xiaoo_api::skills::SkillRegistry;
 use xiaoo_api::tools::ToolRegistry;
 use xiaoo_shared::backend::GatewayBackendConfig;
+use xiaoo_shared::gateway::hosted_runtime_resolver::SUBAGENT_SYSTEM_PROMPT;
 use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, LlmAssemblyInput};
 use xiaoo_shared::gateway::prompt_utils::{
     compose_channel_system_prompt, compose_subagent_delegation_rules, generate_skills_dirs_table,
@@ -27,7 +28,7 @@ use xiaoo_shared::gateway::prompt_utils::{
 };
 use xiaoo_shared::gateway::session_record::SubagentRoleRecord;
 use xiaoo_shared::gateway::tool_assembly::{
-    build_tool_registry, discover_tool_names, SubagentRoleSpec, ToolAssemblyInput,
+    build_tool_registry, discover_tool_names, SubagentPolicy, SubagentRoleSpec, ToolAssemblyInput,
 };
 use xiaoo_shared::gateway::{
     compose_workspace_system_prompt, ResolvedSessionRuntime, SessionRecord, SessionRuntimeBindings,
@@ -607,7 +608,7 @@ impl ConfiguredRuntimeResolver {
         &self,
         profile: RuntimeCapabilityProfile,
         agent_role: Option<&AgentRoleConfig>,
-        subagent_role_tools: Option<(&str, &BTreeMap<String, bool>)>,
+        policy: SubagentPolicy<'_>,
         workspace_root: PathBuf,
         disable_plugin_tools: bool,
         resolved_agent_id: &AgentId,
@@ -629,12 +630,8 @@ impl ConfiguredRuntimeResolver {
                 }
             })?
         };
-        let allowed_tool_names = resolve_profile_allowed_tool_names(
-            &all_tool_names,
-            profile,
-            agent_role,
-            subagent_role_tools,
-        );
+        let allowed_tool_names =
+            resolve_profile_allowed_tool_names(&all_tool_names, profile, agent_role, policy);
         // Insert the resolved agent_id (root or subagent override) so
         // `filter_for(resolved_agent_id)` in `AppRuntimeFactory::build`
         // finds the entry.
@@ -867,7 +864,7 @@ impl SessionRuntimeResolver for ConfiguredRuntimeResolver {
         }
         let agent_role =
             resolve_profile_agent_role(&self.agent_roles, request, profile, is_subagent)?;
-        let subagent_role_tools = xiaoo_shared::gateway::resolve_subagent_role_tools(
+        let policy = xiaoo_shared::gateway::resolve_subagent_role_tools(
             is_subagent,
             request.subagent_role_id.as_deref(),
             &self.subagent_roles,
@@ -875,6 +872,8 @@ impl SessionRuntimeResolver for ConfiguredRuntimeResolver {
         );
         let system_prompt = if profile == RuntimeCapabilityProfile::McpChatbot {
             MCP_CHATBOT_SYSTEM_PROMPT
+        } else if policy.is_exploration() {
+            SUBAGENT_SYSTEM_PROMPT
         } else {
             agent_role
                 .and_then(|role| role.prompt.as_deref())
@@ -960,7 +959,7 @@ impl SessionRuntimeResolver for ConfiguredRuntimeResolver {
             .build_tool_registry(
                 profile,
                 agent_role,
-                subagent_role_tools,
+                policy,
                 effective_workspace_root.clone(),
                 is_e2b,
                 &resolved_agent_id,
@@ -987,13 +986,17 @@ impl SessionRuntimeResolver for ConfiguredRuntimeResolver {
 
                 token_budget: llm_runtime.token_budget.clone(),
                 workspace_root: effective_workspace_root.clone(),
-                max_turns: agent_role.and_then(|role| role.max_turns),
+                max_turns: request
+                    .max_turns_override
+                    .or_else(|| agent_role.and_then(|role| role.max_turns)),
                 subagent_roles,
             },
             entry_kind: request.entry.kind.clone(),
             llm_provider: llm_runtime.llm_provider,
             tool_registry,
-            skill_registry: if is_e2b || profile == RuntimeCapabilityProfile::McpChatbot {
+            skill_registry: if policy.is_exploration() {
+                None
+            } else if is_e2b || profile == RuntimeCapabilityProfile::McpChatbot {
                 Some(Arc::new(FileSkillRegistry::from_skills_with_limit(
                     Vec::new(),
                     self.skills_config.max_listing_description_chars,
@@ -1087,12 +1090,10 @@ fn resolve_profile_agent_role<'a>(
 fn resolve_allowed_tool_names(
     all_tool_names: &[ToolName],
     agent_role: Option<&AgentRoleConfig>,
-    subagent_role_tools: Option<(&str, &BTreeMap<String, bool>)>,
+    policy: SubagentPolicy<'_>,
 ) -> Vec<ToolName> {
     let agent_tools = agent_role.map(|role| &role.tools);
-    let agent_mask_empty = agent_tools.is_none_or(|tools| tools.is_empty());
-    let subagent_mask_empty = subagent_role_tools.is_none_or(|(_, tools)| tools.is_empty());
-    if agent_mask_empty && subagent_mask_empty {
+    if matches!(policy, SubagentPolicy::Root) && agent_tools.is_none_or(|tools| tools.is_empty()) {
         return all_tool_names.to_vec();
     }
 
@@ -1107,11 +1108,7 @@ fn resolve_allowed_tool_names(
             "agent role",
         );
     }
-    xiaoo_shared::gateway::apply_subagent_role_tools(
-        &mut visible_names,
-        &available_names,
-        subagent_role_tools,
-    );
+    xiaoo_shared::gateway::apply_subagent_role_tools(&mut visible_names, &available_names, policy);
 
     all_tool_names
         .iter()
@@ -1124,7 +1121,7 @@ fn resolve_profile_allowed_tool_names(
     all_tool_names: &[ToolName],
     profile: RuntimeCapabilityProfile,
     agent_role: Option<&AgentRoleConfig>,
-    subagent_role_tools: Option<(&str, &BTreeMap<String, bool>)>,
+    policy: SubagentPolicy<'_>,
 ) -> Vec<ToolName> {
     match profile {
         RuntimeCapabilityProfile::McpChatbot => all_tool_names
@@ -1136,13 +1133,13 @@ fn resolve_profile_allowed_tool_names(
         // MCP agent lanes have no user-interaction channel, so a subagent
         // role may not re-enable the excluded tools.
         RuntimeCapabilityProfile::McpAgent => {
-            resolve_allowed_tool_names(all_tool_names, agent_role, subagent_role_tools)
+            resolve_allowed_tool_names(all_tool_names, agent_role, policy)
                 .into_iter()
                 .filter(|name| !matches!(name.0.as_str(), "ask_user_question" | "send_file"))
                 .collect()
         }
         RuntimeCapabilityProfile::Default => {
-            resolve_allowed_tool_names(all_tool_names, agent_role, subagent_role_tools)
+            resolve_allowed_tool_names(all_tool_names, agent_role, policy)
         }
     }
 }

@@ -19,6 +19,68 @@ fn profile_reasoning_is_default_and_explicit_turn_value_wins() {
     );
 }
 
+#[tokio::test]
+async fn child_uses_role_budget_when_set_and_keeps_caller_budget_otherwise() {
+    struct CaptureBudget(tokio::sync::mpsc::UnboundedSender<Option<u32>>);
+
+    #[async_trait::async_trait]
+    impl SessionRuntimeResolver for CaptureBudget {
+        async fn resolve(
+            &self,
+            request: &SessionRuntimeBuildInput,
+            _existing: Option<&SessionRecord>,
+        ) -> Result<ResolvedSessionRuntime, SessionRuntimeResolveError> {
+            self.0.send(request.max_turns_override).unwrap();
+            Err(SessionRuntimeResolveError::ResolveFailed {
+                message: "stop before model execution".into(),
+            })
+        }
+    }
+
+    let (tx, mut budgets) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = test_session_record();
+    for (id, max_turns) in [("reader", None), ("reviewer", Some(3))] {
+        session.runtime.subagent_roles.insert(
+            id.into(),
+            crate::gateway::session_record::SubagentRoleRecord {
+                role_id: id.into(),
+                description: String::new(),
+                prompt: None,
+                max_turns,
+                tools: BTreeMap::new(),
+            },
+        );
+    }
+    let supervisor = Arc::new(SessionSupervisor::new(
+        Arc::new(InMemorySessionStore::default()),
+        Arc::new(CaptureBudget(tx)),
+        Arc::new(BackendManager::new()),
+        session,
+        None,
+    ));
+    for (id, expected) in [("reader", 7), ("reviewer", 3)] {
+        supervisor
+            .spawn_subagent(SpawnSubagentRequest {
+                session_id: "test-session".into(),
+                parent_agent_id: AgentId("root-agent".into()),
+                description: "Review".into(),
+                task_goal: "Review the project".into(),
+                task_context: String::new(),
+                output_schema: None,
+                subagent_role_id: Some(id.into()),
+                predefined_prompt: None,
+                max_turns: Some(7),
+            })
+            .await
+            .unwrap();
+        let budget = tokio::time::timeout(Duration::from_secs(2), budgets.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget, Some(expected), "role {id}");
+    }
+}
+
 /// Pins that `SessionSupervisor::new` initializes the root-turn context
 /// to `None`, so `run_lane_until_terminal`'s `is_none()` guard
 /// correctly skips injection when no root turn is in progress.

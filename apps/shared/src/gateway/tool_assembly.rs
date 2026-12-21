@@ -213,52 +213,71 @@ pub fn apply_role_tools_mask(
     }
 }
 
-/// Resolve the subagent lane's `[subagent.<role>.tools]` mask. The role id
-/// travels with the lane's agent record (`SessionAgentRecord::subagent_role_id`),
-/// so the mask is resolved on the registry-building path (the one place
-/// that already knows the discovered tool set), not at spawn time. `None`
-/// for root lanes (even with the field set) and role-less subagents — the
-/// latter keep their base allowlist. Blank ids get the same trim-and-drop
-/// normalization `resolve_agent_role` applies to `runtime_profile_id`, so
-/// stray whitespace cannot pose as a role name.
-///
-/// An id absent from `roles` warns and yields `None`: a role removed from
-/// config while its session was persisted would otherwise be
-/// indistinguishable from "role has no tools map". `tools_of` adapts the
-/// caller's config entry type to its `tools` map.
-pub fn resolve_subagent_role_tools<'a, R>(
-    is_subagent: bool,
-    role_id: Option<&'a str>,
-    roles: &'a BTreeMap<String, R>,
-    tools_of: impl Fn(&R) -> &BTreeMap<String, bool>,
-) -> Option<(&'a str, &'a BTreeMap<String, bool>)> {
-    if !is_subagent {
-        return None;
-    }
-    let role_id = role_id
-        .map(str::trim)
-        .filter(|role_id| !role_id.is_empty())?;
-    let Some(tools) = roles.get(role_id).map(tools_of) else {
-        tracing::warn!(
-            subagent_role_id = %role_id,
-            "subagent role is not in the configured set; its tools mask is skipped"
-        );
-        return None;
-    };
-    Some((role_id, tools))
+/// Only a configured role can opt a child out of read-only exploration.
+/// A role with no tool overrides still inherits the base set and skills.
+#[derive(Clone, Copy)]
+pub enum SubagentPolicy<'a> {
+    Root,
+    Exploration,
+    Role {
+        id: &'a str,
+        tools: &'a BTreeMap<String, bool>,
+    },
 }
 
-/// Apply a mask from [`resolve_subagent_role_tools`] over `visible_names`.
-/// The label is built from the resolved role id so warnings name the
-/// config section the entry came from.
+impl SubagentPolicy<'_> {
+    pub fn is_exploration(self) -> bool {
+        matches!(self, Self::Exploration)
+    }
+}
+
+/// Resolve the policy once for the tool registry, prompt and skill catalog.
+/// Missing roles (including roles removed since spawn) fail closed.
+pub fn resolve_subagent_role_tools<'a, R>(
+    is_subagent: bool,
+    role_id: Option<&str>,
+    roles: &'a BTreeMap<String, R>,
+    tools_of: impl Fn(&R) -> &BTreeMap<String, bool>,
+) -> SubagentPolicy<'a> {
+    if !is_subagent {
+        return SubagentPolicy::Root;
+    }
+    let Some(role_id) = role_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return SubagentPolicy::Exploration;
+    };
+    let Some((id, role)) = roles.get_key_value(role_id) else {
+        tracing::warn!(
+            subagent_role_id = %role_id,
+            "unknown subagent role; restricting child to read-only exploration"
+        );
+        return SubagentPolicy::Exploration;
+    };
+    SubagentPolicy::Role {
+        id,
+        tools: tools_of(role),
+    }
+}
+
+/// Apply the child policy to the main agent's visible tools. Exploration
+/// can only narrow that set. Role grants are bounded by discovery.
 pub fn apply_subagent_role_tools(
     visible_names: &mut BTreeSet<String>,
     available_names: &BTreeSet<String>,
-    mask: Option<(&str, &BTreeMap<String, bool>)>,
+    policy: SubagentPolicy<'_>,
 ) {
-    if let Some((role_id, role_tools)) = mask {
-        let role_label = format!("subagent role '{role_id}'");
-        apply_role_tools_mask(visible_names, available_names, role_tools, &role_label);
+    match policy {
+        SubagentPolicy::Root => {}
+        SubagentPolicy::Exploration => {
+            visible_names.retain(|name| matches!(name.as_str(), "file_read" | "glob" | "grep"));
+        }
+        SubagentPolicy::Role { id, tools } => {
+            apply_role_tools_mask(
+                visible_names,
+                available_names,
+                tools,
+                &format!("subagent role '{id}'"),
+            );
+        }
     }
 }
 
