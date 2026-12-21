@@ -772,17 +772,53 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
 
 fn normalize_for_write(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
-    if let Ok(canonical) = std::fs::canonicalize(normalized.as_path()) {
-        return normalize_absolute_host_path(canonical.as_path());
-    }
-    if let Some(parent) = normalized.parent() {
-        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-            if let Some(name) = normalized.file_name() {
-                return normalize_absolute_host_path(canonical_parent.join(name).as_path());
+    // Resolve the deepest existing ancestor instead of only the direct parent:
+    // when the tail does not exist yet, a symlinked ancestor followed by
+    // not-yet-existing components would otherwise be judged on its lexical
+    // prefix and `create_dir_all` could build the tail outside every writable
+    // root.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        // `canonicalize` also reports NotFound for a dangling symlink (the
+        // entry exists, but its target does not). Check the entry itself
+        // first and fail closed when an existing component cannot be
+        // resolved; only a genuinely absent component may be walked past.
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => match std::fs::canonicalize(existing) {
+                Ok(canonical) => {
+                    let mut resolved = normalize_absolute_host_path(canonical.as_path())?;
+                    for part in tail.iter().rev() {
+                        resolved.push(part);
+                    }
+                    return Ok(resolved);
+                }
+                Err(error) => {
+                    return Err(OperationError::InvalidPath {
+                        message: format!("cannot resolve path {}: {error}", existing.display()),
+                    });
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(OperationError::InvalidPath {
+                    message: format!("cannot stat path {}: {error}", existing.display()),
+                });
             }
         }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(OperationError::InvalidPath {
+                message: format!("cannot resolve path without parent: {}", existing.display()),
+            });
+        };
+        if parent == existing {
+            return Err(OperationError::InvalidPath {
+                message: format!("cannot resolve path without parent: {}", existing.display()),
+            });
+        }
+        tail.push(name);
+        existing = parent;
     }
-    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
