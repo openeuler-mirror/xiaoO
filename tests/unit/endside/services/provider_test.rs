@@ -364,7 +364,7 @@ fn flat_form_converts_to_array_on_connect() {
         assert_eq!(saved.llm.models.len(), 1);
         assert_eq!(saved.llm.models[0].provider, "openai-compatible");
         assert_eq!(saved.llm.models[0].model, "qwen3.7-plus");
-        assert_eq!(saved.llm.max_tokens, 8192);
+        assert_eq!(saved.llm.max_tokens, Some(8192));
         assert_eq!(
             saved.llm.models[0]
                 .request_headers

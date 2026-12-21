@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -6,25 +7,36 @@ use xiaoo_shared::gateway::{
     AppTurnRequest, GatewayEntryContext, SessionDetachRequest, SessionOpenRequest,
 };
 
-use super::deadline::{TaskDeadline, CANCEL_RPC_TIMEOUT, SESSION_CLOSE_TIMEOUT};
-use super::entry::{exit_run_error, OutputFormat};
+use super::deadline::{CANCEL_RPC_TIMEOUT, SESSION_CLOSE_TIMEOUT};
+use super::entry::{exit_run_error, OutputFormat, RunOnceTarget};
+
+const DAEMON_TOKEN: &str = "XIAOO_DAEMON_TOKEN";
+
+fn attach_token(
+    config_path: Option<&Path>,
+    env_token: Option<std::ffi::OsString>,
+) -> Option<String> {
+    match env_token {
+        Some(value) => value.into_string().ok().filter(|token| !token.is_empty()),
+        None => xiaoo_shared::llm_secrets::get_llm_secret(config_path?, DAEMON_TOKEN).ok(),
+    }
+}
 
 pub(super) async fn run_with_attach(
     url: &str,
     prompt: String,
     format: OutputFormat,
     title: Option<String>,
-    session: Option<String>,
-    agent: Option<String>,
-    deadline: TaskDeadline,
+    target: RunOnceTarget,
+    config_path: Option<&Path>,
 ) {
+    let RunOnceTarget {
+        session,
+        agent,
+        deadline,
+    } = target;
     let base_url = url.trim_end_matches('/').to_string();
-
-    // Optional bearer token so attach also works against daemons that enable
-    // HTTP bearer auth (mirrors the TUI's resolve_bearer_token).
-    let bearer_token = std::env::var("XIAOO_DAEMON_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
+    let bearer_token = attach_token(config_path, std::env::var_os(DAEMON_TOKEN));
 
     let client = reqwest::Client::builder()
         .connect_timeout(CANCEL_RPC_TIMEOUT)

@@ -542,3 +542,147 @@ async fn minimal_test_config() -> (DaemonConfig, TempDir) {
     let config = DaemonConfig::load_from(&config_path).expect("load minimal config");
     (config, temp)
 }
+
+#[path = "../shared/user_llm_cases.rs"]
+mod cases;
+
+fn write_model_config(root: &TempDir, model: &str) -> anyhow::Result<DaemonConfig> {
+    let path = root.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "{model}\n[[agents.list]]\nid = 'main'\nworkspace = '{}'\n",
+            root.path().display()
+        ),
+    )?;
+    DaemonConfig::load_from(path)
+}
+
+#[tokio::test]
+async fn daemon_uses_the_shared_user_model() {
+    let root = tempdir().unwrap();
+    let config = write_model_config(&root, cases::VALID).unwrap();
+    let resolver = ConfiguredRuntimeResolver::from_config(&config)
+        .await
+        .unwrap();
+    let request = build_input(GatewayEntryContext::default());
+    let runtime = resolver.resolve_llm_runtime(&request, None).await.unwrap();
+    assert_eq!(runtime.llm_config.api_base, None);
+    assert_eq!(
+        runtime.llm_config.reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(runtime.token_budget.total_budget, 49152);
+    assert_eq!(runtime.token_budget.reserved_for_output, 3072);
+    assert!(runtime.feature_flags.kvcache_enabled);
+    assert!(runtime.feature_flags.kvcache_debug_enabled);
+
+    for content in cases::invalid_configs() {
+        if let Ok(config) = write_model_config(&root, &content) {
+            assert!(
+                ConfiguredRuntimeResolver::from_config(&config)
+                    .await
+                    .is_err(),
+                "{content}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn profile_windows_are_isolated_and_invalid_budgets_return_errors() {
+    let root = tempdir().unwrap();
+    let mut profiles = "[llm]\nactive_profile = 'normal'\n".to_owned();
+    for (id, window) in [
+        ("normal", 32768),
+        ("small", 8192),
+        ("large", 65536),
+        ("invalid", 4096),
+    ] {
+        profiles.push_str(&format!(
+            "
+[llm.profiles.{id}]
+provider = 'ollama'
+model = 'llama3'
+context_window = {window}
+max_tokens = 4096
+"
+        ));
+    }
+    let config = write_model_config(&root, &profiles).unwrap();
+    let resolver = ConfiguredRuntimeResolver::from_config(&config)
+        .await
+        .unwrap();
+    let mut request = build_input(GatewayEntryContext::default());
+    for (id, window) in [
+        ("small", 8192),
+        ("large", 65536),
+        ("invalid", 4096),
+        ("normal", 32768),
+    ] {
+        request.llm = Some(LlmRuntimeConfig {
+            profile_id: Some(id.into()),
+            ..Default::default()
+        });
+        let result = resolver.resolve_llm_runtime(&request, None).await;
+        if id == "invalid" {
+            assert!(
+                matches!(result, Err(SessionRuntimeResolveError::ResolveFailed {message}) if message.contains("max_tokens"))
+            );
+        } else {
+            assert_eq!(result.unwrap().token_budget.total_budget, window);
+        }
+    }
+    let invalid = write_model_config(
+        &root,
+        &profiles.replace("active_profile = 'normal'", "active_profile = 'invalid'"),
+    )
+    .unwrap();
+    let error = ConfiguredRuntimeResolver::from_config(&invalid)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.downcast_ref::<SessionRuntimeResolveError>().is_some());
+}
+
+#[tokio::test]
+async fn startup_checks_the_agent_profile_budget() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+[llm]
+active_profile = "default"
+
+[llm.profiles.default]
+provider = "local"
+model = "fixture"
+context_window = 8192
+max_tokens = 8192
+
+[llm.profiles.assigned]
+provider = "local"
+model = "fixture"
+context_window = 32768
+max_tokens = 2048
+
+[[agents.list]]
+id = "main"
+profile_id = "assigned"
+workspace = "{}"
+"#,
+            root.path().display()
+        ),
+    )
+    .unwrap();
+    let config = DaemonConfig::load_from(path).unwrap();
+    let resolver = ConfiguredRuntimeResolver::from_config(&config)
+        .await
+        .unwrap();
+    assert_eq!(resolver.effective_context_window, 32768);
+    let request = build_input(GatewayEntryContext::default());
+    let runtime = resolver.resolve_llm_runtime(&request, None).await.unwrap();
+    assert_eq!(runtime.token_budget.reserved_for_output, 2048);
+}

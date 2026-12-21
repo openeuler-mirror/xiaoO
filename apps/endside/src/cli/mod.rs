@@ -121,7 +121,10 @@ pub struct CliConfig {
     pub system_prompt: String,
     pub max_turns: u32,
     pub context_limit_tokens: Option<u32>,
+    /// Strict per-completion ceiling from --max-tokens.
     pub max_output_tokens: Option<u32>,
+    /// Default generation budget for runtime turns from [llm].max_tokens.
+    pub turn_max_tokens: Option<u32>,
     pub enable_tools: bool,
     pub visible_tools: Option<Vec<String>>,
     pub reasoning_effort: ReasoningEffort,
@@ -134,6 +137,12 @@ pub struct CliConfig {
     pub subagent: std::collections::BTreeMap<String, config::SubagentRoleConfig>,
     pub mcp_servers: Vec<xiaoo_shared::mcp_support::McpServerConfig>,
     pub memory_automation: xiaoo_shared::gateway::MemoryAutomationConfig,
+}
+
+impl CliConfig {
+    fn output_budget(&self) -> Option<u32> {
+        self.max_output_tokens.or(self.turn_max_tokens)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +167,8 @@ pub fn build_llm_provider(
     let mut provider = create_llm_provider(&llm_config, agent_id, None)?;
     if let Some(limit) = config.max_output_tokens {
         provider = provider.with_max_output_tokens(limit, config.reasoning_effort)?;
+    } else if let Some(limit) = config.turn_max_tokens {
+        provider = provider.with_turn_max_tokens(limit);
     }
     Ok(Arc::new(provider))
 }
@@ -215,7 +226,7 @@ pub async fn resolve_effective_context_window(
 }
 
 pub async fn validate_model_output_limit(config: &CliConfig) -> Result<(), String> {
-    let Some(limit) = config.max_output_tokens else {
+    let Some(limit) = config.output_budget() else {
         return Ok(());
     };
     let input = LlmAssemblyInput {

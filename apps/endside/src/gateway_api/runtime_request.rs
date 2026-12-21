@@ -19,7 +19,7 @@ use xiaoo_api::chat::{
     system_reserve, validate_max_tokens_against_window, FeatureFlags, ReasoningEffort,
     TokenBudgetConfig,
 };
-use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, LlmAssemblyInput};
+use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, required_api_key, LlmAssemblyInput};
 use xiaoo_shared::gateway::tool_assembly::{
     apply_role_tools_mask, discover_tool_names, ToolAssemblyInput,
 };
@@ -42,6 +42,8 @@ pub(crate) fn session_taken_over_notice_plain() -> String {
     "This session has been taken over by another xiaoo process; use /sessions or /remote to switch to a different session."
         .to_string()
 }
+
+pub(crate) const DEFAULT_REPLY_TOKENS: u32 = 16_384;
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompts/tui_default_system_prompt.txt");
 
@@ -391,8 +393,11 @@ pub(crate) async fn build_runtime_config_from_inputs(
         .request_headers
         .validate_for_provider(&inputs.agent_config.llm.provider)
         .map_err(|error| error.to_string())?;
+    if let Some(name) = inputs.agent_config.llm.api_key_env.as_deref() {
+        required_api_key(name).map_err(|e| e.to_string())?;
+    }
     let token_budget =
-        resolve_model_token_budget(&inputs.agent_config, &inputs.config_path, None).await?;
+        resolve_model_token_budget(&inputs.agent_config, &inputs.config_path).await?;
 
     let mut runtime_config = HostedSessionRuntimeConfig {
         descriptor: SessionRuntimeDescriptor {
@@ -404,8 +409,12 @@ pub(crate) async fn build_runtime_config_from_inputs(
             )),
             system_prompt,
             feature_flags: FeatureFlags {
-                kvcache_enabled: inputs.agent_config.llm.kvcache_enabled,
-                kvcache_debug_enabled: inputs.agent_config.llm.kvcache_debug_enabled,
+                kvcache_enabled: inputs.agent_config.llm.kvcache_enabled.unwrap_or_default(),
+                kvcache_debug_enabled: inputs
+                    .agent_config
+                    .llm
+                    .kvcache_debug_enabled
+                    .unwrap_or_default(),
                 redact_secrets_display: inputs.agent_config.tui.redact_secrets_display,
                 ..Default::default()
             },
@@ -480,7 +489,11 @@ pub(crate) async fn build_runtime_config_from_inputs(
 
     // The default prompt builder uses the reserve as the request limit.
     // Keep the configured generation limit on agent turns when they differ.
-    let max_tokens = inputs.agent_config.llm.max_tokens;
+    let max_tokens = inputs
+        .agent_config
+        .llm
+        .max_tokens
+        .unwrap_or(DEFAULT_REPLY_TOKENS);
     let budget = &runtime_config.descriptor.token_budget;
     if budget.reserved_for_output != max_tokens as usize {
         let (provider, _) = build_llm_provider(LlmAssemblyInput {
@@ -503,21 +516,19 @@ pub(crate) async fn build_runtime_config_from_inputs(
 pub(crate) async fn resolve_model_token_budget(
     config: &Config,
     config_path: &Path,
-    context_window: Option<usize>,
 ) -> Result<TokenBudgetConfig, String> {
     let llm = &config.llm;
-    let total_budget = match context_window {
-        Some(window) => window,
+    let total_budget = match llm.context_window {
+        Some(window) => window as usize,
         None => resolve_window_for_turn(config)
             .await
             .ok_or_else(|| unresolved_window_error(&llm.provider, &llm.model, config_path))?,
     };
-    evaluate_max_tokens_against_window(total_budget, llm.max_tokens, &llm.model, config_path)?;
+    let max_tokens = llm.max_tokens.unwrap_or(DEFAULT_REPLY_TOKENS);
+    evaluate_max_tokens_against_window(total_budget, max_tokens, &llm.model, config_path)?;
     // Reserve at most a normal reply for history planning. Validate the full
     // request limit above so a small window cannot hide an invalid setting.
-    let reserved_for_output = llm
-        .max_tokens
-        .min(crate::config::LlmConfig::default().max_tokens);
+    let reserved_for_output = max_tokens.min(DEFAULT_REPLY_TOKENS);
     Ok(TokenBudgetConfig {
         total_budget,
         reserved_for_output: reserved_for_output as usize,
@@ -548,6 +559,14 @@ pub(crate) async fn warm_context_window_cache(
     llm: crate::config::LlmConfig,
     static_window: Option<usize>,
 ) {
+    if llm.context_window.is_some()
+        || llm
+            .api_key_env
+            .as_deref()
+            .is_some_and(|name| required_api_key(name).is_err())
+    {
+        return;
+    }
     let _ = resolve_window_with_shared_cache(&llm, None, static_window, PROBE_TOTAL_BUDGET).await;
 }
 

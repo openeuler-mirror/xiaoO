@@ -5,10 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use xiaoo_api::chat::HookerRegistryConfig;
-use xiaoo_api::llm::{
-    FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry, RateLimitSection,
-    RequestHeadersConfig,
-};
+use xiaoo_api::llm::RequestHeadersConfig;
+use xiaoo_shared::gateway::llm_assembly::config::{require_model, trimmed, UserLlmConfig};
+use xiaoo_shared::gateway::llm_assembly::required_api_key;
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::mcp_support::{self, McpSection};
 pub use xiaoo_shared::skills_support::SkillsSection;
@@ -18,12 +17,7 @@ const CONFIG_ENV_VAR: &str = "XIAOO_CONFIG";
 /// ~/.config/xiaoo/config.toml
 #[derive(Debug, Deserialize, Default)]
 pub struct FileConfig {
-    pub llm: Option<LlmSection>,
-    #[serde(skip)]
-    pub request_headers_error: Option<String>,
-    /// Deferred hard error for a malformed or conflicting models array.
-    #[serde(skip)]
-    pub llm_models_error: Option<String>,
+    pub llm: Option<UserLlmConfig>,
     pub compact: Option<CompactSection>,
     pub skills: Option<SkillsSection>,
     #[serde(default)]
@@ -37,39 +31,6 @@ pub struct FileConfig {
     pub mcp: McpSection,
     #[serde(default)]
     pub memory_automation: MemoryAutomationConfig,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct LlmSection {
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub api_key_env: Option<String>,
-    pub api_base: Option<String>,
-    pub kvcache_enabled: Option<bool>,
-    pub kvcache_debug_enabled: Option<bool>,
-    pub rate_limit: Option<RateLimitSection>,
-    #[serde(default)]
-    pub models: Vec<LlmModelEntry>,
-    #[serde(flatten)]
-    pub request_headers: RequestHeadersConfig,
-}
-
-impl FlatLlmConnectionTarget for LlmSection {
-    fn set_provider(&mut self, provider: String) {
-        self.provider = Some(provider);
-    }
-    fn set_model(&mut self, model: String) {
-        self.model = Some(model);
-    }
-    fn set_api_base(&mut self, api_base: Option<String>) {
-        self.api_base = api_base;
-    }
-    fn set_api_key_env(&mut self, api_key_env: Option<String>) {
-        self.api_key_env = api_key_env;
-    }
-    fn set_request_headers(&mut self, request_headers: RequestHeadersConfig) {
-        self.request_headers = request_headers;
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -140,13 +101,17 @@ impl FileConfig {
     }
 
     pub fn load_from_path(path: &Path, debug: bool) -> Self {
-        Self::try_load_from_path(path, debug).unwrap_or_else(|error| {
+        Self::read(path, debug, false).unwrap_or_else(|error| {
             eprintln!("[config] {error}");
             Self::default()
         })
     }
 
     pub fn try_load_from_path(path: &Path, debug: bool) -> Result<Self, String> {
+        Self::read(path, debug, true)
+    }
+
+    fn read(path: &Path, debug: bool, require_valid_llm: bool) -> Result<Self, String> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -156,31 +121,24 @@ impl FileConfig {
         };
         let root = toml::from_str::<toml::Value>(&content)
             .map_err(|_| format!("invalid TOML in {}", path.display()))?;
-        let mut llm = parse_optional_section(&root, "llm", path);
-        // A malformed model header table must fail a model run without
-        // discarding the unrelated sections used by other CLI commands.
-        let request_headers_error = if llm.is_none() {
-            root.get("llm")
-                .filter(|section| section.is_table())
-                .cloned()
-                .and_then(|section| section.try_into::<RequestHeadersConfig>().err())
-                .map(|_| {
-                    format!(
-                        "invalid [llm.request_header] or [llm.request_header_env] table in {}",
-                        path.display()
-                    )
-                })
-        } else {
-            None
+        let llm = match root
+            .get("llm")
+            .map(|section| parse_llm(section, path))
+            .transpose()
+        {
+            Ok(llm) => llm,
+            Err(error) if require_valid_llm => return Err(error),
+            Err(error) => {
+                // Skill commands can still use their own sections.
+                eprintln!("[config] {error}");
+                None
+            }
         };
-        let llm_models_error = normalize_llm_models_section(&mut llm, &root, path);
         if debug {
             eprintln!("[config] loaded {}", path.display());
         }
         Ok(Self {
             llm,
-            request_headers_error,
-            llm_models_error,
             compact: parse_optional_section(&root, "compact", path),
             trace: parse_optional_section(&root, "trace", path),
             skills: parse_optional_section(&root, "skills", path),
@@ -208,14 +166,86 @@ impl FileConfig {
             toml_source,
         )
     }
+}
 
-    pub fn resolve_api_key(&self) -> Option<String> {
-        self.llm
-            .as_ref()
-            .and_then(|l| l.api_key_env.as_ref())
-            .and_then(|env_name| std::env::var(env_name).ok())
-            .filter(|key| !key.trim().is_empty())
+fn parse_llm(section: &toml::Value, path: &Path) -> Result<UserLlmConfig, String> {
+    let mut llm: UserLlmConfig = section.clone().try_into().map_err(|_| {
+        // Never include TOML values in diagnostics.
+        let field = if section.get("models").is_some() {
+            "[llm] or [[llm.models]]"
+        } else if section.get("request_header").is_some()
+            || section.get("request_header_env").is_some()
+        {
+            "[llm], [llm.request_header] or [llm.request_header_env]"
+        } else {
+            "[llm]"
+        };
+        format!("invalid {field} in {}", path.display())
+    })?;
+    if section.get("models").is_some()
+        && llm.models.is_empty()
+        && llm.provider.is_none()
+        && llm.model.is_none()
+        && llm.profiles.is_empty()
+        && llm.active_profile.is_none()
+    {
+        return Err(format!("empty [[llm.models]] in {}", path.display()));
     }
+    llm.activate_first_model()
+        .map_err(|e| format!("invalid llm config in {}: {e}", path.display()))?;
+    Ok(llm)
+}
+
+/// A changed endpoint must not receive credentials or headers from the file.
+pub(super) fn resolve_model(
+    mut llm: UserLlmConfig,
+    provider: Option<String>,
+    model: Option<String>,
+    api_base: Option<String>,
+    api_key: Option<String>,
+) -> Result<(UserLlmConfig, Option<String>), String> {
+    let provider = trimmed(provider.or_else(|| llm.provider.clone()));
+    let model = trimmed(model.or(llm.model));
+    require_model(
+        provider.as_deref().unwrap_or_default(),
+        model.as_deref().unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let switched_provider = llm
+        .provider
+        .as_deref()
+        .zip(provider.as_deref())
+        .is_none_or(|(old, new)| !old.eq_ignore_ascii_case(new));
+    if switched_provider {
+        llm.api_base = None;
+        llm.context_window = None;
+        llm.max_tokens = None;
+        llm.reasoning_effort = None;
+    }
+    let api_base = trimmed(api_base).or_else(|| llm.api_base.clone());
+    if switched_provider || api_base != llm.api_base {
+        if llm.api_key_env.is_some() && api_key.is_none() {
+            return Err("cannot use [llm].api_key_env with a different provider or API base; supply --api-key or use a matching config".into());
+        }
+        llm.request_headers = RequestHeadersConfig::default();
+    }
+    llm.api_base = api_base;
+    llm.provider = provider;
+    llm.model = model;
+    let key = match api_key {
+        Some(key) if key.trim().is_empty() => return Err("empty --api-key".into()),
+        Some(key) => {
+            llm.api_key_env = None;
+            Some(key)
+        }
+        None => llm
+            .api_key_env
+            .as_deref()
+            .map(required_api_key)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+    };
+    Ok((llm, key))
 }
 
 fn parse_optional_section<T>(root: &toml::Value, key: &str, path: &std::path::Path) -> Option<T>
@@ -231,82 +261,6 @@ where
             eprintln!("[config] parse error in {} [{}]", path.display(), key);
             None
         }
-    }
-}
-
-/// Activate the `[[llm.models]]` array via the shared rule; a
-/// declared-but-empty array is a no-op while another form can serve.
-fn normalize_llm_models_section(
-    llm: &mut Option<LlmSection>,
-    root: &toml::Value,
-    path: &std::path::Path,
-) -> Option<String> {
-    let llm_table = root.get("llm");
-    match llm {
-        // A `models` key is declared, so no silent fallback is possible.
-        None => llm_table
-            .filter(|llm| llm.get("models").is_some())
-            .map(|llm| llm_section_failure_message(llm, path)),
-        Some(section) => {
-            let declared = llm_table.is_some_and(|raw| raw.get("models").is_some());
-            let flat = flat_from_section(section, llm_table);
-            if section.models.is_empty() && (!declared || has_fallback_form(&flat)) {
-                return None;
-            }
-            match LlmModelEntry::activate_entry(&section.models, &flat) {
-                Ok(entry) => {
-                    entry.copy_into_flat(section);
-                    None
-                }
-                Err(error) => Some(format!("invalid llm config in {}: {error}", path.display())),
-            }
-        }
-    }
-}
-
-/// Flat or profile keys can still serve a declared-but-empty `models = []`.
-fn has_fallback_form(flat: &FlatLlmConnection) -> bool {
-    !flat.conflicting_keys_with_models().is_empty()
-        || flat.profiles_present
-        || flat.active_profile_present
-}
-
-/// Flat snapshot; the profile flags come from the raw table
-/// (`LlmSection` does not parse those keys).
-fn flat_from_section(section: &LlmSection, llm_table: Option<&toml::Value>) -> FlatLlmConnection {
-    let profile_entries = llm_table
-        .and_then(|llm| llm.get("profiles"))
-        .and_then(|profiles| profiles.as_table())
-        .map_or(0, |table| table.len());
-    let active_profile = llm_table
-        .and_then(|llm| llm.get("active_profile"))
-        .and_then(|value| value.as_str());
-    FlatLlmConnection::from_parts(
-        section.provider.clone(),
-        section.model.clone(),
-        section.api_key_env.clone(),
-        section.api_base.clone(),
-        section.request_headers.clone(),
-        profile_entries,
-        active_profile,
-    )
-}
-
-fn llm_section_failure_message(llm_table: &toml::Value, path: &std::path::Path) -> String {
-    let mut section = llm_table.clone();
-    if let Some(table) = section.as_table_mut() {
-        table.remove("models");
-    }
-    match section.try_into::<LlmSection>() {
-        Ok(_) => format!(
-            "invalid [[llm.models]] entries in {}: {}",
-            path.display(),
-            LlmModelEntry::entry_schema_hint()
-        ),
-        Err(_) => format!(
-            "invalid [llm] section in {}: the section failed to parse, and the declared [[llm.models]] array blocks a silent fallback to the default provider",
-            path.display()
-        ),
     }
 }
 

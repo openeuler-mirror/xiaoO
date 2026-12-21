@@ -99,27 +99,27 @@ fn resolve_api_key(input: &LlmAssemblyInput) -> Result<Option<String>, LlmAssemb
     }
 
     if let Some(env_name) = input.api_key_env.as_deref() {
-        return resolve_api_key_env(env_name, true);
+        return required_api_key(env_name).map(Some);
     }
 
     if let Some(env_name) = resolve_provider_profile(&input.provider)
         .and_then(|profile| profile.default_api_key_env.map(str::to_string))
     {
-        return resolve_api_key_env(&env_name, false);
+        return resolve_api_key_env(&env_name);
     }
 
     Ok(None)
 }
 
-fn resolve_api_key_env(
-    env_name: &str,
-    fail_when_missing: bool,
-) -> Result<Option<String>, LlmAssemblyError> {
+/// Explicit credential references must never fall back to the provider default.
+pub fn required_api_key(env_name: &str) -> Result<String, LlmAssemblyError> {
+    resolve_api_key_env(env_name)?
+        .ok_or_else(|| LlmAssemblyError::MissingApiKeyEnv(env_name.into()))
+}
+
+fn resolve_api_key_env(env_name: &str) -> Result<Option<String>, LlmAssemblyError> {
     match env::var(env_name) {
         Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
-        Ok(_) | Err(env::VarError::NotPresent) if fail_when_missing => {
-            Err(LlmAssemblyError::MissingApiKeyEnv(env_name.to_string()))
-        }
         Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => {
             Err(LlmAssemblyError::InvalidApiKeyEnv(env_name.to_string()))
@@ -328,4 +328,186 @@ async fn resolve_effective_context_window(
     tracing::warn!(model = %model, context_window = static_fallback.max(1),
         "context window unresolved; using static provider default");
     static_fallback.max(1)
+}
+
+pub mod config {
+    //! User model settings shared by local clients and the daemon.
+
+    use anyhow::{ensure, Result};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use xiaoo_api::chat::ReasoningEffort;
+    use xiaoo_api::llm::{
+        FlatLlmConnection, LlmModelEntry, RateLimitSection, RequestHeadersConfig,
+    };
+
+    /// Keep omitted values distinct until a caller has applied its overrides.
+    #[derive(Clone, Debug, Default, Deserialize)]
+    pub struct UserLlmConfig {
+        #[serde(default, deserialize_with = "optional_string")]
+        pub provider: Option<String>,
+        #[serde(default, deserialize_with = "optional_string")]
+        pub model: Option<String>,
+        #[serde(default, deserialize_with = "optional_string")]
+        pub api_base: Option<String>,
+        #[serde(default, deserialize_with = "credential_name")]
+        pub api_key_env: Option<String>,
+        #[serde(default, deserialize_with = "positive_limit")]
+        pub max_tokens: Option<u32>,
+        #[serde(default, deserialize_with = "positive_limit")]
+        pub context_window: Option<u32>,
+        pub reasoning_effort: Option<ReasoningEffort>,
+        pub kvcache_enabled: Option<bool>,
+        pub kvcache_debug_enabled: Option<bool>,
+        #[serde(flatten)]
+        pub request_headers: RequestHeadersConfig,
+        #[serde(default, deserialize_with = "model_entries")]
+        pub models: Vec<LlmModelEntry>,
+        pub active_profile: Option<String>,
+        #[serde(default)]
+        pub profiles: BTreeMap<String, LlmProfileConfig>,
+        pub rate_limit: Option<UserRateLimit>,
+    }
+
+    /// Preserve the original keys on config saves, including omitted defaults.
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(try_from = "toml::Value")]
+    pub struct UserRateLimit {
+        pub settings: RateLimitSection,
+        pub table: toml::Value,
+    }
+
+    impl TryFrom<toml::Value> for UserRateLimit {
+        type Error = toml::de::Error;
+        fn try_from(table: toml::Value) -> Result<Self, Self::Error> {
+            Ok(Self {
+                settings: table.clone().try_into()?,
+                table,
+            })
+        }
+    }
+
+    impl UserLlmConfig {
+        pub fn activate_first_model(&mut self) -> Result<()> {
+            if self.models.is_empty() {
+                return Ok(());
+            }
+            let flat = FlatLlmConnection::from_parts(
+                self.provider.clone(),
+                self.model.clone(),
+                self.api_key_env.clone(),
+                self.api_base.clone(),
+                self.request_headers.clone(),
+                self.profiles.len(),
+                self.active_profile.as_deref(),
+            );
+            let entry = LlmModelEntry::activate_entry(&self.models, &flat)?.trimmed();
+            self.provider = Some(entry.provider);
+            self.model = Some(entry.model);
+            self.api_base = entry.api_base;
+            self.api_key_env = entry.api_key_env;
+            self.request_headers = entry.request_headers;
+            Ok(())
+        }
+    }
+
+    fn optional_string<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<String>, D::Error> {
+        Ok(trimmed(Option::deserialize(de)?))
+    }
+
+    fn positive_limit<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+        use std::num::NonZeroU32;
+        Ok(Some(NonZeroU32::deserialize(de)?.get()))
+    }
+
+    pub fn trimmed(value: Option<String>) -> Option<String> {
+        value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+
+    fn model_entries<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Vec<LlmModelEntry>, D::Error> {
+        let entries = Vec::<LlmModelEntry>::deserialize(de)?;
+        for entry in &entries {
+            if let Some(name) = &entry.api_key_env {
+                validate_credential_name(name).map_err(serde::de::Error::custom)?;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn validate_credential_name(name: &str) -> Result<&str> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && !name.contains(['=', '\0']),
+            "invalid [llm].api_key_env"
+        );
+        Ok(name)
+    }
+
+    fn credential_name<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<String>, D::Error> {
+        let name = String::deserialize(de)?;
+        let name = validate_credential_name(&name).map_err(serde::de::Error::custom)?;
+        Ok(Some(name.to_owned()))
+    }
+
+    pub fn require_model(provider: &str, model: &str) -> Result<()> {
+        ensure!(!provider.trim().is_empty(), "missing [llm].provider");
+        ensure!(!model.trim().is_empty(), "missing [llm].model");
+        Ok(())
+    }
+
+    fn default_true() -> bool {
+        true
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct LlmProfileConfig {
+        #[serde(default = "default_true")]
+        pub enabled: bool,
+        pub provider: String,
+        #[serde(default, deserialize_with = "optional_string")]
+        pub api_base: Option<String>,
+        #[serde(default, deserialize_with = "credential_name")]
+        pub api_key_env: Option<String>,
+        #[serde(flatten)]
+        pub request_headers: xiaoo_api::llm::RequestHeadersConfig,
+        pub model: String,
+        #[serde(default, deserialize_with = "profile_limit")]
+        pub context_window: Option<usize>,
+        #[serde(default, deserialize_with = "profile_limit")]
+        pub max_tokens: Option<usize>,
+        #[serde(default)]
+        pub reasoning_effort: ReasoningEffort,
+        #[serde(default)]
+        pub kvcache_enabled: Option<bool>,
+        #[serde(default)]
+        pub kvcache_debug_enabled: Option<bool>,
+    }
+
+    fn profile_limit<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<usize>, D::Error> {
+        Ok(positive_limit(de)?.map(|limit| limit as usize))
+    }
+
+    impl LlmProfileConfig {
+        pub fn from_model_entry(entry: &LlmModelEntry) -> Self {
+            Self {
+                enabled: true,
+                provider: entry.provider.clone(),
+                api_base: entry.api_base.clone(),
+                api_key_env: entry.api_key_env.clone(),
+                request_headers: entry.request_headers.clone(),
+                model: entry.model.clone(),
+                context_window: None,
+                max_tokens: None,
+                reasoning_effort: Default::default(),
+                kvcache_enabled: None,
+                kvcache_debug_enabled: None,
+            }
+        }
+    }
 }

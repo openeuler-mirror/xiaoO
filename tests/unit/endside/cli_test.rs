@@ -22,6 +22,7 @@ fn test_config() -> CliConfig {
         max_turns: 1,
         context_limit_tokens: None,
         max_output_tokens: None,
+        turn_max_tokens: None,
         enable_tools: false,
         visible_tools: None,
         reasoning_effort: Default::default(),
@@ -93,6 +94,30 @@ async fn cli_token_limits_validate_against_catalog() {
     config.max_output_tokens = Some(512);
     validate_model_output_limit(&config).await.unwrap();
     catalog.assert_async().await;
+}
+
+#[test]
+fn ollama_accepts_file_turn_budget_but_rejects_an_explicit_ceiling() {
+    use super::config::{resolve_model, FileConfig};
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        "[llm]\nprovider = 'ollama'\nmodel = 'llama3'\nmax_tokens = 8192\n",
+    )
+    .unwrap();
+    let file = FileConfig::try_load_from_path(file.path(), false).unwrap();
+    let (llm, _) = resolve_model(file.llm.unwrap(), None, None, None, None).unwrap();
+    let mut config = test_config();
+    config.provider = llm.provider.unwrap();
+    config.model = llm.model.unwrap();
+    config.turn_max_tokens = llm.max_tokens;
+    assert_eq!(config.output_budget(), Some(8192));
+    build_llm_provider(&config, None).unwrap();
+
+    config.max_output_tokens = Some(512);
+    assert_eq!(config.output_budget(), Some(512));
+    assert!(build_llm_provider(&config, None).is_err());
 }
 
 #[test]

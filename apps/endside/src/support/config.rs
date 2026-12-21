@@ -15,6 +15,7 @@ use xiaoo_api::llm::{
 };
 use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
 use xiaoo_shared::config_lock::{hidden_sibling, ConfigFileLock};
+use xiaoo_shared::gateway::llm_assembly::config::{require_model, LlmProfileConfig, UserLlmConfig};
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::lsp_support::{build_extra_server_configs, LspServiceRegistry};
 use xiaoo_shared::mcp_support::{self, McpSection};
@@ -25,7 +26,6 @@ use xiaoo_shared::text_utils::non_blank_trimmed;
 use super::config_doc;
 
 const DEFAULT_AGENT_ID: &str = "main";
-const DEFAULT_LLM_MAX_TOKENS: u32 = 16384;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LspConfig {
@@ -140,37 +140,29 @@ pub struct RemoteConfig {
     pub auto_connect: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Editable model selection used by the TUI and user ACP sessions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "UserLlmConfig")]
 pub struct LlmConfig {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub api_base: String,
     #[serde(flatten)]
     pub request_headers: RequestHeadersConfig,
-    /// Ordered `[[llm.models]]` entries; entry 0 is active.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<LlmModelEntry>,
-    #[serde(default = "default_llm_max_tokens")]
-    pub max_tokens: u32,
-    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    pub context_window: Option<u32>,
     pub reasoning_effort: ReasoningEffort,
-    #[serde(default = "default_false")]
-    pub kvcache_enabled: bool,
-    #[serde(default = "default_false")]
-    pub kvcache_debug_enabled: bool,
-    /// Daemon-owned keys, round-tripped verbatim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profiles: Option<toml::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_profile: Option<toml::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<toml::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kvcache_enabled: Option<bool>,
+    pub kvcache_debug_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, LlmProfileConfig>,
+    pub active_profile: Option<String>,
     pub rate_limit: Option<toml::Value>,
     #[serde(skip)]
     pub(crate) models_normalized: bool,
@@ -180,23 +172,23 @@ fn default_false() -> bool {
     false
 }
 
-impl Default for LlmConfig {
-    fn default() -> Self {
+impl From<UserLlmConfig> for LlmConfig {
+    fn from(raw: UserLlmConfig) -> Self {
         Self {
-            provider: String::new(),
-            model: String::new(),
-            api_key_env: None,
-            api_base: String::new(),
-            request_headers: Default::default(),
-            models: Vec::new(),
-            max_tokens: default_llm_max_tokens(),
-            reasoning_effort: ReasoningEffort::Default,
-            kvcache_enabled: false,
-            kvcache_debug_enabled: false,
-            profiles: None,
-            active_profile: None,
-            context_window: None,
-            rate_limit: None,
+            provider: raw.provider.unwrap_or_default(),
+            model: raw.model.unwrap_or_default(),
+            api_key_env: raw.api_key_env,
+            api_base: raw.api_base.unwrap_or_default(),
+            request_headers: raw.request_headers,
+            models: raw.models,
+            max_tokens: raw.max_tokens,
+            context_window: raw.context_window,
+            reasoning_effort: raw.reasoning_effort.unwrap_or_default(),
+            kvcache_enabled: raw.kvcache_enabled,
+            kvcache_debug_enabled: raw.kvcache_debug_enabled,
+            profiles: raw.profiles,
+            active_profile: raw.active_profile,
+            rate_limit: raw.rate_limit.map(|limit| limit.table),
             models_normalized: false,
         }
     }
@@ -214,13 +206,8 @@ impl LlmConfig {
             self.api_key_env.clone(),
             Some(self.api_base.clone()),
             self.request_headers.clone(),
-            self.profiles
-                .as_ref()
-                .and_then(|profiles| profiles.as_table())
-                .map_or(0, |table| table.len()),
-            self.active_profile
-                .as_ref()
-                .and_then(|value| value.as_str()),
+            self.profiles.len(),
+            self.active_profile.as_deref(),
         );
         LlmModelEntry::activate_entry(&self.models, &flat)?;
         self.mirror_entry_zero_to_flat();
@@ -329,13 +316,8 @@ fn insert_selection_as_entry_zero(
 
 /// Daemon-owned profile keys declared: such a file must stay flat.
 pub(crate) fn profiles_owned(llm: &LlmConfig) -> bool {
-    let (profiles_present, active_profile_present) = FlatLlmConnection::profile_key_flags(
-        llm.profiles
-            .as_ref()
-            .and_then(|profiles| profiles.as_table())
-            .map_or(0, |table| table.len()),
-        llm.active_profile.as_ref().and_then(|value| value.as_str()),
-    );
+    let (profiles_present, active_profile_present) =
+        FlatLlmConnection::profile_key_flags(llm.profiles.len(), llm.active_profile.as_deref());
     profiles_present || active_profile_present
 }
 
@@ -874,25 +856,9 @@ pub fn require_tui_bootstrap_config(config: Option<Config>, config_path: &Path) 
         .normalize_models()
         .with_context(|| format!("invalid TUI config {}", config_path.display()))?;
 
-    if config.llm.provider.trim().is_empty() {
-        bail!(
-            "invalid TUI config {}: missing [llm].provider",
-            config_path.display()
-        );
-    }
-    if config.llm.model.trim().is_empty() {
-        bail!(
-            "invalid TUI config {}: missing [llm].model",
-            config_path.display()
-        );
-    }
-
-    if config.llm.max_tokens == 0 {
-        bail!(
-            "invalid TUI config {}: [llm].max_tokens must be > 0",
-            config_path.display()
-        );
-    }
+    require_model(&config.llm.provider, &config.llm.model).map_err(|error| {
+        anyhow::anyhow!("invalid TUI config {}: {error}", config_path.display())
+    })?;
 
     config
         .llm
@@ -939,10 +905,6 @@ pub fn save_llm_secret(config_path: &Path, env_name: &str, secret: &str) -> Resu
 
 pub fn init_llm_secrets(config_path: &Path) -> Result<()> {
     xiaoo_shared::llm_secrets::init_llm_secrets(config_path)
-}
-
-fn default_llm_max_tokens() -> u32 {
-    DEFAULT_LLM_MAX_TOKENS
 }
 
 /// Protocol-family static fallback context window: a coarse estimate used

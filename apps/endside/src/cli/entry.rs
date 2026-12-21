@@ -2,7 +2,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cli::config::FileConfig;
+use crate::cli::config::{resolve_model, FileConfig};
 use crate::cli::{
     build_compression_pipeline, build_llm_provider, resolve_effective_context_window,
     validate_model_output_limit, CliConfig, CliEventSink,
@@ -98,11 +98,11 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         max_turns: u32,
 
-        /// Context window for this local task in tokens (default: resolve from the model)
+        /// Context window in tokens (overrides [llm].context_window)
         #[arg(long, alias = "context-limit-tokens", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "attach")]
         context_window: Option<u32>,
 
-        /// Maximum tokens per model completion (default: one tenth of the context window)
+        /// Maximum tokens per completion (overrides [llm].max_tokens)
         #[arg(long, alias = "max-output-tokens", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "attach")]
         max_tokens: Option<u32>,
 
@@ -251,6 +251,24 @@ where
                 .await
                 .and_then(|result| result)
                 .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
+            let session_title = title.or_else(|| generate_title_from_prompt(&prompt));
+            let target = RunOnceTarget {
+                session,
+                agent,
+                deadline,
+            };
+            if let Some(url) = attach {
+                run_with_attach(
+                    &url,
+                    prompt,
+                    format,
+                    session_title,
+                    target,
+                    config_path.as_deref(),
+                )
+                .await;
+                return;
+            }
             if let Some(path) = config_path.as_ref() {
                 if let Err(error) = xiaoo_shared::llm_secrets::init_llm_secrets(path) {
                     eprintln!(
@@ -261,35 +279,23 @@ where
                     std::process::exit(1);
                 }
             }
-            let file_cfg = config_path
+            let mut file_cfg = config_path
                 .as_ref()
                 .map(|path| FileConfig::try_load_from_path(path, debug))
                 .transpose()
                 .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json))
                 .unwrap_or_default();
-            if let Some(error) = file_cfg.request_headers_error.as_ref() {
-                exit_run_error(error.clone(), format == OutputFormat::Json);
+            let (llm, api_key) = resolve_model(
+                file_cfg.llm.take().unwrap_or_default(),
+                provider,
+                model,
+                api_base,
+                api_key,
+            )
+            .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
+            if let Some(limit) = llm.rate_limit {
+                xiaoo_api::llm::apply_global_settings(limit.settings.into());
             }
-            if let Some(error) = file_cfg.llm_models_error.as_ref() {
-                exit_run_error(error.clone(), format == OutputFormat::Json);
-            }
-            let llm = file_cfg.llm.as_ref();
-            // Admission-gate settings are process-global and must be fixed
-            // before the first provider is created.
-            if let Some(rate_limit) = llm.and_then(|l| l.rate_limit) {
-                xiaoo_api::llm::apply_global_settings(rate_limit.into());
-            }
-
-            let provider = provider
-                .or_else(|| llm.and_then(|l| l.provider.clone()))
-                .unwrap_or_else(|| "anthropic".into());
-            let model = model
-                .or_else(|| llm.and_then(|l| l.model.clone()))
-                .unwrap_or_else(|| "claude-sonnet-4-20250514".into());
-            let api_key = api_key.or_else(|| file_cfg.resolve_api_key());
-            let api_key_env = llm.and_then(|l| l.api_key_env.clone());
-            let api_base = api_base.or_else(|| llm.and_then(|l| l.api_base.clone()));
-            let reasoning_effort = reasoning_effort.unwrap_or_default();
 
             let skills_config = resolve_skills_config_from_file(&file_cfg);
             let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -308,27 +314,28 @@ where
             };
 
             let config = CliConfig {
-                provider,
-                model,
+                provider: llm.provider.unwrap_or_default(),
+                model: llm.model.unwrap_or_default(),
                 api_key,
-                api_key_env,
-                api_base,
-                request_headers: llm
-                    .map(|section| section.request_headers.clone())
-                    .unwrap_or_default(),
+                api_key_env: llm.api_key_env,
+                api_base: llm.api_base,
+                request_headers: llm.request_headers,
                 trace: file_cfg
                     .trace
                     .clone()
                     .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
                 system_prompt: system,
                 max_turns,
-                context_limit_tokens: context_window,
+                context_limit_tokens: context_window.or(llm.context_window),
                 max_output_tokens: max_tokens,
+                turn_max_tokens: llm.max_tokens,
                 enable_tools: !no_tools,
                 visible_tools: tools.filter(|t| !t.is_empty()),
-                reasoning_effort,
-                kvcache_enabled: llm.and_then(|l| l.kvcache_enabled).unwrap_or(false),
-                kvcache_debug_enabled: llm.and_then(|l| l.kvcache_debug_enabled).unwrap_or(false),
+                reasoning_effort: reasoning_effort
+                    .or(llm.reasoning_effort)
+                    .unwrap_or_default(),
+                kvcache_enabled: llm.kvcache_enabled.unwrap_or(false),
+                kvcache_debug_enabled: llm.kvcache_debug_enabled.unwrap_or(false),
                 compact: file_cfg.compact.unwrap_or_default(),
                 hooker: file_cfg.hooker.clone().unwrap_or(HookerRegistryConfig {
                     default: HookerDefaultMode::None,
@@ -341,22 +348,7 @@ where
                 memory_automation: file_cfg.memory_automation.clone(),
             };
 
-            let session_title = title.or_else(|| generate_title_from_prompt(&prompt));
-
-            run_once(
-                config,
-                prompt,
-                debug,
-                format,
-                session_title,
-                RunOnceTarget {
-                    session,
-                    agent,
-                    attach,
-                    deadline,
-                },
-            )
-            .await;
+            run_once(config, prompt, debug, format, session_title, target).await;
         }
         Some(Command::Serve { port, hostname }) => {
             handle_serve_command(port, hostname).await;
@@ -396,13 +388,10 @@ fn resolve_prompt(
     Ok(text)
 }
 
-/// Where a `run` invocation routes: session id, agent id, and an optional
-/// daemon URL to attach to instead of running locally.
-struct RunOnceTarget {
-    session: Option<String>,
-    agent: Option<String>,
-    attach: Option<String>,
-    deadline: TaskDeadline,
+pub(super) struct RunOnceTarget {
+    pub(super) session: Option<String>,
+    pub(super) agent: Option<String>,
+    pub(super) deadline: TaskDeadline,
 }
 
 async fn run_once(
@@ -416,7 +405,6 @@ async fn run_once(
     let RunOnceTarget {
         session,
         agent,
-        attach,
         deadline,
     } = target;
     if debug {
@@ -433,17 +421,6 @@ async fn run_once(
         if let Some(agent) = &agent {
             eprintln!("[config] agent={}", agent);
         }
-        if let Some(attach) = &attach {
-            eprintln!("[config] attach={}", attach);
-        }
-    }
-
-    if let Some(attach_url) = &attach {
-        if debug {
-            eprintln!("Attaching to daemon at: {attach_url}");
-        }
-        run_with_attach(attach_url, prompt, format, title, session, agent, deadline).await;
-        return;
     }
 
     // 1. LLM provider (shared with compression pipeline)
@@ -483,7 +460,8 @@ async fn run_once(
         .await
         .and_then(|result| result)
         .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
-    let reserved_for_output = config.max_output_tokens.map_or_else(
+    let output_budget = config.output_budget();
+    let reserved_for_output = output_budget.map_or_else(
         || {
             let default = total_budget / 10;
             if config.context_limit_tokens.is_some() {
@@ -495,7 +473,7 @@ async fn run_once(
         |limit| limit as usize,
     );
     let reserved_for_system = total_budget / 20;
-    if (config.context_limit_tokens.is_some() || config.max_output_tokens.is_some())
+    if (config.context_limit_tokens.is_some() || output_budget.is_some())
         && reserved_for_output >= total_budget.saturating_sub(reserved_for_system)
     {
         exit_run_error(
@@ -869,7 +847,9 @@ fn handle_debug_command(command: DebugCommands, config_path: Option<&PathBuf>, d
     match command {
         DebugCommands::Config => {
             let file_cfg = config_path
-                .map(|path| FileConfig::load_from_path(path, debug))
+                .map(|path| FileConfig::try_load_from_path(path, debug))
+                .transpose()
+                .unwrap_or_else(|error| exit_run_error(error, false))
                 .unwrap_or_default();
 
             let mut config_json = serde_json::Map::new();
@@ -878,9 +858,9 @@ fn handle_debug_command(command: DebugCommands, config_path: Option<&PathBuf>, d
                 Value::String("https://xiaoo.ai/config.json".to_string()),
             );
 
-            if let Some(llm) = &file_cfg.llm {
-                let provider = llm.provider.as_deref().unwrap_or("openai");
-                let model = llm.model.as_deref().unwrap_or("");
+            if let Some((provider, model)) =
+                file_cfg.llm.and_then(|llm| llm.provider.zip(llm.model))
+            {
                 config_json.insert(
                     "model".to_string(),
                     Value::String(format!("{}/{}", provider, model)),

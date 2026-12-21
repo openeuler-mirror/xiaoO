@@ -16,7 +16,7 @@ use xiaoo_shared::gateway::controlled_session::ControlledModel;
 use xiaoo_shared::gateway::llm_assembly::UserModelInput;
 
 use crate::build_identity;
-use crate::gateway_api::runtime_request::resolve_model_token_budget;
+use crate::gateway_api::runtime_request::{resolve_model_token_budget, DEFAULT_REPLY_TOKENS};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -95,7 +95,13 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
     let path = crate::parse_config_path_from(std::iter::empty::<OsString>())
         .map_err(|_| "user model config not found")?
         .path;
-    let (config, _) = crate::config::Config::load_from_with_content(&path).map_err(|error| {
+    user_model_from_path(&path).await
+}
+
+pub(crate) async fn user_model_from_path(
+    path: &std::path::Path,
+) -> Result<(ControlledModelProfile, UserModelInput, TokenBudgetConfig), String> {
+    let (config, _) = crate::config::Config::load_from_with_content(path).map_err(|error| {
         let io_error = error.downcast_ref::<std::io::Error>();
         if io_error.is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
             "user model config not found"
@@ -104,9 +110,8 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
         }
     })?;
     let llm = &config.llm;
-    if llm.provider.trim().is_empty() || llm.model.trim().is_empty() {
-        return Err("user model is not configured".into());
-    }
+    xiaoo_shared::gateway::llm_assembly::config::require_model(&llm.provider, &llm.model)
+        .map_err(|_| "user model is not configured")?;
     let profile = ControlledModelProfile {
         provider: llm.provider.clone(),
         model: llm.model.clone(),
@@ -114,20 +119,14 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
         api_key_env: llm.api_key_env.clone(),
         api_key_file: None,
         context_window: None,
-        max_tokens: Some(llm.max_tokens),
+        max_tokens: Some(llm.max_tokens.unwrap_or(DEFAULT_REPLY_TOKENS)),
         reserved_for_output: None,
         default_reasoning: llm.reasoning_effort,
         reasoning_efforts: Some(vec![llm.reasoning_effort]),
     };
-    crate::config::init_llm_secrets(&path).map_err(|_| "cannot load user model credentials")?;
+    crate::config::init_llm_secrets(path).map_err(|_| "cannot load user model credentials")?;
     let input = profile.user_input(llm.request_headers.clone())?;
-    let context_window = llm
-        .context_window
-        .clone()
-        .map(toml::Value::try_into::<usize>)
-        .transpose()
-        .map_err(|_| "invalid [llm].context_window")?;
-    let budget = resolve_model_token_budget(&config, &path, context_window).await?;
+    let budget = resolve_model_token_budget(&config, path).await?;
     let profile = ControlledModelProfile {
         context_window: u32::try_from(budget.total_budget).ok(),
         reserved_for_output: u32::try_from(budget.reserved_for_output).ok(),
