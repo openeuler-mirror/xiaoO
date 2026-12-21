@@ -196,6 +196,79 @@ async fn stalled_transport_retries_at_most_three_times() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn background_waits_out_each_retry_after_before_recovering() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, "60".parse().unwrap());
+    let limited = crate::error::map_api_status_error(
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "busy",
+        "",
+        Some(&headers),
+    );
+    let mut attempts = Vec::new();
+    let result = run_background_with_budget(
+        |attempt| {
+            attempts.push(tokio::time::Instant::now());
+            std::future::ready(if attempt < 2 {
+                Err(limited.clone())
+            } else {
+                Ok(())
+            })
+        },
+        BACKGROUND_ATTEMPT_TIMEOUT,
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(attempts.len(), 3);
+    for pair in attempts.windows(2) {
+        let wait = pair[1] - pair[0];
+        assert!((Duration::from_secs(60)..=Duration::from_secs(72)).contains(&wait));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_stops_after_two_rate_limit_retries() {
+    let start = tokio::time::Instant::now();
+    let result: Result<(), _> = run_background_with_budget(
+        |_| async {
+            Err(LlmError::RateLimited {
+                retry_after_ms: 600_000,
+                message: "overloaded".into(),
+                response_status: Some(529),
+            })
+        },
+        BACKGROUND_ATTEMPT_TIMEOUT,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(LlmError::RetryExhausted { attempts: 3, .. })
+    ));
+    // Two waits at the 120s hint ceiling, each with up to 20% jitter.
+    assert!((Duration::from_secs(240)..=Duration::from_secs(288)).contains(&start.elapsed()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_transport_errors_get_one_short_retry() {
+    for error in [
+        LlmError::ApiError("HTTP 503 Service Unavailable".into()),
+        LlmError::IoError("connection reset".into()),
+    ] {
+        let start = tokio::time::Instant::now();
+        let result: Result<(), _> = run_background_with_budget(
+            |_| std::future::ready(Err(error.clone())),
+            BACKGROUND_ATTEMPT_TIMEOUT,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(LlmError::RetryExhausted { attempts: 2, .. })
+        ));
+        assert!(!start.elapsed().is_zero() && start.elapsed() <= Duration::from_secs(5));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stream_rate_limited_retries_draw_their_own_allowance() {
     let calls = AtomicU32::new(0);
     let start = tokio::time::Instant::now();
