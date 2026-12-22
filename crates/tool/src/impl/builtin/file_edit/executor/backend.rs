@@ -18,7 +18,9 @@ use super::spec::FileEditToolSpec;
 use super::utils::{
     apply_edit_to_file, find_actual_string, get_patch_for_edit, preserve_quote_style,
 };
-use crate::r#impl::builtin::file_read::dedup::{system_time_to_timestamp, DedupStateStore};
+use crate::r#impl::builtin::file_read::dedup::{
+    refresh_read_state_after_write, system_time_to_timestamp, DedupStateStore,
+};
 use crate::r#impl::builtin::preferred_overwrite_mode;
 use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
@@ -51,41 +53,6 @@ impl FileEditExecutor {
 
     async fn get_dedup_store(&self) -> tokio::sync::MutexGuard<'_, DedupStateStore> {
         self.dedup_store.lock().await
-    }
-
-    /// Refresh the recorded read state after this tool rewrote the file.
-    ///
-    /// `file_edit` consults the "modified since read" guard on every call, and
-    /// the dedup store still carries the mtime observed at the last
-    /// `file_read`. Writing the file changes the mtime, so without this refresh
-    /// the very next edit of the same file is rejected with
-    /// `FILE_MODIFIED` even though the only writer was this tool. Advancing an
-    /// existing record's post-write mtime keeps the guard meaningful for real
-    /// external changes (editors, `git checkout`, other processes) without
-    /// upgrading a partial/no read into a fake complete read.
-    async fn refresh_read_state_after_write(
-        &self,
-        backend: &Arc<dyn agent_contracts::backend::OperationBackend>,
-        resolved: &agent_contracts::backend::BackendPath,
-    ) {
-        let restat = timed_on_backend(
-            backend.as_ref(),
-            "file_edit restat",
-            backend.files().stat(resolved),
-        )
-        .await;
-        let mut store = self.get_dedup_store().await;
-        match restat {
-            Ok(stat) => {
-                store.refresh_read_timestamp(
-                    &resolved.to_string(),
-                    system_time_to_timestamp(stat.modified_at),
-                );
-            }
-            // Could not re-stat the file we just wrote: keep the previous
-            // entry (same behaviour as before this change).
-            Err(_) => {}
-        }
     }
 }
 
@@ -235,8 +202,7 @@ impl ToolExecutor for FileEditExecutor {
                 message: format!("Failed to write file: {}", e),
             })?;
 
-            self.refresh_read_state_after_write(&backend, &resolved)
-                .await;
+            refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
             if let Some(ref lsp) = lsp {
                 spawn_touch_file(lsp, std::path::Path::new(&resolved_str));
@@ -319,8 +285,7 @@ impl ToolExecutor for FileEditExecutor {
             message: format!("Failed to write file: {}", e),
         })?;
 
-        self.refresh_read_state_after_write(&backend, &resolved)
-            .await;
+        refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
         if let Some(ref lsp) = lsp {
             spawn_touch_file(lsp, std::path::Path::new(&resolved_str));

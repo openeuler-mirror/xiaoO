@@ -1,7 +1,13 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_contracts::backend::{BackendPath, OperationBackend};
+use tokio::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
+
+use crate::r#impl::fs_timeout::timed_on_backend;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FileReadState {
@@ -43,14 +49,19 @@ impl DedupStateStore {
         );
     }
 
-    /// Advance an existing record after our own write without claiming the
-    /// agent has a complete read of the new content. Offset/limit/partial and
-    /// the complete flag are deliberately preserved; a missing record is left
-    /// missing so a later file_read still reads a newly created file.
-    pub fn refresh_read_timestamp(&mut self, path: &str, timestamp: i64) -> bool {
+    /// Mark an existing read record as written by this tool.
+    ///
+    /// The timestamp is advanced so the edit guard does not reject the next
+    /// edit as an external modification. `complete` is cleared because the
+    /// post-write bytes are not in the model's context; otherwise a later
+    /// `file_read` would incorrectly report "File unchanged" and suppress the
+    /// new content. Offset/limit/partial are preserved. A missing record is
+    /// left missing so a later `file_read` still reads a newly created file.
+    pub fn mark_written_by_tool(&mut self, path: &str, timestamp: i64) -> bool {
         match self.states.get_mut(path) {
             Some(read) => {
                 read.state.timestamp = timestamp;
+                read.complete = false;
                 true
             }
             None => false,
@@ -97,60 +108,47 @@ pub fn system_time_to_timestamp(time: Option<SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state(
-        timestamp: i64,
-        offset: Option<u64>,
-        limit: Option<u64>,
-        partial: bool,
-    ) -> FileReadState {
-        FileReadState {
-            timestamp,
-            offset,
-            limit,
-            is_partial_view: partial,
+/// Re-stat a file after a successful file_edit/file_write and refresh an
+/// existing read record. External changes are still detected by the caller's
+/// timestamp guard; a missing file or missing mtime leaves the old record in
+/// place instead of writing a bogus timestamp.
+pub(crate) async fn refresh_read_state_after_write(
+    backend: &Arc<dyn OperationBackend>,
+    store: &Arc<Mutex<DedupStateStore>>,
+    resolved: &BackendPath,
+) {
+    let restat = timed_on_backend(
+        backend.as_ref(),
+        "file restat after write",
+        backend.files().stat(resolved),
+    )
+    .await;
+    match restat {
+        Ok(stat) if stat.exists && stat.modified_at.is_some() => {
+            let mut store = store.lock().await;
+            store.mark_written_by_tool(
+                &resolved.to_string(),
+                system_time_to_timestamp(stat.modified_at),
+            );
+        }
+        Ok(stat) => {
+            tracing::debug!(
+                path = %resolved.to_string(),
+                exists = stat.exists,
+                modified_at_present = stat.modified_at.is_some(),
+                "file restat after write incomplete; keeping previous read state"
+            );
+        }
+        Err(error) => {
+            tracing::debug!(
+                path = %resolved.to_string(),
+                error = %error,
+                "file restat after write failed; keeping previous read state"
+            );
         }
     }
-
-    #[test]
-    fn refresh_preserves_partial_preview_state() {
-        let mut store = DedupStateStore::new();
-        store.set_preview_state("a.rs".into(), state(10, Some(4), Some(8), true));
-
-        assert!(store.refresh_read_timestamp("a.rs", 20));
-
-        let updated = store.get_read_state("a.rs").expect("record");
-        assert_eq!(updated.timestamp, 20);
-        assert_eq!(updated.offset, Some(4));
-        assert_eq!(updated.limit, Some(8));
-        assert!(updated.is_partial_view);
-        assert!(!store.is_file_unchanged("a.rs", 20, Some(4), Some(8), true));
-    }
-
-    #[test]
-    fn refresh_does_not_create_a_missing_record() {
-        let mut store = DedupStateStore::new();
-
-        assert!(!store.refresh_read_timestamp("new.rs", 20));
-        assert!(store.get_read_state("new.rs").is_none());
-        assert!(!store.is_file_unchanged("new.rs", 20, None, None, false));
-    }
-
-    #[test]
-    fn refresh_keeps_full_read_complete() {
-        let mut store = DedupStateStore::new();
-        store.set_read_state("full.rs".into(), state(10, None, None, false));
-
-        assert!(store.refresh_read_timestamp("full.rs", 20));
-
-        let updated = store.get_read_state("full.rs").expect("record");
-        assert_eq!(updated.timestamp, 20);
-        assert_eq!(updated.offset, None);
-        assert_eq!(updated.limit, None);
-        assert!(!updated.is_partial_view);
-        assert!(store.is_file_unchanged("full.rs", 20, None, None, false));
-    }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/tool/impl/builtin/file_read/dedup_test.rs"]
+mod tests;

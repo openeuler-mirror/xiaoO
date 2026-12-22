@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
 use async_trait::async_trait;
 use similar::{ChangeTag, TextDiff};
 
@@ -17,7 +19,7 @@ use super::super::validation::backend as validation;
 use super::input::FileWriteInput;
 use super::output::{CreateOutput, FileWriteOutput, Hunk, StructuredPatch, UpdateOutput};
 use super::spec::FileWriteToolSpec;
-use crate::r#impl::builtin::file_read::dedup::{system_time_to_timestamp, DedupStateStore};
+use crate::r#impl::builtin::file_read::dedup::{refresh_read_state_after_write, DedupStateStore};
 use crate::r#impl::builtin::preferred_overwrite_mode;
 use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
@@ -28,51 +30,19 @@ const LSP_DIAG_TIMEOUT_SECS: u64 = 15;
 pub struct FileWriteExecutor {
     spec: Arc<FileWriteToolSpec>,
     services: ToolRuntimeServices,
-    dedup_store: Arc<tokio::sync::Mutex<DedupStateStore>>,
+    dedup_store: Arc<Mutex<DedupStateStore>>,
 }
 
 impl FileWriteExecutor {
     pub(crate) fn new(
         spec: Arc<FileWriteToolSpec>,
         services: ToolRuntimeServices,
-        dedup_store: Arc<tokio::sync::Mutex<DedupStateStore>>,
+        dedup_store: Arc<Mutex<DedupStateStore>>,
     ) -> Self {
         Self {
             spec,
             services,
             dedup_store,
-        }
-    }
-
-    /// Refresh the recorded read state after this tool rewrote the file.
-    ///
-    /// The dedup store keeps the mtime seen at the last `file_read`; writing
-    /// changes it, so a following `file_edit` would be rejected as
-    /// `FILE_MODIFIED` although this tool was the only writer. Advancing an
-    /// existing record keeps the guard for genuine external edits without
-    /// upgrading a partial/no read into a complete one.
-    async fn refresh_read_state_after_write(
-        &self,
-        backend: &Arc<dyn agent_contracts::backend::OperationBackend>,
-        resolved: &BackendPath,
-    ) {
-        let restat = timed_on_backend(
-            backend.as_ref(),
-            "file_write restat",
-            backend.files().stat(resolved),
-        )
-        .await;
-        let mut store = self.dedup_store.lock().await;
-        match restat {
-            Ok(stat) => {
-                store.refresh_read_timestamp(
-                    &resolved.to_string(),
-                    system_time_to_timestamp(stat.modified_at),
-                );
-            }
-            // Could not re-stat the file we just wrote: keep the previous
-            // entry (same behaviour as before this change).
-            Err(_) => {}
         }
     }
 
@@ -258,8 +228,7 @@ impl ToolExecutor for FileWriteExecutor {
             message: format!("Failed to write file: {}", e),
         })?;
 
-        self.refresh_read_state_after_write(&backend, &resolved)
-            .await;
+        refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
         let resolved_path = Path::new(resolved.native());
         if let Some(ref lsp) = lsp {
