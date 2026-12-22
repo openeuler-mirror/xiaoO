@@ -509,32 +509,28 @@ impl Config {
             .any(|agent| agent.id.to_lowercase() == agent_id && agent.workspace.is_some())
     }
 
-    /// Mirrors the daemon's fallback chain
-    /// (`DaemonConfig::resolve_agent`, `apps/serverside/src/daemon_config.rs`):
+    /// Uses the shared fallback chain
+    /// (`xiaoo_shared::config_sections::AgentsConfig::resolve_default_agent_id`):
     /// a non-empty `agents.default_agent_id` → the `default = true` entry →
     /// the first entry → `"main"`. The unset spelling matters: the daemon
-    /// only walks the chain when the key is ABSENT (`Option<String>`), so
-    /// the TUI must treat an absent key — not a defaulted `"main"` — as
-    /// "walk the chain". Keeping the chains symmetric is load-bearing: in
-    /// remote mode the TUI routes streamed agent events by re-resolving the
-    /// root agent id locally (`is_root_stream_agent`), so any divergence
-    /// hides the daemon's root replies inside a phantom subagent lane.
-    /// A non-empty explicit id is trimmed before use, mirroring the
-    /// daemon's `resolve_agent_by_id` (which trims); whitespace-only
-    /// spellings are treated as unset, like `""`.
+    /// walks the chain when the key is absent OR blank, so the TUI must not
+    /// materialize a defaulted `"main"` when saving. Keeping the chains
+    /// symmetric is load-bearing: in remote mode the TUI routes streamed
+    /// agent events by re-resolving the root agent id locally
+    /// (`is_root_stream_agent`), so any divergence hides the daemon's root
+    /// replies inside a phantom subagent lane. The TUI lowercases the
+    /// resolved id for local display/routing.
     pub fn resolve_default_agent_id(&self) -> String {
         // 回退链与 daemon 共用 `AgentsConfig::resolve_default_agent_id`；
         // TUI 本地按既有约定统一折叠为小写，供 UI 与远端事件路由使用。
         self.agents.resolve_default_agent_id().to_lowercase()
     }
 
-    /// Mirrors the daemon's `validate_agents`
-    /// (`apps/serverside/src/daemon_config.rs`): the resolved default must
-    /// be in `agents.list` (when non-empty), and at most one entry may set
-    /// `default = true`. The second check runs regardless of list size so
-    /// a shared config the daemon would reject at startup fails TUI
-    /// bootstrap too, instead of silently resolving the first `default =
-    /// true` entry.
+    /// Uses the shared `AgentsConfig::validate`: ids must be non-empty
+    /// `[A-Za-z0-9_-]` and unique, an explicit `default_agent_id` must name a
+    /// listed agent (blank counts as unset), and at most one entry may set
+    /// `default = true`. A shared config the daemon would reject at startup
+    /// fails TUI bootstrap too.
     pub fn validate_default_agent_id(&self) -> Result<()> {
         // 与 daemon 使用同一份结构校验，避免共享 config.toml 只被一侧拒绝。
         self.agents.validate()
@@ -622,7 +618,7 @@ pub fn require_tui_bootstrap_config(config: Option<Config>, config_path: &Path) 
 
     config.validate_default_agent_id().with_context(|| {
         format!(
-            "invalid TUI config {}: agents.default_agent_id validation failed",
+            "invalid TUI config {}: agents validation failed",
             config_path.display()
         )
     })?;

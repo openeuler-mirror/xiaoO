@@ -1,9 +1,11 @@
 //! 配置文件路径解析与文件读写的唯一入口。
 //!
-//! CLI / TUI / Daemon / ACP 共享同一套查找顺序：
+//! CLI / TUI / Daemon 共享同一套查找顺序：
 //! `--config`（显式路径） > `XIAOO_CONFIG` 环境变量 > 平台默认路径。
-//! 显式路径与 `XIAOO_CONFIG` 都视为“用户指定”，缺失时调用方应报错；
-//! 平台默认路径缺失则允许按各端语义处理（CLI 可用纯参数运行）。
+//! ACP 读取用户模型配置时走 `XIAOO_CONFIG` > 平台默认（其 `--config` 是
+//! ACP launcher 配置，不是应用 config.toml）。显式路径与 `XIAOO_CONFIG`
+//! 都视为“用户指定”，缺失时调用方应报错；平台默认路径缺失则允许按各端
+//! 语义处理（CLI 可用纯参数运行）。
 //!
 //! 配置写入统一走临时同目录文件 + `rename`，必要时自动创建父目录；Unix 保留目标
 //! 权限并使用 0600 初始权限，非 Unix 使用平台默认创建权限，避免崩溃截断已有配置。
@@ -17,17 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::config_lock::hidden_sibling;
 
 pub use crate::config_defaults as defaults;
-pub use crate::config_defaults::{
-    default_config_dir, default_cron_jobs_dir, DEFAULT_AGENT_ID, DEFAULT_CONFIG_DIR_NAME,
-    DEFAULT_CONFIG_FILE_NAME, DEFAULT_CRON_MAX_CONCURRENT_JOBS, DEFAULT_CRON_RETRY_DELAY_SECS,
-    DEFAULT_CRON_TIMEOUT_SECS, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, DEFAULT_DASHBOARD_HOST,
-    DEFAULT_DASHBOARD_PORT, DEFAULT_DASHBOARD_PORT_CONFLICT_ATTEMPTS, DEFAULT_FEISHU_BASE_URL,
-    DEFAULT_INTERACTION_TIMEOUT_SECS, DEFAULT_MCP_AGENT_BEARER_TOKEN_ENV,
-    DEFAULT_MCP_CHATBOT_BEARER_TOKEN_ENV, DEFAULT_MCP_CHATBOT_WORKSPACE,
-    DEFAULT_MCP_IDLE_TIMEOUT_SECS, DEFAULT_MCP_REAPER_INTERVAL_SECS,
-    DEFAULT_MCP_TIMEOUT_FLOOR_SECS, DEFAULT_OUTPUT_TOKENS, DEFAULT_TELEGRAM_BASE_URL,
-    DEFAULT_TELEGRAM_POLLING_LIMIT, DEFAULT_TELEGRAM_POLLING_TIMEOUT_SECS,
-};
+use crate::config_defaults::{default_config_dir, DEFAULT_CONFIG_FILE_NAME};
 
 /// 覆盖默认配置路径的环境变量。
 pub const CONFIG_ENV_VAR: &str = "XIAOO_CONFIG";

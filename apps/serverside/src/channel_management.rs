@@ -12,6 +12,7 @@ use crate::channels::{
     ChannelError, FeishuConfig, FeishuEventTransport, TelegramConfig, TelegramEventTransport,
 };
 use crate::daemon_config::DaemonConfig;
+use xiaoo_shared::config::defaults;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ChannelIssue {
@@ -249,7 +250,7 @@ fn feishu_status(config: &DaemonConfig) -> ChannelStatus {
             transport: "webhook".to_string(),
             channel_instance_id: None,
             identity: None,
-            base_url: "https://open.feishu.cn".to_string(),
+            base_url: defaults::DEFAULT_FEISHU_BASE_URL.to_string(),
             webhook_path: Some("/api/v1/channels/feishu/events".to_string()),
             credential_env: None,
             credential_available: false,
@@ -288,7 +289,7 @@ fn feishu_status(config: &DaemonConfig) -> ChannelStatus {
         channel_instance_id: normalized(raw.channel_instance_id.as_deref()),
         identity: normalized(raw.app_id.as_deref()),
         base_url: normalized(raw.base_url.as_deref())
-            .unwrap_or_else(|| "https://open.feishu.cn".to_string()),
+            .unwrap_or_else(|| defaults::DEFAULT_FEISHU_BASE_URL.to_string()),
         webhook_path: (raw.event_transport == FeishuEventTransport::Webhook)
             .then(|| "/api/v1/channels/feishu/events".to_string()),
         credential_env,
@@ -310,13 +311,13 @@ fn telegram_status(config: &DaemonConfig) -> ChannelStatus {
             transport: "webhook".to_string(),
             channel_instance_id: None,
             identity: None,
-            base_url: "https://api.telegram.org".to_string(),
+            base_url: defaults::DEFAULT_TELEGRAM_BASE_URL.to_string(),
             webhook_path: Some("/api/v1/channels/telegram/events".to_string()),
             credential_env: None,
             credential_available: false,
             verification_available: false,
-            polling_timeout_secs: Some(50),
-            polling_limit: Some(100),
+            polling_timeout_secs: Some(defaults::DEFAULT_TELEGRAM_POLLING_TIMEOUT_SECS),
+            polling_limit: Some(defaults::DEFAULT_TELEGRAM_POLLING_LIMIT),
             valid: true,
             errors: Vec::new(),
         };
@@ -349,14 +350,20 @@ fn telegram_status(config: &DaemonConfig) -> ChannelStatus {
         channel_instance_id: normalized(raw.channel_instance_id.as_deref()),
         identity: normalized(raw.bot_username.as_deref()),
         base_url: normalized(raw.base_url.as_deref())
-            .unwrap_or_else(|| "https://api.telegram.org".to_string()),
+            .unwrap_or_else(|| defaults::DEFAULT_TELEGRAM_BASE_URL.to_string()),
         webhook_path: (raw.event_transport == TelegramEventTransport::Webhook)
             .then(|| "/api/v1/channels/telegram/events".to_string()),
         credential_env,
         credential_available,
         verification_available: normalized(raw.webhook_secret_token.as_deref()).is_some(),
-        polling_timeout_secs: Some(raw.polling_timeout_secs.unwrap_or(50)),
-        polling_limit: Some(raw.polling_limit.unwrap_or(100)),
+        polling_timeout_secs: Some(
+            raw.polling_timeout_secs
+                .unwrap_or(defaults::DEFAULT_TELEGRAM_POLLING_TIMEOUT_SECS),
+        ),
+        polling_limit: Some(
+            raw.polling_limit
+                .unwrap_or(defaults::DEFAULT_TELEGRAM_POLLING_LIMIT),
+        ),
         valid: errors.is_empty(),
         errors,
     }

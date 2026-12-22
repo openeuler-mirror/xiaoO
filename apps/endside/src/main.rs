@@ -197,13 +197,16 @@ where
 /// Load the config and its identity snapshot from a single read: the
 /// snapshot must hash the bytes that actually entered memory.
 fn load_tui_config(config_arg: &ConfigArg) -> Result<Option<(config::Config, ConfigFileIdentity)>> {
-    if !config_arg.path.exists() {
-        if config_arg.explicit {
-            bail!("config file not found: {}", config_arg.path.display());
+    let content = match xiaoo_shared::config::read_config_file(&config_arg.path)? {
+        Some(content) => content,
+        None => {
+            if config_arg.explicit {
+                bail!("config file not found: {}", config_arg.path.display());
+            }
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    let (config, content) = config::Config::load_from_with_content(&config_arg.path)?;
+    };
+    let config = config::Config::parse_config(&content, &config_arg.path)?;
     let identity = ConfigFileIdentity::from_loaded_content(&config_arg.path, content.as_bytes());
     Ok(Some((config, identity)))
 }

@@ -57,7 +57,7 @@ pub fn config_schema() -> Value {
                 field("app_id", "string", false),
                 secret_field("app_secret_env"),
                 field("verification_token", "secret", false),
-                field("base_url", "url", false),
+                field_default("base_url", "url", false, json!(config_defaults::DEFAULT_FEISHU_BASE_URL)),
             ]),
             section("channels.telegram", "Telegram", "object", &[
                 field_default("enabled", "boolean", false, json!(false)),
@@ -66,9 +66,9 @@ pub fn config_schema() -> Value {
                 secret_field("bot_token_env"),
                 field("webhook_secret_token", "secret", false),
                 field("bot_username", "string", false),
-                field("base_url", "url", false),
-                field("polling_timeout_secs", "integer", false),
-                field("polling_limit", "integer", false),
+                field_default("base_url", "url", false, json!(config_defaults::DEFAULT_TELEGRAM_BASE_URL)),
+                field_default("polling_timeout_secs", "integer", false, json!(config_defaults::DEFAULT_TELEGRAM_POLLING_TIMEOUT_SECS)),
+                field_default("polling_limit", "integer", false, json!(config_defaults::DEFAULT_TELEGRAM_POLLING_LIMIT)),
             ]),
             section("http", "HTTP", "object", &[
                 field("bearer_token", "secret", false),

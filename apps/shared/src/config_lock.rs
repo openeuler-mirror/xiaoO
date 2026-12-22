@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crate::config_defaults::DEFAULT_CONFIG_FILE_NAME;
 use anyhow::{Context, Result};
 
 /// Exclusive advisory lock; released by the OS on process exit.
@@ -38,7 +39,7 @@ pub fn hidden_sibling(path: &Path, suffix: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_string());
+        .unwrap_or_else(|| DEFAULT_CONFIG_FILE_NAME.to_string());
     path.parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{file_name}.{suffix}"))

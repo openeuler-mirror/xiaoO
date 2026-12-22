@@ -12,7 +12,6 @@ use xiaoo_shared::config::defaults::{
     DEFAULT_CRON_TIMEOUT_SECS,
 };
 use xiaoo_shared::config::write_config_atomically;
-use xiaoo_shared::config_sections::CronSection;
 use xiaoo_shared::cron::validate_cron_expr as validate_cron_expr_inner;
 
 /// A cron job entry for TUI display and editing.
@@ -90,6 +89,30 @@ struct JobToml {
     retry_delay_secs: Option<u64>,
 }
 
+/// TUI projection of `[cron]`: only the fields the TUI consumes. Keeping the
+/// daemon-only `max_concurrent_jobs` out of this struct means an invalid value
+/// there cannot make the TUI discard the configured `jobs_dir` / timeout.
+#[derive(Debug, Clone, Deserialize)]
+struct TuiCronSection {
+    #[serde(default)]
+    jobs_dir: Option<String>,
+    #[serde(default = "default_cron_timeout_secs")]
+    default_timeout_secs: u64,
+}
+
+impl TuiCronSection {
+    fn resolve_jobs_dir(&self) -> anyhow::Result<String> {
+        match self.jobs_dir.as_deref() {
+            Some(dir) => Ok(dir.to_string()),
+            None => default_cron_jobs_dir(),
+        }
+    }
+}
+
+fn default_cron_timeout_secs() -> u64 {
+    DEFAULT_CRON_TIMEOUT_SECS
+}
+
 // ── Public API ──────────────────────────────────────────────────
 
 /// Load the cron configuration and the parsed jobs from the current config.
@@ -106,10 +129,10 @@ pub fn load_cron_snapshot(
     // A missing or malformed `[cron]` section falls back to the shared
     // defaults. Failing to resolve the platform default directory itself is
     // still surfaced instead of silently using a process-relative path.
-    let cron_section: Option<CronSection> = toml::from_str(&config_content)
+    let cron_section: Option<TuiCronSection> = toml::from_str(&config_content)
         .ok()
         .and_then(|v: toml::Value| v.get("cron").cloned())
-        .and_then(|v| CronSection::deserialize(v).ok());
+        .and_then(|v| TuiCronSection::deserialize(v).ok());
 
     let (jobs_dir, default_timeout_secs, cron_section_present) = match cron_section {
         Some(cfg) => (cfg.resolve_jobs_dir()?, cfg.default_timeout_secs, true),
@@ -153,7 +176,7 @@ pub fn write_jobs(params: &WriteJobsParams, jobs: &[CronJobEntry]) -> anyhow::Re
                 Some(j.timeout_secs)
             },
             enabled: if !j.enabled { Some(false) } else { None },
-            max_retries: if j.max_retries != 0 {
+            max_retries: if j.max_retries != DEFAULT_CRON_MAX_RETRIES {
                 Some(j.max_retries)
             } else {
                 None
@@ -213,3 +236,7 @@ fn parse_jobs_toml(content: &str, default_timeout: u64) -> anyhow::Result<Vec<Cr
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/endside/services/cron_service_test.rs"]
+mod tests;

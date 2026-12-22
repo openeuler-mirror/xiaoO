@@ -1001,7 +1001,7 @@ pub struct CronJobRaw {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    #[serde(default)]
+    #[serde(default = "default_max_retries")]
     pub max_retries: u32,
 
     #[serde(default = "default_retry_delay")]
@@ -1016,6 +1016,10 @@ fn default_true() -> bool {
 
 fn default_retry_delay() -> u64 {
     defaults::DEFAULT_CRON_RETRY_DELAY_SECS
+}
+
+fn default_max_retries() -> u32 {
+    defaults::DEFAULT_CRON_MAX_RETRIES
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use crate::daemon_config::{
     mcp_timeout_secs, resolve_mcp_session_keepalive, DaemonConfig,
     MCP_REAPER_INTERVAL_DEFAULT_SECS, MCP_TIMEOUT_DEFAULT_SECS, MCP_TIMEOUT_FLOOR_SECS,
 };
+use xiaoo_shared::config::defaults;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct McpServerIssue {
@@ -57,10 +58,10 @@ pub struct McpServerReport {
 pub fn mcp_server_report(config: &DaemonConfig) -> McpServerReport {
     let source = &config.app.mcp_server;
     let chatbot_env = normalized(source.chatbot.bearer_token_env.as_deref())
-        .unwrap_or("XIAOO_MCP_CHATBOT_TOKEN")
+        .unwrap_or(defaults::DEFAULT_MCP_CHATBOT_BEARER_TOKEN_ENV)
         .to_string();
     let agent_env = normalized(source.agent.bearer_token_env.as_deref())
-        .unwrap_or("XIAOO_MCP_AGENT_TOKEN")
+        .unwrap_or(defaults::DEFAULT_MCP_AGENT_BEARER_TOKEN_ENV)
         .to_string();
     let chatbot_token = environment_secret(&chatbot_env);
     let agent_token = environment_secret(&agent_env);
@@ -68,8 +69,8 @@ pub fn mcp_server_report(config: &DaemonConfig) -> McpServerReport {
     let role_available = agent_role
         .as_ref()
         .is_none_or(|role| config.app.agent.contains_key(role));
-    let workspace =
-        normalized(source.chatbot.workspace.as_deref()).unwrap_or("~/.xiaoo/mcp-chatbot-empty");
+    let workspace = normalized(source.chatbot.workspace.as_deref())
+        .unwrap_or(defaults::DEFAULT_MCP_CHATBOT_WORKSPACE);
     let workspace_path = PathBuf::from(shellexpand::tilde(workspace).into_owned());
     let workspace_state = workspace_state(&workspace_path);
     // 复用 resolve 的校验与派生规则；越界时展示原始配置值并记 issue。

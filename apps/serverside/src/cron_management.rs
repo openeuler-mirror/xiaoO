@@ -3,9 +3,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::daemon_config::DaemonConfig;
-use xiaoo_shared::config::defaults::{
-    default_cron_jobs_dir, DEFAULT_CRON_MAX_CONCURRENT_JOBS, DEFAULT_CRON_TIMEOUT_SECS,
-};
+use xiaoo_shared::config::defaults;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CronIssue {
@@ -155,12 +153,34 @@ fn issue(errors: &mut Vec<CronIssue>, path: &str, code: &str, message: impl Into
 
 pub fn cron_report(config: &DaemonConfig) -> CronReport {
     let configured = config.cron_section().is_some();
-    let jobs_file = cron_jobs_file(config);
-    let jobs_file_exists = jobs_file.exists();
     let (max_concurrent_jobs, default_timeout_secs) = config
         .cron_section()
         .map(|section| (section.max_concurrent_jobs, section.default_timeout_secs))
-        .unwrap_or((DEFAULT_CRON_MAX_CONCURRENT_JOBS, DEFAULT_CRON_TIMEOUT_SECS));
+        .unwrap_or((
+            defaults::DEFAULT_CRON_MAX_CONCURRENT_JOBS,
+            defaults::DEFAULT_CRON_TIMEOUT_SECS,
+        ));
+    let jobs_file = match cron_jobs_file(config) {
+        Ok(jobs_file) => jobs_file,
+        Err(error) => {
+            return CronReport {
+                schema_version: 1,
+                configured,
+                valid: false,
+                jobs_file: PathBuf::new(),
+                jobs_file_exists: false,
+                max_concurrent_jobs,
+                default_timeout_secs,
+                jobs: Vec::new(),
+                errors: vec![CronIssue {
+                    path: "cron.jobs_dir".to_string(),
+                    code: "default_jobs_dir_unavailable".to_string(),
+                    message: error.to_string(),
+                }],
+            };
+        }
+    };
+    let jobs_file_exists = jobs_file.exists();
 
     if !configured {
         return CronReport {
@@ -227,14 +247,12 @@ pub fn cron_report(config: &DaemonConfig) -> CronReport {
     }
 }
 
-fn cron_jobs_file(config: &DaemonConfig) -> PathBuf {
-    let jobs_dir = match config.cron_section() {
-        Some(section) => section.resolve_jobs_dir().ok(),
-        None => default_cron_jobs_dir().ok(),
+fn cron_jobs_file(config: &DaemonConfig) -> anyhow::Result<PathBuf> {
+    let configured = match config.cron_section() {
+        Some(section) => section.resolve_jobs_dir()?,
+        None => defaults::default_cron_jobs_dir()?,
     };
-    jobs_dir
-        .map(|dir| expand_home(&dir).join("jobs.toml"))
-        .unwrap_or_default()
+    Ok(expand_home(&configured).join("jobs.toml"))
 }
 
 fn expand_home(path: &str) -> PathBuf {
