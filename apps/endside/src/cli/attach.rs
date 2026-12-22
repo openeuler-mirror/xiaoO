@@ -3,12 +3,10 @@ use std::path::Path;
 
 use futures_util::StreamExt;
 use serde_json::Value;
-use xiaoo_shared::gateway::{
-    AppTurnRequest, GatewayEntryContext, SessionDetachRequest, SessionOpenRequest,
-};
+use xiaoo_shared::gateway::{AppTurnRequest, GatewayEntryContext, SessionOpenRequest};
 
-use super::deadline::{CANCEL_RPC_TIMEOUT, SESSION_CLOSE_TIMEOUT};
-use super::entry::{exit_run_error, OutputFormat, RunOnceTarget};
+use super::deadline::{RunAbort, CANCEL_RPC_TIMEOUT, DETACH_RPC_TIMEOUT, SESSION_CLOSE_TIMEOUT};
+use super::entry::{exit_abort, exit_run_error, OutputFormat, RunOnceTarget};
 
 const DAEMON_TOKEN: &str = "XIAOO_DAEMON_TOKEN";
 
@@ -34,6 +32,7 @@ pub(super) async fn run_with_attach(
         session,
         agent,
         deadline,
+        interrupt,
     } = target;
     let base_url = url.trim_end_matches('/').to_string();
     let bearer_token = attach_token(config_path, std::env::var_os(DAEMON_TOKEN));
@@ -78,7 +77,7 @@ pub(super) async fn run_with_attach(
         is_json,
     };
     let result = deadline
-        .run(async {
+        .run(&interrupt, async {
             // 1. Open (or re-open) the session so this process holds the lease --
             //    required before submitting a turn when the daemon enforces lease
             //    ownership (`XIAOO_ENFORCE_LEASE=on`).
@@ -210,23 +209,10 @@ pub(super) async fn run_with_attach(
         })
         .await;
     match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) | Err(error) => attached_session.fail(error).await,
+        Ok(Ok(())) => attached_session.detach().await,
+        Ok(Err(error)) => attached_session.fail(RunAbort::Error(error)).await,
+        Err(abort) => attached_session.fail(abort).await,
     }
-
-    // 4. Best-effort detach so the daemon releases this process's lease
-    //    promptly instead of waiting for the staleness timeout. Errors are
-    //    ignored -- the turn already completed successfully.
-    let detach_request = SessionDetachRequest {
-        session_id: session_id.clone(),
-        client_id: Some(client_id),
-    };
-    let detach_url = format!("{base_url}/api/v1/runtimes/detach");
-    let mut detach_req = client.post(&detach_url).json(&detach_request);
-    if let Some(token) = bearer_token.as_ref() {
-        detach_req = detach_req.bearer_auth(token);
-    }
-    let _ = detach_req.timeout(CANCEL_RPC_TIMEOUT).send().await;
 }
 
 /// Close a failed CLI turn's session before exiting.
@@ -278,12 +264,19 @@ impl AttachedSession<'_> {
         }
     }
 
-    async fn fail(&self, message: String) -> ! {
-        let message = match self.cancel_and_close().await {
-            Ok(()) => message,
-            Err(error) => format!("{message}; {error}"),
+    /// Best-effort lease release so the daemon need not wait for its staleness
+    /// timeout; errors are ignored, the caller is already leaving.
+    async fn detach(&self) {
+        let _ = self.post_lifecycle("detach", DETACH_RPC_TIMEOUT).await;
+    }
+
+    async fn fail(&self, abort: RunAbort) -> ! {
+        let abort = match self.cancel_and_close().await {
+            Ok(()) => abort,
+            Err(error) => abort.with_close_error(error),
         };
-        exit_run_error(message, self.is_json)
+        self.detach().await;
+        exit_abort(abort, self.is_json)
     }
 }
 

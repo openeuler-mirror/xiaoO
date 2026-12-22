@@ -20,11 +20,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{LazyLock, PoisonError};
 
 #[cfg(unix)]
 static ACTIVE_PGIDS: LazyLock<Arc<Mutex<HashSet<i32>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashSet::new())));
+
+/// Serializes the global reap so a racing exit path waits for the running kill
+/// loop instead of exiting in the middle of it.
+#[cfg(unix)]
+static REAP_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Latched once a reap swept an empty registry, so a second exit path in the
+/// same generation is a no-op instead of re-waiting the grace. Read, set and
+/// [`register_pgid`]'s clear all happen under the `ACTIVE_PGIDS` lock, so a
+/// concurrent registration is never latched away.
+#[cfg(unix)]
+static REAP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// How long a group may take to honour SIGTERM before the SIGKILL sweep.
+#[cfg(unix)]
+const GROUP_TERMINATION_GRACE: Duration = Duration::from_millis(300);
 
 /// Register a process group ID.
 ///
@@ -35,6 +53,7 @@ pub fn register_pgid(pgid: i32) {
     if pgid > 0 {
         if let Ok(mut set) = ACTIVE_PGIDS.lock() {
             set.insert(pgid);
+            REAP_DONE.store(false, Ordering::SeqCst);
             tracing::debug!("Registered process group: {}", pgid);
         }
     }
@@ -92,7 +111,7 @@ pub fn terminate_process_group(pgid: i32) -> Result<(), String> {
     // Wait for graceful termination, then force-kill any remaining
     // processes. `send_sigkill_to_group` also unregisters the pgid.
     send_sigterm_to_group(pgid);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(GROUP_TERMINATION_GRACE);
     send_sigkill_to_group(pgid);
 
     Ok(())
@@ -114,7 +133,7 @@ pub async fn terminate_process_group_async(pgid: i32) {
         return;
     }
     send_sigterm_to_group(pgid);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(GROUP_TERMINATION_GRACE).await;
     send_sigkill_to_group(pgid);
 }
 
@@ -145,31 +164,64 @@ pub fn send_sigkill_to_group(pgid: i32) {
     unregister_pgid(pgid);
 }
 
-/// Kill all registered process groups.
-///
-/// This should be called on main process exit (Ctrl-C, SIGTERM, or normal shutdown)
-/// to ensure all spawned processes are terminated.
-///
-/// Iterates through all registered process groups and terminates them.
+/// Terminate every registered process group within `budget`: SIGTERM to all, one
+/// shared wait capped by `budget` and by the per-group grace times the group
+/// count, then a SIGKILL sweep. Callers serialize on [`REAP_LOCK`]; a `budget`
+/// that cuts the grace short still SIGKILLs every drained group.
 #[cfg(unix)]
-pub fn kill_all_process_groups() {
+pub fn reap_process_groups_within(budget: Duration) {
+    // A poisoned lock must not skip the next reap; order is always
+    // REAP_LOCK -> ACTIVE_PGIDS.
+    let _serialized = REAP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let pgids: Vec<i32> = {
-        if let Ok(mut set) = ACTIVE_PGIDS.lock() {
-            let pgids: Vec<i32> = set.iter().cloned().collect();
-            set.clear();
-            pgids
-        } else {
+        let mut set = match ACTIVE_PGIDS.lock() {
+            Ok(set) => set,
+            Err(_) => return,
+        };
+        if REAP_DONE.load(Ordering::SeqCst) {
             return;
         }
+        let pgids: Vec<i32> = set.drain().collect();
+        if pgids.is_empty() {
+            REAP_DONE.store(true, Ordering::SeqCst);
+            return;
+        }
+        pgids
     };
 
-    if !pgids.is_empty() {
-        tracing::info!("Killing {} active process group(s)", pgids.len());
+    tracing::info!("Killing {} active process group(s)", pgids.len());
+    for &pgid in &pgids {
+        send_sigterm_to_group(pgid);
     }
 
+    let grace = GROUP_TERMINATION_GRACE
+        .saturating_mul(pgids.len() as u32)
+        .min(budget);
+    std::thread::sleep(grace);
+    // `send_sigkill_to_group` unregisters, so no registry lock may be held.
     for pgid in pgids {
-        let _ = terminate_process_group(pgid);
+        send_sigkill_to_group(pgid);
     }
+
+    // Latch only if nothing was registered during the sweep: the emptiness
+    // check and the latch must happen under the same `ACTIVE_PGIDS` guard, or
+    // a concurrent `register_pgid` could be latched away.
+    if let Ok(set) = ACTIVE_PGIDS.lock() {
+        if set.is_empty() {
+            REAP_DONE.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn reap_process_groups_within(_budget: Duration) {}
+
+/// Kill all registered process groups on main process exit (Ctrl-C, SIGTERM or
+/// normal shutdown): the unbounded variant of [`reap_process_groups_within`],
+/// giving every group its full termination grace.
+#[cfg(unix)]
+pub fn kill_all_process_groups() {
+    reap_process_groups_within(Duration::MAX);
 }
 
 #[cfg(not(unix))]
