@@ -34,7 +34,7 @@ The binary is `xiaoo`, not `xiaoo-tui` or `xiaoo-app`.
 
 ## 2. Workspace Members
 
-The workspace declares 23 members (`Cargo.toml`). The workspace version is `0.1.0`
+The workspace declares 24 members (`Cargo.toml`). The workspace version is `0.3.1`
 (`Cargo.toml`).
 
 | Layer | Crates |
@@ -43,7 +43,7 @@ The workspace declares 23 members (`Cargo.toml`). The workspace version is `0.1.
 | Core runtime | `crates/core`, `crates/compact`, `crates/memory` |
 | LLM access | `crates/llm-client`, `crates/agent-llm` |
 | Capability plugins | `crates/tool`, `crates/skill`, `crates/subagent`, `crates/prompt`, `crates/hook` |
-| Execution substrate | `crates/operation_backend`, `crates/lsp`, `crates/mcp` |
+| Execution substrate | `crates/operation_backend`, `crates/process-coordination`, `crates/lsp`, `crates/mcp` |
 | Observability | `crates/trace`, `crates/trace/src/moirai` |
 | SDK and wire | `crates/xiaoo-api`, `crates/protocol` |
 | Applications | `apps/shared`, `apps/endside`, `apps/serverside`, `apps/vault` |

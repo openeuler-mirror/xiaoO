@@ -686,7 +686,7 @@ curl http://127.0.0.1:18080/api/v1/health
 Expected:
 
 ```json
-{"status":"ok","version":"0.1.0"}
+{"status":"ok","version":"0.3.1"}
 ```
 
 ### 16.3 Check polling readiness
