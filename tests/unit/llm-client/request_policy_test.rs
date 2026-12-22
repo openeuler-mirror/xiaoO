@@ -196,7 +196,7 @@ async fn stalled_transport_retries_at_most_three_times() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn background_waits_out_each_retry_after_before_recovering() {
+async fn off_path_waits_out_each_retry_after_before_recovering() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::RETRY_AFTER, "60".parse().unwrap());
     let limited = crate::error::map_api_status_error(
@@ -206,7 +206,7 @@ async fn background_waits_out_each_retry_after_before_recovering() {
         Some(&headers),
     );
     let mut attempts = Vec::new();
-    let result = run_background_with_budget(
+    let result = run_stream_background(
         |attempt| {
             attempts.push(tokio::time::Instant::now());
             std::future::ready(if attempt < 2 {
@@ -215,7 +215,7 @@ async fn background_waits_out_each_retry_after_before_recovering() {
                 Ok(())
             })
         },
-        BACKGROUND_ATTEMPT_TIMEOUT,
+        OFF_PATH_STREAM_ATTEMPT_TIMEOUT,
     )
     .await;
     result.unwrap();
@@ -227,9 +227,9 @@ async fn background_waits_out_each_retry_after_before_recovering() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn background_stops_after_two_rate_limit_retries() {
+async fn off_path_stops_after_two_rate_limit_retries() {
     let start = tokio::time::Instant::now();
-    let result: Result<(), _> = run_background_with_budget(
+    let result: Result<(), _> = run_stream_background(
         |_| async {
             Err(LlmError::RateLimited {
                 retry_after_ms: 600_000,
@@ -237,7 +237,7 @@ async fn background_stops_after_two_rate_limit_retries() {
                 response_status: Some(529),
             })
         },
-        BACKGROUND_ATTEMPT_TIMEOUT,
+        OFF_PATH_STREAM_ATTEMPT_TIMEOUT,
     )
     .await;
     assert!(matches!(
@@ -249,15 +249,15 @@ async fn background_stops_after_two_rate_limit_retries() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn background_transport_errors_get_one_short_retry() {
+async fn off_path_transport_errors_get_one_short_retry() {
     for error in [
         LlmError::ApiError("HTTP 503 Service Unavailable".into()),
         LlmError::IoError("connection reset".into()),
     ] {
         let start = tokio::time::Instant::now();
-        let result: Result<(), _> = run_background_with_budget(
+        let result: Result<(), _> = run_stream_background(
             |_| std::future::ready(Err(error.clone())),
-            BACKGROUND_ATTEMPT_TIMEOUT,
+            OFF_PATH_STREAM_ATTEMPT_TIMEOUT,
         )
         .await;
         assert!(matches!(
@@ -395,6 +395,7 @@ fn exhausted_message_advertises_stream_knobs_only_for_stream_timeouts() {
         attempts: 11,
         message: stream.clone(),
         timed_out: true,
+        attempt_budget_exhausted: false,
     }
     .to_string();
     assert!(

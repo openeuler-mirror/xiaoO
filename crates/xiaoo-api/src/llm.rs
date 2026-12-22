@@ -18,8 +18,8 @@
 // ---- Provider construction ----
 #[doc(inline)]
 pub use llm_client::{
-    create_llm_provider, FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry,
-    LlmProviderConfig, LlmProviderWrapper, RequestHeadersConfig, RetryBudget,
+    create_llm_provider, BackgroundStreamBudget, FlatLlmConnection, FlatLlmConnectionTarget,
+    LlmModelEntry, LlmProviderConfig, LlmProviderWrapper, RequestHeadersConfig,
 };
 
 // ---- Request admission gate ----

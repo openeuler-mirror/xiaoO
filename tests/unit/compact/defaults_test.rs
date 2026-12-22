@@ -131,7 +131,7 @@ impl SummaryProvider {
     fn scripted(json: bool, responses: Vec<(agent_types::StopReason, String)>) -> Arc<Self> {
         Arc::new(Self {
             capabilities: ProviderCapabilities {
-                supports_streaming: false,
+                supports_streaming: true,
                 supports_tool_calls: false,
                 supports_json_mode: json,
                 max_context_window: 4096,
@@ -145,7 +145,15 @@ impl SummaryProvider {
 
 #[async_trait]
 impl LlmProvider for SummaryProvider {
-    async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    async fn complete(&self, _request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        panic!("summary must use streaming completion")
+    }
+
+    async fn complete_stream(
+        &self,
+        request: &LlmRequest,
+        _on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
         assert_eq!(
             matches!(
                 request.response_format,
@@ -171,14 +179,6 @@ impl LlmProvider for SummaryProvider {
             },
             kv_cache_chunk_hashes: vec![],
         })
-    }
-
-    async fn complete_stream(
-        &self,
-        _: &LlmRequest,
-        _: &(dyn Fn(StreamChunk) + Send + Sync),
-    ) -> Result<LlmResponse, LlmError> {
-        panic!("summary must use non-streaming completion")
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {
@@ -371,18 +371,17 @@ async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
     );
 }
 
-/// The attempt timeout defaults to 120s, and budgets serialized before the
-/// field existed backfill the default.
+/// The attempt timeout defaults to 600s, and legacy budgets backfill the default.
 #[test]
-fn attempt_timeout_defaults_to_120_secs() {
-    assert_eq!(default_summary_llm_attempt_timeout_secs(), 120);
+fn attempt_timeout_defaults_to_600_secs() {
+    assert_eq!(default_summary_llm_attempt_timeout_secs(), 600);
     let legacy = serde_json::json!({
         "max_summary_tokens": 1024,
         "preserve_tail_messages": 4,
     });
     let budget: crate::SummaryCompressionBudget =
         serde_json::from_value(legacy).expect("legacy budget must deserialize");
-    assert_eq!(budget.llm_attempt_timeout_secs, 120);
+    assert_eq!(budget.llm_attempt_timeout_secs, 600);
 }
 
 /// Zero timeout is rejected before any LLM call.
@@ -410,7 +409,7 @@ async fn stalled_summary_provider_surfaces_timeout_hint() {
     #[async_trait]
     impl LlmProvider for StalledProvider {
         async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
-            std::future::pending().await
+            unreachable!("summary must use streaming completion")
         }
 
         async fn complete_stream(
@@ -418,13 +417,13 @@ async fn stalled_summary_provider_surfaces_timeout_hint() {
             _: &LlmRequest,
             _: &(dyn Fn(StreamChunk) + Send + Sync),
         ) -> Result<LlmResponse, LlmError> {
-            unreachable!("summary must use non-streaming completion")
+            std::future::pending().await
         }
 
         fn capabilities(&self) -> &ProviderCapabilities {
             static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
             CAPS.get_or_init(|| ProviderCapabilities {
-                supports_streaming: false,
+                supports_streaming: true,
                 supports_tool_calls: false,
                 supports_json_mode: false,
                 max_context_window: 4096,

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use crate::convert::{
     llm_request_to_wire, parse_tool_arguments, parsed_chunk_to_stream_chunk,
-    wire_response_to_llm_response, wire_usage_to_usage,
+    wire_response_to_llm_response, wire_usage_to_usage, DeltaPolicy,
 };
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error,
@@ -192,7 +192,7 @@ impl OpenAiFamilyProvider {
         let status = response.status();
         let headers = response.headers().clone();
         redactor.headers(&headers);
-        crate::error::record_model_response(status, &headers, &redactor);
+        crate::error::record_model_response(status, &headers, redactor);
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -237,6 +237,7 @@ impl OpenAiFamilyProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
         redactor: &mut ErrorRedactor,
+        policy: DeltaPolicy,
     ) -> Result<LlmResponse, LlmError> {
         let started = std::time::Instant::now();
         redactor.add_url(url);
@@ -256,7 +257,7 @@ impl OpenAiFamilyProvider {
         let status = response.status();
         let headers = response.headers().clone();
         redactor.headers(&headers);
-        crate::error::record_model_response(status, &headers, &redactor);
+        crate::error::record_model_response(status, &headers, redactor);
 
         if !status.is_success() {
             let error_body = crate::request_policy::read_error_body_with_deadline(response).await?;
@@ -299,7 +300,7 @@ impl OpenAiFamilyProvider {
         let mut byte_stream = response.bytes_stream();
         let mut bytes_received: usize = 0;
 
-        loop {
+        'stream: loop {
             let chunk_result =
                 match crate::request_policy::next_stream_chunk(&mut byte_stream, bytes_received)
                     .await?
@@ -360,7 +361,10 @@ impl OpenAiFamilyProvider {
                     let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
                     on_chunk(stream_chunk);
                 } else {
+                    // `[DONE]` is the last frame; a `finish_reason` is not, because
+                    // a usage-only chunk may still follow it.
                     saw_done = true;
+                    break 'stream;
                 }
             }
             // Drop the consumed prefix in place; no per-line allocation.
@@ -371,13 +375,15 @@ impl OpenAiFamilyProvider {
 
         decoder.finish(&mut buffer);
         if !saw_done && final_finish_reason.is_none() {
-            let message = "stream ended without a finish reason or [DONE]".into();
-            return Err(if full_text.is_empty() && full_reasoning.is_empty() {
-                LlmError::StreamError { message }
-            } else {
-                // A retry could append a different completion to the emitted prefix.
-                LlmError::ParseError(message)
-            });
+            let message = "stream ended without a finish reason or [DONE]".to_string();
+            return Err(
+                if policy.discards_deltas() || (full_text.is_empty() && full_reasoning.is_empty()) {
+                    LlmError::StreamError { message }
+                } else {
+                    // A retry could append a different completion to the emitted prefix.
+                    LlmError::ParseError(message)
+                },
+            );
         }
 
         let usage = final_usage.as_ref().map(reported_usage).unwrap_or_default();
@@ -440,12 +446,13 @@ impl OpenAiFamilyProvider {
         request: &LlmRequest,
         call: &EndpointCall<'_>,
         redactor: &mut ErrorRedactor,
+        policy: DeltaPolicy,
     ) -> Result<LlmResponse, LlmError> {
         crate::error::begin_model_attempt();
         match call {
             EndpointCall::Complete => self.try_single_endpoint(url, request, redactor).await,
             EndpointCall::Stream(on_chunk) => {
-                self.try_stream_endpoint(url, request, on_chunk, redactor)
+                self.try_stream_endpoint(url, request, on_chunk, redactor, policy)
                     .await
             }
         }
@@ -459,6 +466,7 @@ impl OpenAiFamilyProvider {
         &self,
         request: &LlmRequest,
         call: EndpointCall<'_>,
+        policy: DeltaPolicy,
     ) -> Result<LlmResponse, LlmError> {
         let mut redactor = ErrorRedactor::new(&self.api_base, &self.api_key);
         redactor.headers(&self.default_headers);
@@ -475,6 +483,10 @@ impl OpenAiFamilyProvider {
                 on_chunk(chunk);
             }
         };
+        // A discarding caller cannot observe a second attempt, so probing stays
+        // safe after output.
+        let may_probe_another_url =
+            || policy.discards_deltas() || !emitted_output.load(Ordering::Relaxed);
         let call = match call {
             EndpointCall::Complete => EndpointCall::Complete,
             EndpointCall::Stream(_) => EndpointCall::Stream(&forward_chunk),
@@ -498,10 +510,12 @@ impl OpenAiFamilyProvider {
                 // A gateway 5xx means the cached route's backend is temporarily
                 // unavailable, so drop the cache and let this attempt probe the
                 // remaining candidates instead of retrying the same route.
-                match self.try_endpoint(&url, request, &call, &mut redactor).await {
+                match self
+                    .try_endpoint(&url, request, &call, &mut redactor, policy)
+                    .await
+                {
                     Ok(response) => return Ok(response),
-                    Err(error) if is_gateway_error(&error)
-                        && !emitted_output.load(Ordering::Relaxed) => {
+                    Err(error) if is_gateway_error(&error) && may_probe_another_url() => {
                         if let Ok(mut guard) = self.cached_endpoint_url.write() {
                             *guard = None;
                         }
@@ -545,7 +559,10 @@ impl OpenAiFamilyProvider {
                     }
                 }
 
-                match self.try_endpoint(url, request, &call, &mut redactor).await {
+                match self
+                    .try_endpoint(url, request, &call, &mut redactor, policy)
+                    .await
+                {
                     Ok(response) => {
                         tracing::info!(
                             url = %redactor.url(url),
@@ -563,7 +580,7 @@ impl OpenAiFamilyProvider {
                     }
                     Err(error) => {
                         // The caller owns the retry decision once it has seen output.
-                        if emitted_output.load(Ordering::Relaxed) {
+                        if !may_probe_another_url() {
                             return Err(error);
                         }
                         // Transport failures return to the shared retry policy;
@@ -747,7 +764,7 @@ fn reasoning_effort_for_model(
 #[async_trait]
 impl LlmProvider for OpenAiFamilyProvider {
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.run_with_url_fallback(request, EndpointCall::Complete)
+        self.run_with_url_fallback(request, EndpointCall::Complete, DeltaPolicy::Forward)
             .await
     }
 
@@ -756,8 +773,25 @@ impl LlmProvider for OpenAiFamilyProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        self.run_with_url_fallback(request, EndpointCall::Stream(on_chunk))
-            .await
+        self.run_with_url_fallback(
+            request,
+            EndpointCall::Stream(on_chunk),
+            DeltaPolicy::Forward,
+        )
+        .await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.run_with_url_fallback(
+            request,
+            EndpointCall::Stream(on_chunk),
+            DeltaPolicy::Discard,
+        )
+        .await
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {
@@ -889,6 +923,16 @@ impl LlmProvider for OpenAiCompatibleProvider {
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
         self.inner.complete_stream(request, on_chunk).await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.inner
+            .complete_stream_discarding_deltas(request, on_chunk)
+            .await
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {

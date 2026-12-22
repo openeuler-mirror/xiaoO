@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 
-use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk, wire_usage_to_usage};
+use crate::convert::{
+    parse_tool_arguments, parsed_chunk_to_stream_chunk, wire_usage_to_usage, DeltaPolicy,
+};
 use crate::error::{map_api_status_error, map_reqwest_error_raw as map_reqwest_error, LlmError};
 use crate::providers::stream_utf8::StreamUtf8Decoder;
 use crate::wire_types::ParsedChunk;
@@ -163,6 +165,31 @@ impl LlmProvider for GeminiProvider {
         request: &LlmRequest,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Forward).await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        self.stream(request, on_chunk, DeltaPolicy::Discard).await
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.capabilities
+    }
+}
+
+impl GeminiProvider {
+    /// One streamed `streamGenerateContent` call; a discarding `policy` rejects
+    /// a truncated stream.
+    async fn stream(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        policy: DeltaPolicy,
+    ) -> Result<LlmResponse, LlmError> {
         let started = std::time::Instant::now();
         let model_name = normalize_model_name(&self.capabilities.model_name);
         let url = format!(
@@ -227,13 +254,14 @@ impl LlmProvider for GeminiProvider {
             let mut full_tool_calls: Vec<crate::wire_types::WireToolCall> = Vec::new();
             let mut final_usage = None;
             let mut final_stop_reason = StopReason::EndTurn;
+            let mut saw_terminal = false;
 
             let mut decoder = StreamUtf8Decoder::default();
             let mut buffer = String::new();
             let mut byte_stream = response.bytes_stream();
             let mut bytes_received: usize = 0;
 
-            loop {
+            'stream: loop {
                 let chunk_result = match crate::request_policy::next_stream_chunk(
                     &mut byte_stream,
                     bytes_received,
@@ -266,8 +294,12 @@ impl LlmProvider for GeminiProvider {
                     }
 
                     let data = line.strip_prefix("data: ").unwrap_or(&line).trim();
-                    if data.is_empty() || data == "[DONE]" {
+                    if data.is_empty() {
                         continue;
+                    }
+                    if data == "[DONE]" {
+                        saw_terminal = true;
+                        break 'stream;
                     }
 
                     let gemini_resp: GeminiResponseBody = match serde_json::from_str(data) {
@@ -297,6 +329,7 @@ impl LlmProvider for GeminiProvider {
                         .and_then(|c| c.finish_reason.clone());
 
                     if let Some(ref r) = finish_reason {
+                        saw_terminal = true;
                         final_stop_reason = match r.as_str() {
                             "STOP" => StopReason::EndTurn,
                             "MAX_TOKENS" => StopReason::MaxTokens,
@@ -331,10 +364,19 @@ impl LlmProvider for GeminiProvider {
                         &parsed,
                     );
                     on_chunk(parsed_chunk_to_stream_chunk(&parsed));
+                    if saw_terminal {
+                        break 'stream;
+                    }
                 }
             }
 
             decoder.finish(&mut buffer);
+
+            if !saw_terminal && policy.discards_deltas() {
+                return Err(LlmError::StreamError {
+                    message: "stream ended without a finishReason or [DONE]".to_string(),
+                });
+            }
 
             let tool_use_blocks: Vec<ToolUseBlock> = full_tool_calls
                 .iter()
@@ -362,9 +404,5 @@ impl LlmProvider for GeminiProvider {
         }
         .await;
         redactor.error_result(result)
-    }
-
-    fn capabilities(&self) -> &ProviderCapabilities {
-        &self.capabilities
     }
 }

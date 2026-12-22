@@ -872,7 +872,14 @@ impl CompactSummaryProvider {
 
 #[async_trait]
 impl LlmProvider for CompactSummaryProvider {
-    async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        panic!("summary completion is streaming")
+    }
+    async fn complete_stream(
+        &self,
+        request: &LlmRequest,
+        _: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
         assert!(matches!(
             request.response_format,
             agent_types::ResponseFormat::JsonObject
@@ -897,13 +904,6 @@ impl LlmProvider for CompactSummaryProvider {
             },
             kv_cache_chunk_hashes: vec![],
         })
-    }
-    async fn complete_stream(
-        &self,
-        _: &LlmRequest,
-        _: &(dyn Fn(StreamChunk) + Send + Sync),
-    ) -> Result<LlmResponse, LlmError> {
-        panic!("summary completion is non-streaming")
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps

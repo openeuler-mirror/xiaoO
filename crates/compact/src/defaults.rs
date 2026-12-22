@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use agent_contracts::CompressionPipeline;
 use agent_types::CompletionConfig;
-use llm_client::{LlmProviderWrapper, RetryBudget};
+use llm_client::{BackgroundStreamBudget, LlmProviderWrapper};
 
 use crate::{
     CompactResult, ContextManager, ContextManagerConfig, ContextThresholds, RoughTokenEstimator,
@@ -46,14 +46,14 @@ pub const DEFAULT_SUMMARY_PRESERVE_TAIL: usize = 4;
 pub const DEFAULT_SUMMARY_LLM_MAX_TOKENS: usize = 4096;
 pub const DEFAULT_SUMMARY_TEMPERATURE: f64 = 0.2;
 
-/// Default per-attempt timeout for the background summary LLM call, derived
-/// from [`RetryBudget::background_default_attempt_timeout`].
+/// Default per-attempt timeout for the streamed summary LLM call.
 pub fn default_summary_llm_attempt_timeout_secs() -> u64 {
-    RetryBudget::background_default_attempt_timeout().as_secs()
+    BackgroundStreamBudget::default_attempt_timeout().as_secs()
 }
 
-/// Sanity ceiling (24h) for `llm_attempt_timeout_secs`.
-pub const MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS: u64 = 86_400;
+/// Sanity ceiling for `llm_attempt_timeout_secs`, owned by `llm-client`.
+pub const MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS: u64 =
+    BackgroundStreamBudget::max_attempt_timeout().as_secs();
 
 // --- Estimator tuning (mirrors the original local-CLI values) --------------
 

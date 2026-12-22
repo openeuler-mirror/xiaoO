@@ -63,7 +63,7 @@ dirs = ["~/.xiaoo/skills"]
 # Context compression (optional)
 [compact]
 auto_compact_ratio = 0.75
-# summary_llm_attempt_timeout_secs = 120  # per-attempt timeout for the summary LLM call (2 attempts)
+# summary_llm_attempt_timeout_secs = 600  # per-attempt timeout for the streamed summary LLM call (2 attempts)
 
 # Tracing (optional)
 [trace]
@@ -450,10 +450,16 @@ xiaoo --cli run --debug -p "List all Python files in the project"
 Non-streaming calls start with an initial attempt plus at most **5 retries**.
 Foreground calls bound each attempt at **180 seconds** and the whole call at
 **360 seconds** (two full-length attempts), which stays below the CLI task
-deadline so one hung call cannot consume the entire turn. Background work
-(compaction, memory summary) uses **120 seconds** per attempt and **240 seconds**
-overall. Retries back off exponentially from 200 ms and a `Retry-After` hint is
-honoured up to a 5-second cap.
+deadline so one hung call cannot consume the entire turn. Retries back off
+exponentially from 200 ms and a `Retry-After` hint is honoured up to a
+5-second cap.
+
+Off-path work (context compaction) streams: it runs **two attempts**, each
+bounded by `[compact] summary_llm_attempt_timeout_secs` (**600 seconds** by
+default) with no overall budget, on top of the streaming read deadlines below.
+This per-attempt budget covers the whole attempt and starts before those read
+deadlines, so keep it above them for a stalled read to be attributed to its own
+deadline.
 
 Streaming calls have **no total budget**: liveness is enforced per read. By
 default the first byte is allowed **300 seconds** for the response head and

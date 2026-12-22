@@ -139,6 +139,20 @@ impl LlmProvider for TimesOutThenReplies {
     }
 }
 
+/// The off-path (compaction) stream a summary runs through.
+async fn off_path_stream(
+    provider: &LlmProviderWrapper,
+    request: &LlmRequest,
+) -> Result<LlmResponse, LlmError> {
+    provider
+        .complete_stream_background(
+            request,
+            llm_client::BackgroundStreamBudget::default(),
+            &|_| {},
+        )
+        .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
     use std::sync::atomic::Ordering;
@@ -148,7 +162,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
         pending_attempts: 1,
         max_tokens: Default::default(),
         capabilities: ProviderCapabilities {
-            supports_streaming: false,
+            supports_streaming: true,
             supports_tool_calls: false,
             supports_json_mode: false,
             max_context_window: 4096,
@@ -171,8 +185,7 @@ async fn timed_out_attempt_leaves_successful_retry_usage_partial() {
         reasoning_effort: Default::default(),
     };
 
-    wrapper
-        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
+    off_path_stream(&wrapper, &request)
         .await
         .expect("the second attempt succeeds after the wrapper deadline drops the first");
     assert_eq!(provider.attempts.load(Ordering::Relaxed), 2);
@@ -475,18 +488,13 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
     let started = tokio::time::Instant::now();
     provider.complete(&request).await.unwrap();
     assert!(started.elapsed() >= std::time::Duration::from_secs(180));
-    provider
-        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
-        .await
-        .unwrap();
+    off_path_stream(&provider, &request).await.unwrap();
     assert_eq!(
         *stub.max_tokens.lock().unwrap(),
         vec![Some(4096), Some(4096), Some(320)]
     );
     let defaults = ControlledLimits::default().request_policy(&profile);
-    provider
-        .with_default_request_transport(defaults)
-        .complete_with_budget(&request, llm_client::RetryBudget::background_default())
+    off_path_stream(&provider.with_default_request_transport(defaults), &request)
         .await
         .unwrap();
     assert_eq!(

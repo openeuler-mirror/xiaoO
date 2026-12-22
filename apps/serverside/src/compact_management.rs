@@ -1,8 +1,8 @@
 use serde::Serialize;
 use xiaoo_api::llm::{
-    default_summary_llm_attempt_timeout_secs, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO,
-    DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
-    MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
+    default_summary_llm_attempt_timeout_secs, BackgroundStreamBudget, DEFAULT_AUTO_COMPACT_RATIO,
+    DEFAULT_BLOCKING_RATIO, DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
+    DEFAULT_SUMMARY_PRESERVE_TAIL, MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
 };
 
 use crate::daemon_config::{CompactConfig, DaemonConfig};
@@ -85,21 +85,14 @@ pub fn compact_issues(config: &CompactConfig) -> Vec<CompactIssue> {
             );
         }
     }
-    if effective.summary_llm_attempt_timeout_secs == 0 {
-        issue(
-            &mut errors,
-            "compact.summary_llm_attempt_timeout_secs",
-            "out_of_range",
-            "该值必须大于 0",
-        );
-    } else if effective.summary_llm_attempt_timeout_secs > MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS {
+    if !BackgroundStreamBudget::is_valid_secs(effective.summary_llm_attempt_timeout_secs) {
         issue(
             &mut errors,
             "compact.summary_llm_attempt_timeout_secs",
             "out_of_range",
             format!(
-                "该值过大（上限 {}，超过一整天通常意味着单位写错）；慢模型/网关建议 300–600",
-                MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
+                "该值必须在 1..={} 之间（当前 {}，超过一整天通常意味着单位写错）；慢模型/网关建议 600–1200",
+                MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS, effective.summary_llm_attempt_timeout_secs
             ),
         );
     }

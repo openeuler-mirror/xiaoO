@@ -47,45 +47,51 @@ pub struct LlmProviderWrapper {
 #[derive(Clone, Copy)]
 pub struct RequestPolicy {
     pub max_tokens: Option<usize>,
-    /// An explicit override. Otherwise preserve the background caller's limit.
+    /// Overrides the limit of off-path (compaction) calls; `None` keeps the caller's.
     pub background_max_tokens: Option<usize>,
     pub attempt_timeout: Option<Duration>,
     pub overall_timeout: Option<Duration>,
     pub retry_count: u32,
 }
 
-/// Retry-budget profile for a non-streaming completion.
-///
-/// Off-path work (compaction, memory summary) must not inherit the foreground
-/// call's multi-minute overall budget: it would otherwise hold a worker while
-/// a hung upstream runs out the clock. Foreground callers keep the generous
-/// budget needed for slow-but-healthy gateways.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetryBudget {
-    /// Default for user-facing completions: tolerates slow-but-healthy
-    /// gateways at the cost of a longer worst-case wait.
-    Foreground,
-    /// Background work bounds each attempt by `attempt_timeout` with no
-    /// overall deadline. Rate limits allow an extra retry.
-    Background { attempt_timeout: Duration },
+/// Off-path streaming budget (context compaction): two attempts, each bounded by
+/// `attempt_timeout`, with no overall budget.
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundStreamBudget {
+    attempt_timeout: Duration,
 }
 
-impl RetryBudget {
-    /// Default background profile: 120s per attempt.
-    pub fn background_default() -> Self {
-        Self::Background {
-            attempt_timeout: Self::background_default_attempt_timeout(),
+impl BackgroundStreamBudget {
+    pub fn from_secs(attempt_timeout_secs: u64) -> Result<Self, LlmError> {
+        if !Self::is_valid_secs(attempt_timeout_secs) {
+            return Err(LlmError::ConfigError(format!(
+                "off-path stream attempt timeout must be in 1..={}s",
+                Self::max_attempt_timeout().as_secs()
+            )));
         }
+        Ok(Self {
+            attempt_timeout: Duration::from_secs(attempt_timeout_secs),
+        })
     }
 
-    /// The default background per-attempt timeout.
-    pub fn background_default_attempt_timeout() -> Duration {
-        crate::request_policy::BACKGROUND_ATTEMPT_TIMEOUT
+    pub fn is_valid_secs(attempt_timeout_secs: u64) -> bool {
+        attempt_timeout_secs > 0 && attempt_timeout_secs <= Self::max_attempt_timeout().as_secs()
     }
 
-    /// Attempt limit for background transport errors, including the first call.
-    pub fn background_attempts() -> u32 {
-        crate::request_policy::BACKGROUND_MAX_RETRIES.saturating_add(1)
+    pub const fn default_attempt_timeout() -> Duration {
+        crate::request_policy::OFF_PATH_STREAM_ATTEMPT_TIMEOUT
+    }
+
+    pub const fn max_attempt_timeout() -> Duration {
+        crate::request_policy::OFF_PATH_STREAM_ATTEMPT_TIMEOUT_MAX
+    }
+}
+
+impl Default for BackgroundStreamBudget {
+    fn default() -> Self {
+        Self {
+            attempt_timeout: Self::default_attempt_timeout(),
+        }
     }
 }
 
@@ -157,8 +163,8 @@ impl LlmProviderWrapper {
         }
     }
 
-    /// Bind non-streaming completions, including summary requests and their
-    /// retry waits, to the lifetime of a caller-owned turn.
+    /// Bind completions and off-path streams, including their retry waits, to a
+    /// caller-owned turn.
     pub fn with_completion_cancel(&self, cancel: CancellationToken) -> Self {
         Self {
             completion_cancel: Some(cancel),
@@ -750,37 +756,24 @@ fn hook_invoke_metadata(hook_span: &TraceSpanHandle) -> HookInvokeMetadata {
 }
 
 impl LlmProviderWrapper {
-    async fn complete_with_retry(
-        &self,
-        request: &LlmRequest,
-        budget: RetryBudget,
-    ) -> Result<LlmResponse, LlmError> {
-        match budget {
-            RetryBudget::Foreground => match self.transport_policy() {
-                Some(policy) => {
-                    crate::request_policy::run_with_budget(
-                        |_| self.inner.complete(request),
-                        crate::request_policy::RetryPolicy {
-                            attempt_budget: policy.attempt_timeout,
-                            overall_budget: policy.overall_timeout,
-                            max_retries: policy.retry_count,
-                            rate_limit_retries: policy.retry_count,
-                            backoff_cap: None,
-                            timeout_hint: crate::request_policy::TimeoutHint::None,
-                        },
-                        || true,
-                    )
-                    .await
-                }
-                None => crate::request_policy::run(|_| self.inner.complete(request)).await,
-            },
-            RetryBudget::Background { attempt_timeout } => {
-                crate::request_policy::run_background_with_budget(
+    async fn complete_with_retry(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        match self.transport_policy() {
+            Some(policy) => {
+                crate::request_policy::run_with_budget(
                     |_| self.inner.complete(request),
-                    attempt_timeout,
+                    crate::request_policy::RetryPolicy {
+                        attempt_budget: policy.attempt_timeout,
+                        overall_budget: policy.overall_timeout,
+                        max_retries: policy.retry_count,
+                        rate_limit_retries: policy.retry_count,
+                        backoff_cap: None,
+                        timeout_hint: crate::request_policy::TimeoutHint::None,
+                    },
+                    || true,
                 )
                 .await
             }
+            None => crate::request_policy::run(|_| self.inner.complete(request)).await,
         }
     }
 
@@ -792,12 +785,7 @@ impl LlmProviderWrapper {
     ) -> Result<LlmResponse, LlmError> {
         let call = |attempt| {
             if attempt > 0 {
-                on_chunk(StreamChunk {
-                    reset: true,
-                    delta_text: None,
-                    delta_reasoning: None,
-                    delta_tool_call: None,
-                });
+                on_chunk(reset_chunk());
             }
             self.inner.complete_stream(request, on_chunk)
         };
@@ -822,6 +810,22 @@ impl LlmProviderWrapper {
         }
     }
 
+    async fn complete_stream_background_with_retry(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        budget: BackgroundStreamBudget,
+    ) -> Result<LlmResponse, LlmError> {
+        let call = |attempt| {
+            if attempt > 0 {
+                on_chunk(reset_chunk());
+            }
+            self.inner
+                .complete_stream_discarding_deltas(request, on_chunk)
+        };
+        crate::request_policy::run_stream_background(call, budget.attempt_timeout).await
+    }
+
     pub async fn complete_scoped(
         &self,
         runtime_view: Option<&dyn RuntimeView>,
@@ -830,32 +834,35 @@ impl LlmProviderWrapper {
         self.run_scoped_lifecycle::<std::future::Pending<()>>(
             runtime_view,
             request,
-            ScopedCall::Complete {
-                budget: RetryBudget::Foreground,
-            },
-        )
-        .await
-    }
-
-    /// Non-streaming completion with an explicit retry-budget profile. Use
-    /// [`RetryBudget::Background`] for off-path work (compaction, memory
-    /// summary) so a hung upstream cannot hold a worker for the foreground
-    /// budget.
-    pub async fn complete_with_budget(
-        &self,
-        request: &LlmRequest,
-        budget: RetryBudget,
-    ) -> Result<LlmResponse, LlmError> {
-        self.run_scoped_lifecycle::<std::future::Pending<()>>(
-            None,
-            request,
-            ScopedCall::Complete { budget },
+            ScopedCall::Complete,
         )
         .await
     }
 
     pub async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
         self.complete_scoped(None, request).await
+    }
+
+    /// Streaming completion for off-path work (context compaction): honors
+    /// [`RequestPolicy::background_max_tokens`] and the turn token.
+    pub async fn complete_stream_background(
+        &self,
+        request: &LlmRequest,
+        budget: BackgroundStreamBudget,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        if !self.capabilities().supports_streaming {
+            return Err(LlmError::ConfigError(format!(
+                "off-path completion requires streaming, but provider {} does not support it",
+                self.capabilities().model_name
+            )));
+        }
+        self.run_scoped_lifecycle::<std::future::Pending<()>>(
+            None,
+            request,
+            ScopedCall::BackgroundStream { on_chunk, budget },
+        )
+        .await
     }
 
     pub async fn complete_stream_scoped(
@@ -919,7 +926,10 @@ impl LlmProviderWrapper {
     where
         Fut: std::future::Future<Output = ()>,
     {
-        let is_stream = matches!(call, ScopedCall::StreamWithCancel { .. });
+        let is_stream = matches!(
+            call,
+            ScopedCall::StreamWithCancel { .. } | ScopedCall::BackgroundStream { .. }
+        );
         let runtime_view = runtime_view.or(self.default_runtime_view.as_deref());
         // Lazy clone: only copy the request when pre-hooks are configured
         // (they may mutate it). Otherwise pass the original by reference,
@@ -931,9 +941,9 @@ impl LlmProviderWrapper {
             None
         };
         let max_tokens = match &call {
-            ScopedCall::Complete {
-                budget: RetryBudget::Background { .. },
-            } => self.request_policy.and_then(|p| p.background_max_tokens),
+            ScopedCall::BackgroundStream { .. } => {
+                self.request_policy.and_then(|p| p.background_max_tokens)
+            }
             _ if runtime_view.is_some() => self.turn_max_tokens,
             _ => None,
         };
@@ -1005,9 +1015,8 @@ impl LlmProviderWrapper {
 
         let outcome = match (output_validation, call) {
             (Err(error), _) => ScopedCallOutcome::Response(Err(error)),
-            (Ok(()), ScopedCall::Complete { budget }) => {
-                let completion =
-                    self.observe(self.complete_with_retry(effective_request_ref, budget));
+            (Ok(()), ScopedCall::Complete) => {
+                let completion = self.observe(self.complete_with_retry(effective_request_ref));
                 match self.completion_cancel.as_ref() {
                     Some(cancel) => tokio::select! {
                         biased;
@@ -1025,32 +1034,30 @@ impl LlmProviderWrapper {
                     can_retry,
                 },
             ) => {
-                let traced_on_chunk = |chunk: StreamChunk| {
-                    if let Some(stats) = stream_stats.as_ref() {
-                        if let Ok(mut stats) = stats.lock() {
-                            stats.chunk_count += 1;
-                            if let Some(text) = chunk.delta_text.as_ref() {
-                                stats.text_bytes += text.len();
-                            }
-                            if chunk.delta_tool_call.is_some() {
-                                stats.saw_tool_call_delta = true;
-                            }
-                        }
-                    }
-                    on_chunk(chunk);
-                };
+                let chunk_sink = traced_on_chunk(stream_stats.as_ref(), on_chunk);
                 // biased: poll the stream first, so a response that completed at the
                 // same instant cancellation fired is still delivered in full instead
                 // of being discarded for a synthesized partial.
                 tokio::select! {
                     biased;
-                    result = self.observe(self.complete_stream_with_retry(effective_request_ref, &traced_on_chunk, can_retry)) => match result {
-                        // A provider-side Cancelled is treated like the user
-                        // cancellation here: both skip error hooks.
-                        Err(LlmError::Cancelled) => ScopedCallOutcome::Cancelled,
-                        other => ScopedCallOutcome::Response(other),
-                    },
+                    result = self.observe(self.complete_stream_with_retry(effective_request_ref, &chunk_sink, can_retry)) => stream_outcome(result),
                     _ = cancel => ScopedCallOutcome::Cancelled,
+                }
+            }
+            (Ok(()), ScopedCall::BackgroundStream { on_chunk, budget }) => {
+                let chunk_sink = traced_on_chunk(stream_stats.as_ref(), on_chunk);
+                let stream = self.observe(self.complete_stream_background_with_retry(
+                    effective_request_ref,
+                    &chunk_sink,
+                    budget,
+                ));
+                match self.completion_cancel.as_ref() {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        result = stream => stream_outcome(result),
+                        _ = cancel.cancelled() => ScopedCallOutcome::Cancelled,
+                    },
+                    None => stream_outcome(stream.await),
                 }
             }
         };
@@ -1257,9 +1264,7 @@ where
 /// How the provider call is executed inside
 /// [`LlmProviderWrapper::run_scoped_lifecycle`].
 enum ScopedCall<'a, Fut> {
-    /// Plain (non-streaming) call via `complete_with_retry`, using `budget`
-    /// to pick the retry profile.
-    Complete { budget: RetryBudget },
+    Complete,
     /// Streaming call via `complete_stream_with_retry`, raced against a
     /// caller-supplied cancellation future.
     StreamWithCancel {
@@ -1267,6 +1272,47 @@ enum ScopedCall<'a, Fut> {
         cancel: Fut,
         can_retry: &'a (dyn Fn() -> bool + Sync),
     },
+    /// Off-path streaming call, raced against the turn cancellation token.
+    BackgroundStream {
+        on_chunk: &'a (dyn Fn(StreamChunk) + Send + Sync),
+        budget: BackgroundStreamBudget,
+    },
+}
+
+/// The chunk that tells a caller to discard what a failed attempt emitted.
+fn reset_chunk() -> StreamChunk {
+    StreamChunk {
+        reset: true,
+        delta_text: None,
+        delta_reasoning: None,
+        delta_tool_call: None,
+    }
+}
+
+fn traced_on_chunk<'a>(
+    stats: Option<&'a Mutex<StreamTraceStats>>,
+    on_chunk: &'a (dyn Fn(StreamChunk) + Send + Sync),
+) -> impl Fn(StreamChunk) + Send + Sync + 'a {
+    move |chunk: StreamChunk| {
+        if let Some(mut stats) = stats.and_then(|stats| stats.lock().ok()) {
+            stats.chunk_count += 1;
+            if let Some(text) = chunk.delta_text.as_ref() {
+                stats.text_bytes += text.len();
+            }
+            if chunk.delta_tool_call.is_some() {
+                stats.saw_tool_call_delta = true;
+            }
+        }
+        on_chunk(chunk);
+    }
+}
+
+/// A provider-side `Cancelled` skips error hooks like a user cancellation.
+fn stream_outcome(result: Result<LlmResponse, LlmError>) -> ScopedCallOutcome {
+    match result {
+        Err(LlmError::Cancelled) => ScopedCallOutcome::Cancelled,
+        other => ScopedCallOutcome::Response(other),
+    }
 }
 
 /// Outcome of the provider call itself, distinguishing a user cancellation
@@ -1322,6 +1368,21 @@ impl LlmProvider for LlmProviderWrapper {
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
         LlmProviderWrapper::complete_stream(self, request, on_chunk).await
+    }
+
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        // A nested wrapper must keep the off-path contract.
+        LlmProviderWrapper::complete_stream_background(
+            self,
+            request,
+            BackgroundStreamBudget::default(),
+            on_chunk,
+        )
+        .await
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {

@@ -375,6 +375,20 @@ impl LlmProvider for MeteredProvider {
         check_tool_names(request, result)
     }
 
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        let attempt = self.attempt();
+        let result = self
+            .inner
+            .complete_stream_discarding_deltas(request, on_chunk)
+            .await;
+        attempt.finish(&result);
+        check_tool_names(request, result)
+    }
+
     fn capabilities(&self) -> &ProviderCapabilities {
         self.inner.capabilities()
     }

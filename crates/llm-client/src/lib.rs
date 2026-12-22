@@ -26,9 +26,9 @@ pub use error::{LlmError, ModelFailure};
 pub use auth::{AuthCredential, AuthPool, AuthState, InMemoryAuthPool};
 pub use auth::{AuthStore, AuthStoreError, InMemoryAuthStore};
 pub use factory::{
-    create_llm_provider, create_llm_provider_from_resolved, FlatLlmConnection,
-    FlatLlmConnectionTarget, LlmModelEntry, LlmProviderConfig, LlmProviderWrapper,
-    RequestHeadersConfig, RequestPolicy, RetryBudget,
+    create_llm_provider, create_llm_provider_from_resolved, BackgroundStreamBudget,
+    FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry, LlmProviderConfig,
+    LlmProviderWrapper, RequestHeadersConfig, RequestPolicy,
 };
 pub use models::{
     create_model_catalog, resolve_model_context_length, ModelCatalog, ModelContextResolution,

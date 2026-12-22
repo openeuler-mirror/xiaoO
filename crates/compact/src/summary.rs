@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use agent_contracts::TokenEstimator;
 use agent_llm::{ChatMessageExt, CompletionConfigExt, LlmRequestExt, MessageRoleExt};
 use agent_types::{
     ChatMessage, CompletionConfig, ContentBlock, LlmError, LlmRequest, ResponseFormat, StopReason,
 };
-use llm_client::{LlmProviderWrapper, RetryBudget};
+use llm_client::{BackgroundStreamBudget, LlmProviderWrapper};
 use serde::{Deserialize, Serialize};
 
 use crate::{CompactError, CompactResult};
@@ -14,20 +13,23 @@ use crate::{CompactError, CompactResult};
 /// Floor for the timeout hint's suggested value.
 const MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS: u64 = 300;
 
-/// Timeouts map to the hinted variant; other errors pass through.
 fn map_summary_llm_error(error: LlmError, timeout_secs: u64) -> CompactError {
-    if error.is_timeout() {
-        CompactError::SummaryLlmTimeout {
+    match error {
+        LlmError::RetryExhausted {
+            attempts,
+            timed_out: true,
+            attempt_budget_exhausted: true,
+            ..
+        } => CompactError::SummaryLlmTimeout {
             source: error,
             timeout_secs,
-            attempts: RetryBudget::background_attempts(),
+            attempts,
             suggestion_secs: timeout_secs
                 .saturating_mul(2)
                 .max(MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS)
                 .min(crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS),
-        }
-    } else {
-        CompactError::Llm(error)
+        },
+        other => CompactError::Llm(other),
     }
 }
 
@@ -35,13 +37,18 @@ fn map_summary_llm_error(error: LlmError, timeout_secs: u64) -> CompactError {
 pub struct SummaryCompressionBudget {
     pub max_summary_tokens: usize,
     pub preserve_tail_messages: usize,
-    /// Per-attempt timeout for the summary LLM call.
+    /// Per-attempt timeout for the streamed summary LLM call.
     #[serde(default = "crate::defaults::default_summary_llm_attempt_timeout_secs")]
     pub llm_attempt_timeout_secs: u64,
 }
 
 impl SummaryCompressionBudget {
     pub fn validate(&self) -> CompactResult<()> {
+        self.stream_budget().map(|_| ())
+    }
+
+    /// Validate every field and return the budget the summary call runs under.
+    pub fn stream_budget(&self) -> CompactResult<BackgroundStreamBudget> {
         if self.max_summary_tokens == 0 {
             return Err(CompactError::InvalidConfiguration {
                 message: "max_summary_tokens must be greater than zero".to_string(),
@@ -54,18 +61,14 @@ impl SummaryCompressionBudget {
             });
         }
 
-        if self.llm_attempt_timeout_secs == 0
-            || self.llm_attempt_timeout_secs > crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
-        {
-            return Err(CompactError::InvalidConfiguration {
+        BackgroundStreamBudget::from_secs(self.llm_attempt_timeout_secs).map_err(|_| {
+            CompactError::InvalidConfiguration {
                 message: format!(
                     "llm_attempt_timeout_secs must be in 1..={}",
                     crate::defaults::MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS
                 ),
-            });
-        }
-
-        Ok(())
+            }
+        })
     }
 }
 
@@ -128,7 +131,7 @@ pub async fn summarize_messages_with_previous(
     provider: &LlmProviderWrapper,
     request_config: &CompletionConfig,
 ) -> CompactResult<SummaryCompressionResult> {
-    budget.validate()?;
+    let stream_budget = budget.stream_budget()?;
     request_config
         .validate()
         .map_err(|error| CompactError::InvalidConfiguration {
@@ -175,11 +178,11 @@ pub async fn summarize_messages_with_previous(
             retry,
         )?;
         let response = provider
-            .complete_with_budget(
+            .complete_stream_background(
                 &request,
-                RetryBudget::Background {
-                    attempt_timeout: Duration::from_secs(budget.llm_attempt_timeout_secs),
-                },
+                stream_budget,
+                // Deltas only serve liveness.
+                &|_| {},
             )
             .await
             .map_err(|error| map_summary_llm_error(error, budget.llm_attempt_timeout_secs))?;

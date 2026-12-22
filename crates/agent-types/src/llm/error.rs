@@ -50,6 +50,8 @@ pub enum LlmError {
         message: String,
         /// Whether the last attempt failed as a timeout.
         timed_out: bool,
+        /// Whether the per-attempt budget, not a read deadline, cut the last attempt short.
+        attempt_budget_exhausted: bool,
     },
 
     #[error("cancelled")]

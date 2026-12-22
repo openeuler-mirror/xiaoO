@@ -18,7 +18,7 @@ fn reports_defaults_without_section_and_configured_attempt_timeout() {
     assert!(!report.configured);
     assert!(report.valid);
     assert_eq!(report.effective.blocking_ratio, 0.9);
-    assert_eq!(report.effective.summary_llm_attempt_timeout_secs, 120);
+    assert_eq!(report.effective.summary_llm_attempt_timeout_secs, 600);
     assert!(!report
         .configured_fields
         .contains(&"summary_llm_attempt_timeout_secs"));

@@ -62,6 +62,9 @@ impl From<CompactError> for CompressionError {
             CompactError::Llm(LlmError::Cancelled) => {
                 CompressionError::Failed("summary cancelled".into())
             }
+            CompactError::Llm(error) if error.is_timeout() => CompressionError::Failed(
+                "llm error: summary model request timeout inside an attempt: a streaming read deadline may have fired; raise XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS / XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS, or [compact] summary_llm_attempt_timeout_secs if the whole attempt ran out".into(),
+            ),
             CompactError::Llm(_) => CompressionError::Failed("summary model request failed".into()),
             CompactError::BoundaryNotFound { .. } => {
                 CompressionError::Failed("compaction boundary not found".into())

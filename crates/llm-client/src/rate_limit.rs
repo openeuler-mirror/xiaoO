@@ -294,6 +294,17 @@ impl LlmProvider for GatedProvider {
         self.inner.complete_stream(request, on_chunk).await
     }
 
+    async fn complete_stream_discarding_deltas(
+        &self,
+        request: &LlmRequest,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        let _gate = self.limiter.acquire().await;
+        self.inner
+            .complete_stream_discarding_deltas(request, on_chunk)
+            .await
+    }
+
     fn capabilities(&self) -> &ProviderCapabilities {
         self.inner.capabilities()
     }
