@@ -499,6 +499,47 @@ fn linux_dynsandbox_checks_enforce_configured_roots() {
     assert_eq!(denial.isolation, "linux_dynsandbox");
 }
 
+#[test]
+fn filesystem_root_detection_covers_unix_roots() {
+    assert!(is_filesystem_root(Path::new("/")));
+    assert!(is_filesystem_root(Path::new("//")));
+    assert!(!is_filesystem_root(Path::new("/tmp")));
+    assert_eq!(
+        write_grant_root(Path::new("/top-level.txt")),
+        PathBuf::from("/top-level.txt")
+    );
+    assert!(!is_authorizable_write_target(Path::new("/")));
+
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Write,
+        path: "/".to_string(),
+    };
+    let error = policy()
+        .grant(SandboxPermissionGrantRequest {
+            denial,
+            scope: SandboxPermissionScope::Once,
+        })
+        .expect_err("a root write grant must be rejected");
+    assert!(matches!(error, OperationError::InvalidPath { .. }));
+}
+
+#[cfg(windows)]
+#[test]
+fn filesystem_root_detection_covers_windows_drive_and_unc_roots() {
+    assert!(is_filesystem_root(Path::new("C:\\")));
+    assert!(is_filesystem_root(Path::new("\\\\server\\share")));
+    assert!(is_filesystem_root(Path::new("\\\\server\\share\\")));
+    assert!(!is_filesystem_root(Path::new("C:\\dir")));
+    assert_eq!(
+        write_grant_root(Path::new("C:\\top-level.txt")),
+        PathBuf::from("C:\\top-level.txt")
+    );
+    assert!(!is_authorizable_write_target(Path::new("C:\\")));
+}
+
 impl super::LocalBackendPolicy {
     pub(crate) fn test_isolated(
         isolation_name: &str,

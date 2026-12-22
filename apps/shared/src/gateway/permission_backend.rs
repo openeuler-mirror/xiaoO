@@ -24,10 +24,14 @@ use agent_contracts::backend::{
 use agent_contracts::InteractionHandle;
 use agent_types::interaction::{InteractionRequest, InteractionResponse};
 use async_trait::async_trait;
+use operation_backend::{
+    is_filesystem_root, normalize_absolute_host_path, normalize_for_write, write_grant_root,
+};
 
 const ALLOW_ONCE: &str = "Allow once";
 const ALLOW_SESSION: &str = "Allow for this session";
-const ALLOW_SIMILAR_BASH_SESSION: &str = "Allow similar bash commands for this path";
+const ALLOW_SIMILAR_BASH_SESSION_PREFIX: &str = "Allow similar bash commands for ";
+const SIMILAR_BASH_RULE_RECORD_FAILURE_NOTICE: &str = "未能记录同类规则，仅本次放行";
 const DENY: &str = "Deny";
 const MAX_SANDBOX_PERMISSION_RETRIES: usize = 6;
 
@@ -455,21 +459,28 @@ async fn grant_after_permission(
     previous_denial: Option<&SandboxPolicyDenial>,
     cleanup: &mut PermissionGrantCleanup,
 ) -> Result<(), OperationError> {
-    let scope = if context_matches_auto_approval(context, denial) {
+    let evaluation = evaluate_permission_context(context, denial).await;
+    let scope = if evaluation.auto_approved {
         SandboxPermissionScope::Once
     } else {
         match tool::current_sandbox_permission_scope() {
             Some(scope) => scope,
             None => {
-                match request_permission(interaction, denial, context, previous_denial).await? {
+                match request_permission(
+                    interaction,
+                    denial,
+                    context,
+                    previous_denial,
+                    evaluation.similar_rule,
+                )
+                .await?
+                {
                     PermissionDecision::Grant(scope) => {
                         let _ = tool::approve_current_sandbox_permission(scope);
                         scope
                     }
-                    PermissionDecision::AllowSimilarBashForSession => {
-                        if let Some(PermissionRequestContext::Bash { command, rules }) = context {
-                            rules.add(command, denial);
-                        }
+                    PermissionDecision::AllowSimilarBashForSession(rule) => {
+                        add_similar_bash_rule(context, rule);
                         SandboxPermissionScope::Once
                     }
                 }
@@ -507,12 +518,18 @@ enum PermissionRequestContext {
 
 enum PermissionDecision {
     Grant(SandboxPermissionScope),
-    AllowSimilarBashForSession,
+    AllowSimilarBashForSession(BashSandboxApprovalRule),
 }
 
 #[derive(Default)]
 struct BashSandboxApprovalRules {
     rules: Mutex<Vec<BashSandboxApprovalRule>>,
+}
+
+#[derive(Default)]
+struct PermissionEvaluation {
+    auto_approved: bool,
+    similar_rule: Option<BashSandboxApprovalRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,49 +544,105 @@ struct BashSandboxApprovalRule {
 }
 
 impl BashSandboxApprovalRules {
-    fn add(&self, command: &str, denial: &SandboxPolicyDenial) {
-        let Some(rule) = BashSandboxApprovalRule::from_denial(command, denial) else {
-            return;
+    fn add(&self, rule: BashSandboxApprovalRule) -> bool {
+        let Ok(mut rules) = self.rules.lock() else {
+            return false;
         };
-        if let Ok(mut rules) = self.rules.lock() {
-            if !rules.iter().any(|existing| existing == &rule) {
-                rules.push(rule);
-            }
+        if !rules.iter().any(|existing| existing == &rule) {
+            rules.push(rule);
         }
+        true
     }
 
     fn matches(&self, command: &str, denial: &SandboxPolicyDenial) -> bool {
         if denial.capability == SandboxPermissionCapability::ExecRuntime {
             return false;
         }
-        let path = Path::new(denial.path.as_str());
-        if !path.is_absolute() {
+        let Some(path) = denial_grant_path(denial.path.as_str()) else {
             return false;
-        }
+        };
+        self.matches_normalized(command, denial.capability, path.as_path())
+    }
+
+    fn matches_normalized(
+        &self,
+        command: &str,
+        capability: SandboxPermissionCapability,
+        path: &Path,
+    ) -> bool {
         self.rules
             .lock()
             .map(|rules| {
                 rules.iter().any(|rule| {
-                    rule.capability == denial.capability
+                    rule.capability == capability
                         && command.starts_with(rule.command_prefix.as_str())
                         && path_is_within(path, rule.granted_root.as_path())
                 })
             })
             .unwrap_or(false)
     }
+
+    /// Normalize the denial once and derive both the auto-approval decision and
+    /// the candidate rule offered to the operator from that single result.
+    fn evaluate(&self, command: &str, denial: &SandboxPolicyDenial) -> PermissionEvaluation {
+        let path = denial_grant_path(denial.path.as_str());
+        let auto_approved = path
+            .as_deref()
+            .map(|path| self.matches_normalized(command, denial.capability, path))
+            .unwrap_or(false);
+        let similar_rule = path.as_deref().and_then(|path| {
+            BashSandboxApprovalRule::from_denial_with_normalized_path(command, denial, path)
+        });
+        PermissionEvaluation {
+            auto_approved,
+            similar_rule,
+        }
+    }
+}
+
+/// Resolve the denied path through the policy-side normalizer and reject a
+/// symlink jump: the prompt shows `denial.path`, so a grant root that resolves
+/// elsewhere would authorize more than the operator agreed to.
+fn denial_grant_path(raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    let lexical = normalize_absolute_host_path(path).ok()?;
+    let resolved = normalize_for_write(path).ok()?;
+    if resolved != lexical {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// The root of a "similar bash commands for this path" rule. Root itself is
+/// never offerable (it would auto-approve every absolute path). Otherwise use
+/// the same grant-root policy as the local sandbox: directories grant
+/// themselves, files grant their parent, and a top-level file grants itself
+/// instead of `/`. A not-yet-created path has no directory bit in the denial;
+/// like the policy layer it uses the parent, while a root parent still falls
+/// back to the path itself.
+fn bash_grant_root(path: &Path) -> Option<PathBuf> {
+    if is_filesystem_root(path) {
+        return None;
+    }
+    Some(write_grant_root(path))
 }
 
 impl BashSandboxApprovalRule {
     fn from_denial(command: &str, denial: &SandboxPolicyDenial) -> Option<Self> {
+        let path = denial_grant_path(denial.path.as_str())?;
+        Self::from_denial_with_normalized_path(command, denial, path.as_path())
+    }
+
+    fn from_denial_with_normalized_path(
+        command: &str,
+        denial: &SandboxPolicyDenial,
+        path: &Path,
+    ) -> Option<Self> {
         if denial.capability == SandboxPermissionCapability::ExecRuntime {
             return None;
         }
-        let path = Path::new(denial.path.as_str());
-        if !path.is_absolute() {
-            return None;
-        }
         let command_prefix = bash_command_prefix_for_denial(command, denial.path.as_str())?;
-        let granted_root = path.parent()?.to_path_buf();
+        let granted_root = bash_grant_root(path)?;
         Some(Self {
             command_prefix,
             granted_root,
@@ -578,13 +651,24 @@ impl BashSandboxApprovalRule {
     }
 }
 
-fn context_matches_auto_approval(
+async fn evaluate_permission_context(
     context: Option<&PermissionRequestContext>,
     denial: &SandboxPolicyDenial,
-) -> bool {
+) -> PermissionEvaluation {
     match context {
-        Some(PermissionRequestContext::Bash { command, rules }) => rules.matches(command, denial),
-        None => false,
+        Some(PermissionRequestContext::Bash { command, rules }) => {
+            let command = command.clone();
+            let rules = Arc::clone(rules);
+            let denial = denial.clone();
+            match tokio::task::spawn_blocking(move || rules.evaluate(&command, &denial)).await {
+                Ok(evaluation) => evaluation,
+                Err(error) => {
+                    tracing::warn!("permission evaluation blocked task failed: {error}");
+                    PermissionEvaluation::default()
+                }
+            }
+        }
+        None => PermissionEvaluation::default(),
     }
 }
 
@@ -593,11 +677,13 @@ async fn request_permission(
     denial: &SandboxPolicyDenial,
     context: Option<&PermissionRequestContext>,
     previous_denial: Option<&SandboxPolicyDenial>,
+    similar_rule: Option<BashSandboxApprovalRule>,
 ) -> Result<PermissionDecision, OperationError> {
+    let similar_label = similar_rule.as_ref().map(similar_bash_option_label);
     let response = interaction
         .ask(&InteractionRequest::Choice {
-            prompt: permission_prompt(denial, context, previous_denial),
-            options: permission_options(denial, context),
+            prompt: permission_prompt(denial, context, previous_denial, similar_rule.as_ref()),
+            options: permission_options(denial, similar_rule.as_ref()),
             allow_custom_input: false,
             source: None,
         })
@@ -614,10 +700,14 @@ async fn request_permission(
             Ok(PermissionDecision::Grant(SandboxPermissionScope::Session))
         }
         InteractionResponse::Choice { value: Some(value) }
-            if value == ALLOW_SIMILAR_BASH_SESSION
-                && can_offer_similar_bash_approval(denial, context) =>
+            if similar_label.as_deref() == Some(value.as_str()) =>
         {
-            Ok(PermissionDecision::AllowSimilarBashForSession)
+            match similar_rule {
+                Some(rule) => Ok(PermissionDecision::AllowSimilarBashForSession(rule)),
+                None => Err(OperationError::SandboxPolicyDenied {
+                    denial: denial.clone(),
+                }),
+            }
         }
         _ => Err(OperationError::SandboxPolicyDenied {
             denial: denial.clone(),
@@ -629,6 +719,7 @@ fn permission_prompt(
     denial: &SandboxPolicyDenial,
     context: Option<&PermissionRequestContext>,
     previous_denial: Option<&SandboxPolicyDenial>,
+    similar_rule: Option<&BashSandboxApprovalRule>,
 ) -> String {
     let tool_name = tool::current_tool_name().unwrap_or_else(|| denial.operation.clone());
     let isolation = isolation_display_name(denial.isolation.as_str());
@@ -654,34 +745,53 @@ fn permission_prompt(
             ));
         }
     }
+    if let Some(rule) = similar_rule {
+        prompt.push_str(&format!(
+            "\n\nSimilar bash commands would cover: {}",
+            rule.granted_root.display()
+        ));
+    }
     prompt
 }
 
 fn permission_options(
     denial: &SandboxPolicyDenial,
-    context: Option<&PermissionRequestContext>,
+    similar_rule: Option<&BashSandboxApprovalRule>,
 ) -> Vec<String> {
     if denial.capability == SandboxPermissionCapability::ExecRuntime {
         return vec![ALLOW_ONCE.to_string(), DENY.to_string()];
     }
     let mut options = vec![ALLOW_ONCE.to_string(), ALLOW_SESSION.to_string()];
-    if can_offer_similar_bash_approval(denial, context) {
-        options.push(ALLOW_SIMILAR_BASH_SESSION.to_string());
+    if let Some(rule) = similar_rule {
+        options.push(similar_bash_option_label(rule));
     }
     options.push(DENY.to_string());
     options
 }
 
-fn can_offer_similar_bash_approval(
-    denial: &SandboxPolicyDenial,
+fn similar_bash_option_label(rule: &BashSandboxApprovalRule) -> String {
+    format!(
+        "{ALLOW_SIMILAR_BASH_SESSION_PREFIX}{}",
+        rule.granted_root.display()
+    )
+}
+
+fn similar_bash_rule_record_failure_notice() -> &'static str {
+    SIMILAR_BASH_RULE_RECORD_FAILURE_NOTICE
+}
+
+fn add_similar_bash_rule(
     context: Option<&PermissionRequestContext>,
+    rule: BashSandboxApprovalRule,
 ) -> bool {
-    match context {
-        Some(PermissionRequestContext::Bash { command, .. }) => {
-            BashSandboxApprovalRule::from_denial(command, denial).is_some()
-        }
+    let recorded = match context {
+        Some(PermissionRequestContext::Bash { rules, .. }) => rules.add(rule),
         None => false,
+    };
+    if !recorded {
+        tracing::warn!("{SIMILAR_BASH_RULE_RECORD_FAILURE_NOTICE}");
     }
+    recorded
 }
 
 fn bash_command_prefix_for_denial(command: &str, denied_path: &str) -> Option<String> {
