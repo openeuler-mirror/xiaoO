@@ -529,11 +529,11 @@ case-insensitive throughout (ids are lowercased). When the list is
 non-empty, startup fails if the resolved default is not in the list
 (`agents.default_agent_id validation failed`).
 
-> **`[[agents.list]]` fields beyond `id` are daemon-side fields.** The TUI's
-> `AgentConfig` (`apps/endside/src/support/config.rs`) parses `id`,
-> `default`, `workspace`, `profile_id` and `system_prompt` — mirroring the
-> daemon's `AgentConfig` (`apps/serverside/src/daemon_config.rs`) — but the
-> TUI only consumes `id` and `default`. The daemon-only fields are parsed
+> **`[[agents.list]]` fields beyond `id` are daemon-side fields.** The shared
+> `AgentConfig` (`apps/shared/src/config_sections.rs`, used by both the TUI and
+> the daemon) parses `id`, `default`, `workspace`, `profile_id` and
+> `system_prompt` — but the TUI only consumes `id` and `default`. The
+> daemon-only fields are parsed
 > and re-serialized unchanged so that a TUI rewrite of config.toml (e.g.
 > applying a `/connect` provider change) never strips fields the daemon
 > depends on, never materializes an absent `default_agent_id` key (which
@@ -792,6 +792,13 @@ The TUI argument parser accepts **only** `--config` / `-c`, `--mcp-config`,
 `unsupported argument "..."` and a non-zero exit — in particular
 `xiaoo --debug` does **not** exist and fails
 (`apps/endside/src/main.rs`).
+
+`--config` / `-c` > `XIAOO_CONFIG` > platform default
+(`~/.config/xiaoo/config.toml`, or `%APPDATA%\xiaoo\config.toml` on Windows)
+is resolved by the shared `xiaoo_shared::config` module, the same one used by
+CLI and Daemon. A missing file named by `--config` or `XIAOO_CONFIG` is an
+error; only a missing platform-default config skips the file-backed load
+(bootstrap then reports `config file not found`).
 
 ---
 

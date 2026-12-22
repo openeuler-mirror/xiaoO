@@ -8,7 +8,10 @@ supports text conversations. The launcher can enable client-side workspace tools
 
 Install from the workspace with `cargo install --locked --path apps/endside`.
 Launch `xiaoo acp` to use the model from `XIAOO_CONFIG` or, if unset,
-`~/.config/xiaoo/config.toml` on Linux. ACP uses the active `[llm]` model
+`~/.config/xiaoo/config.toml` on Linux (`%APPDATA%\xiaoo\config.toml` on
+Windows). This path is resolved by the same `xiaoo_shared::config` lookup
+order as CLI/TUI/Daemon; a `XIAOO_CONFIG` path that does not exist reports
+that the user model config is unavailable. ACP uses the active `[llm]` model
 (or the first `[[llm.models]]` entry) as the `default` profile, and loads
 credentials through the usual xiaoO secret store and environment. A missing
 model or required credential is reported when opening or importing a session.

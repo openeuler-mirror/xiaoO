@@ -65,7 +65,7 @@ whether a key is required, and model-catalog support.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `--config <PATH>` | Path to configuration file (also supports `XIAOO_CONFIG` environment variable, falling back to `~/.config/xiaoo/config.toml`) | Auto-detect |
+| `--config <PATH>` | Path to configuration file. Lookup order is `--config` > `XIAOO_CONFIG` > platform default (`~/.config/xiaoo/config.toml`, or `%APPDATA%\xiaoo\config.toml` on Windows). The daemon no longer falls back to the current directory's `config.toml`. A path supplied by `--config` or `XIAOO_CONFIG` must exist. | Auto-detect |
 | `--mcp-config <PATH>` | Path to an additional MCP server descriptor file | — |
 | `--host <HOST>` | Bind address for the runtime API. A non-loopback address requires configured bearer auth (see below). | `127.0.0.1` |
 | `--port <PORT>` | Listen port for the runtime API | `18080` |
@@ -364,11 +364,20 @@ ignore the client cwd for now (see `[server.operation_backend]` below).
 
 > **There is no `model` field on `[[agents.list]]`.** `AgentConfig` has exactly
 > `id`, `default`, `workspace`, `profile_id` and `system_prompt`
-> (`apps/serverside/src/daemon_config.rs`). To give an agent a model,
-> point `profile_id` at an `[llm.profiles.<id>]` entry
-> (`apps/serverside/src/daemon_config.rs`). Because the structs do not set
-> `deny_unknown_fields`, a stray `model = "..."` key is **silently ignored**
-> rather than reported.
+> (`apps/shared/src/config_sections.rs`, the shared schema used by both
+> applications). To give an agent a model, point `profile_id` at an
+> `[llm.profiles.<id>]` entry (the daemon validates the reference at load).
+> Because the structs do not set `deny_unknown_fields`, a stray `model = "..."`
+> key is **silently ignored** rather than reported.
+
+Agent id resolution and structural validation come from the shared
+`xiaoo_shared::config_sections::AgentsConfig` schema, so the daemon and TUI
+apply the same id/default rules: ids must be non-empty `[A-Za-z0-9_-]` and
+unique, an explicit `default_agent_id` is trimmed and must name a listed
+agent (a blank value is treated as unset), and at most one entry may set
+`default = true`. The daemon additionally validates each `profile_id` against
+`[llm.profiles]` at load, which the TUI does not. The TUI only lowercases ids
+for local display/routing.
 
 ---
 
@@ -485,23 +494,24 @@ allow_network = false
 
 ### [cron] - Scheduled Jobs
 
-The daemon parses `[cron]` (`apps/serverside/src/daemon_config.rs`) and runs
+The daemon parses `[cron]` using the shared schema
+(`apps/shared/src/config_sections.rs`, re-exported as `CronSectionRaw`) and runs
 jobs described by `jobs.toml` in the jobs directory.
 
 ```toml
 [cron]
-jobs_dir = "~/.config/xiaoo/cron"   # Optional; default ~/.config/xiaoo/cron
+jobs_dir = "~/.config/xiaoo/cron"   # Optional; default <platform config root>/cron
 max_concurrent_jobs = 3             # Optional; default 3
 default_timeout_secs = 3600         # Optional; default 3600
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `jobs_dir` | string | `~/.config/xiaoo/cron` | Directory holding the cron job definitions |
+| `jobs_dir` | string | platform config root `cron/` (Linux/macOS `~/.config/xiaoo/cron`, Windows `%APPDATA%\xiaoo\cron`) | Directory holding the cron job definitions |
 | `max_concurrent_jobs` | integer | `3` | Maximum jobs running at the same time |
 | `default_timeout_secs` | integer | `3600` | Per-job timeout applied when a job sets none |
 
-Defaults: `apps/serverside/src/daemon_config.rs`. Individual jobs are
+Defaults: `apps/shared/src/config_defaults.rs`. Individual jobs are
 declared in `jobs.toml` as top-level `[[job]]` entries with the fields `name`,
 `description`, `cron`, `prompt`, `agent_role`, `timeout_secs`, `enabled`,
 `max_retries`, `retry_delay_secs` (`CronJobsFileRaw` /
