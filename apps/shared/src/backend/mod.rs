@@ -54,6 +54,7 @@ pub use labels::{backend_endpoint_kind, backend_endpoint_str, backend_state_labe
 // underlying process_group internals; `reap_process_groups_within` is the
 // bounded variant for exit paths that skip `Drop`.
 pub use operation_backend::process_group::{reap_process_groups_within, ProcessGroupCleanupGuard};
+pub use sandbox_counter::MAX_ACTIVE_SANDBOXES_PER_KEY as DEFAULT_MAX_SANDBOX_CNT;
 use sandbox_counter::{
     load_global_max_sandbox_cnt, SandboxCounter, SandboxCounterError, SandboxCounterKey,
     MAX_ACTIVE_SANDBOXES_PER_KEY,

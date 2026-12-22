@@ -13,11 +13,11 @@ mod transport;
 mod types;
 
 pub use client::{McpCallResult, McpClient};
-pub use config::{EffectSection, McpSection, McpServerConfig, Transport};
+pub use config::{EffectSection, McpSection, McpServerConfig, Transport, DEFAULT_TIMEOUT_MS};
 pub use error::McpError;
 pub use json_config::{
-    load_json_servers, merge_server_configs, parse_mcp_json, resolve_json_config_path,
-    McpConfigError,
+    load_json_servers, load_json_servers_from_path, merge_server_configs, parse_mcp_json,
+    resolve_json_config_path, McpConfigError,
 };
 pub use transport::McpTransport;
 pub use types::McpToolDef;

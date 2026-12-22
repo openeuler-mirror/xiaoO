@@ -13,11 +13,37 @@
 //! 移除。
 
 pub use mcp::{
-    load_json_servers, merge_server_configs, resolve_json_config_path, McpConfigError, McpSection,
-    McpServerConfig, Transport,
+    load_json_servers, load_json_servers_from_path, merge_server_configs, resolve_json_config_path,
+    McpConfigError, McpSection, McpServerConfig, Transport, DEFAULT_TIMEOUT_MS,
 };
 
 use serde::Serialize;
+use std::path::Path;
+
+/// Load the effective MCP server list: `[mcp].servers` from `config.toml`
+/// merged with the selected JSON config (explicit flag > env > workspace
+/// `.mcp.json` > user `mcp.json`). Single entry for CLI / TUI / Daemon so the
+/// three frontends cannot drift on merge order or the error source path.
+pub fn load_merged_mcp_servers(
+    toml_servers: &[McpServerConfig],
+    explicit_path: Option<&Path>,
+    workspace: &Path,
+    home: Option<&Path>,
+    toml_source: &Path,
+) -> Result<Vec<McpServerConfig>, McpConfigError> {
+    let json_source = resolve_json_config_path(explicit_path, workspace, home);
+    let json_servers = match json_source.as_deref() {
+        Some(path) => load_json_servers_from_path(path)?,
+        None => Vec::new(),
+    };
+    let fallback_json_source = workspace.join(".mcp.json");
+    merge_server_configs(
+        toml_servers.to_vec(),
+        json_servers,
+        toml_source,
+        json_source.as_deref().unwrap_or(&fallback_json_source),
+    )
+}
 
 #[derive(Debug, Serialize)]
 pub struct McpServerStatus {

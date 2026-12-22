@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+/// Default MCP request/handshake timeout (milliseconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
 /// Top-level `[mcp]` configuration section.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpSection {
@@ -66,7 +69,7 @@ impl McpServerConfig {
 }
 
 pub(crate) fn default_timeout_ms() -> u64 {
-    30_000
+    DEFAULT_TIMEOUT_MS
 }
 
 pub(crate) fn validate_fixed_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
