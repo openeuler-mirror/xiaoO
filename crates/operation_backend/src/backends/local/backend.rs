@@ -234,7 +234,7 @@ impl LocalBackendState {
     }
 }
 
-pub(crate) fn normalize_absolute_host_path(path: &Path) -> Result<PathBuf, OperationError> {
+pub fn normalize_absolute_host_path(path: &Path) -> Result<PathBuf, OperationError> {
     if !path.is_absolute() {
         return Err(OperationError::InvalidPath {
             message: format!("path must be absolute: {}", path.display()),

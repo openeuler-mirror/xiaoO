@@ -266,7 +266,7 @@ impl LocalBackendPolicy {
         match capability {
             SandboxPermissionCapability::Read => {
                 let path = normalize_for_read(path)?;
-                if !path.exists() || path == Path::new(std::path::MAIN_SEPARATOR_STR) {
+                if !path.exists() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
                 sandbox_denial_from_result(self.check_read(path.as_path(), operation))
@@ -280,7 +280,7 @@ impl LocalBackendPolicy {
             }
             SandboxPermissionCapability::ExecCwd => {
                 let path = normalize_for_read(path)?;
-                if !path.is_dir() || path == Path::new(std::path::MAIN_SEPARATOR_STR) {
+                if !path.is_dir() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
                 sandbox_denial_from_result(self.check_exec_cwd(path.as_path()))
@@ -388,9 +388,15 @@ impl LocalBackendPolicy {
                 normalize_for_read(Path::new(request.denial.path.as_str()))?
             }
             SandboxPermissionCapability::ExecRuntime => PathBuf::new(),
-            SandboxPermissionCapability::Write => write_grant_root(
-                normalize_for_write(Path::new(request.denial.path.as_str()))?.as_path(),
-            ),
+            SandboxPermissionCapability::Write => {
+                let path = normalize_for_write(Path::new(request.denial.path.as_str()))?;
+                if is_filesystem_root(path.as_path()) {
+                    return Err(OperationError::InvalidPath {
+                        message: format!("refusing to grant filesystem root: {}", path.display()),
+                    });
+                }
+                write_grant_root(path.as_path())
+            }
         };
         let mut store = self.lock_grants()?;
         store.next_id += 1;
@@ -668,7 +674,7 @@ impl BubblewrapArgsBuilder {
         let mut current = PathBuf::new();
         for component in dest.components() {
             current.push(component.as_os_str());
-            if current == Path::new(std::path::MAIN_SEPARATOR_STR) {
+            if is_filesystem_root(current.as_path()) {
                 continue;
             }
             if self.dirs.iter().any(|existing| existing == &current) {
@@ -770,7 +776,7 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
     }
 }
 
-fn normalize_for_write(path: &Path) -> Result<PathBuf, OperationError> {
+pub fn normalize_for_write(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
     // Resolve the deepest existing ancestor instead of only the direct parent:
     // when the tail does not exist yet, a symlinked ancestor followed by
@@ -825,25 +831,31 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
-fn write_grant_root(path: &Path) -> PathBuf {
+/// A filesystem root has no parent on every supported platform: `/` on Unix,
+/// `C:\` and UNC shares (`\\server\share`) on Windows.
+pub fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+pub fn write_grant_root(path: &Path) -> PathBuf {
     if path.is_dir() {
         return path.to_path_buf();
     }
     match path.parent() {
-        Some(parent) if parent != Path::new(std::path::MAIN_SEPARATOR_STR) => parent.to_path_buf(),
+        Some(parent) if !is_filesystem_root(parent) => parent.to_path_buf(),
         _ => path.to_path_buf(),
     }
 }
 
 fn is_authorizable_write_target(path: &Path) -> bool {
-    if path == Path::new(std::path::MAIN_SEPARATOR_STR) {
+    if is_filesystem_root(path) {
         return false;
     }
     if path.exists() {
         return true;
     }
     path.parent()
-        .filter(|parent| *parent != Path::new(std::path::MAIN_SEPARATOR_STR))
+        .filter(|parent| !is_filesystem_root(parent))
         .map(|parent| parent.exists())
         .unwrap_or(false)
 }

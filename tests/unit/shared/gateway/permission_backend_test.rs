@@ -572,7 +572,7 @@ fn permission_prompt_uses_bubblewrap_display_name() {
         path: "/workspace/src/lib.rs".to_string(),
     };
 
-    let prompt = permission_prompt(&denial, None, None);
+    let prompt = permission_prompt(&denial, None, None, None);
 
     assert!(prompt.starts_with("Linux Bubblewrap blocked"));
     assert!(!prompt.contains("macOS Seatbelt"));
@@ -592,7 +592,7 @@ fn permission_prompt_explains_second_capability_on_same_path() {
         ..read_denial.clone()
     };
 
-    let prompt = permission_prompt(&write_denial, None, Some(&read_denial));
+    let prompt = permission_prompt(&write_denial, None, Some(&read_denial), None);
     assert!(
         prompt.contains(
             "read access to this path was already granted; this request adds write access"
@@ -604,7 +604,7 @@ fn permission_prompt_explains_second_capability_on_same_path() {
         path: "/workspace/other.txt".to_string(),
         ..read_denial
     };
-    let prompt = permission_prompt(&write_denial, None, Some(&other_path));
+    let prompt = permission_prompt(&write_denial, None, Some(&other_path), None);
     assert!(!prompt.contains("already granted"));
 }
 
@@ -627,7 +627,9 @@ fn bash_rule_matches_prefix_and_parent_path() {
         path: "/Users/me/docs/a.txt".to_string(),
     };
 
-    rules.add("cat \"/Users/me/docs/a.txt\"", &denial);
+    let rule = BashSandboxApprovalRule::from_denial("cat \"/Users/me/docs/a.txt\"", &denial)
+        .expect("a file denial should offer a rule");
+    assert!(rules.add(rule));
 
     let next_denial = SandboxPolicyDenial {
         path: "/Users/me/docs/b.txt".to_string(),
@@ -648,7 +650,9 @@ fn bash_rule_granted_for_read_does_not_authorize_write() {
         path: "/Users/me/docs/a.txt".to_string(),
     };
 
-    rules.add("cat \"/Users/me/docs/a.txt\"", &read_denial);
+    let rule = BashSandboxApprovalRule::from_denial("cat \"/Users/me/docs/a.txt\"", &read_denial)
+        .expect("a read denial should offer a rule");
+    assert!(rules.add(rule));
 
     let write_denial = SandboxPolicyDenial {
         capability: SandboxPermissionCapability::Write,
@@ -676,7 +680,9 @@ fn bash_rule_granted_for_write_does_not_authorize_read() {
         path: "/Users/me/docs/a.txt".to_string(),
     };
 
-    rules.add("tee \"/Users/me/docs/a.txt\"", &write_denial);
+    let rule = BashSandboxApprovalRule::from_denial("tee \"/Users/me/docs/a.txt\"", &write_denial)
+        .expect("a write denial should offer a rule");
+    assert!(rules.add(rule));
 
     let read_denial = SandboxPolicyDenial {
         capability: SandboxPermissionCapability::Read,
@@ -690,6 +696,447 @@ fn bash_rule_granted_for_write_does_not_authorize_read() {
     assert!(
         !rules.matches("tee \"/Users/me/docs/b.txt\"", &read_denial),
         "a write approval must not silently authorize reads in the same root"
+    );
+}
+
+#[test]
+fn bash_rule_for_directory_denial_grants_only_that_directory() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(docs.as_path()).expect("docs dir");
+    let sibling = base.join("other");
+    std::fs::create_dir_all(sibling.as_path()).expect("sibling dir");
+
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "file_read".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: docs.display().to_string(),
+    };
+    let rules = BashSandboxApprovalRules::default();
+    let rule =
+        BashSandboxApprovalRule::from_denial(format!("ls {}", docs.display()).as_str(), &denial)
+            .expect("a directory denial should offer a rule");
+    assert!(rules.add(rule));
+
+    let inside = SandboxPolicyDenial {
+        path: docs.join("a.txt").display().to_string(),
+        ..denial.clone()
+    };
+    let outside = SandboxPolicyDenial {
+        path: sibling.join("b.txt").display().to_string(),
+        ..denial.clone()
+    };
+    assert!(
+        rules.matches(format!("ls {}", inside.path).as_str(), &inside),
+        "the directory rule must cover paths inside the approved directory"
+    );
+    assert!(
+        !rules.matches(format!("ls {}", outside.path).as_str(), &outside),
+        "approving a directory must not cover its parent's other entries"
+    );
+}
+
+#[test]
+fn bash_rule_normalizes_denied_path_before_granting() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(docs.as_path()).expect("docs dir");
+    let messy = base.join("docs").join("..").join("docs");
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "file_read".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: messy.display().to_string(),
+    };
+
+    let rule =
+        BashSandboxApprovalRule::from_denial(format!("ls {}", messy.display()).as_str(), &denial)
+            .expect("a directory denial should offer a rule");
+    assert_eq!(
+        rule.granted_root,
+        std::fs::canonicalize(docs.as_path()).expect("canonical docs")
+    );
+}
+
+#[test]
+fn bash_rule_for_root_denial_is_not_offered() {
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "file_read".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: "/".to_string(),
+    };
+
+    let rule = BashSandboxApprovalRule::from_denial("ls /", &denial);
+    assert!(
+        rule.is_none(),
+        "a root-level denial must not offer a rule that covers every absolute path"
+    );
+
+    let rules = BashSandboxApprovalRules::default();
+    assert_eq!(
+        permission_options(&denial, rule.as_ref()),
+        vec![
+            ALLOW_ONCE.to_string(),
+            ALLOW_SESSION.to_string(),
+            DENY.to_string(),
+        ]
+    );
+    let inside = SandboxPolicyDenial {
+        path: "/etc".to_string(),
+        ..denial.clone()
+    };
+    assert!(
+        !rules.matches("ls /etc", &inside),
+        "a root denial must not auto-approve other paths"
+    );
+}
+
+#[test]
+fn bash_rule_for_top_level_path_does_not_grant_root() {
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Write,
+        path: "/xiaoo-top-level-grant-root.txt".to_string(),
+    };
+
+    let rule =
+        BashSandboxApprovalRule::from_denial("touch /xiaoo-top-level-grant-root.txt", &denial)
+            .expect("a top-level file denial should still offer a rule");
+    assert_eq!(
+        rule.granted_root,
+        Path::new("/xiaoo-top-level-grant-root.txt")
+    );
+    assert_ne!(rule.granted_root, Path::new("/"));
+}
+
+#[test]
+fn permission_options_and_prompt_disclose_granted_root() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(docs.as_path()).expect("docs dir");
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "file_read".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: docs.display().to_string(),
+    };
+    let command = format!("ls {}", docs.display());
+    let context = PermissionRequestContext::Bash {
+        command: command.clone(),
+        rules: Arc::new(BashSandboxApprovalRules::default()),
+    };
+    let rule =
+        BashSandboxApprovalRule::from_denial(command.as_str(), &denial).expect("directory rule");
+    assert_eq!(rule.granted_root, docs);
+
+    let label = similar_bash_option_label(&rule);
+    assert_eq!(
+        label,
+        format!("Allow similar bash commands for {}", docs.display())
+    );
+    assert_eq!(
+        permission_options(&denial, Some(&rule)),
+        vec![
+            ALLOW_ONCE.to_string(),
+            ALLOW_SESSION.to_string(),
+            label,
+            DENY.to_string(),
+        ]
+    );
+    let prompt = permission_prompt(&denial, Some(&context), None, Some(&rule));
+    assert!(
+        prompt.contains(&rule.granted_root.display().to_string()),
+        "prompt should disclose the actual grant root, got: {prompt}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_rule_for_symlink_to_other_dir_is_not_offered() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let other = base.join("other_dir");
+    std::fs::create_dir_all(other.as_path()).expect("other dir");
+    let secret = other.join("secret.txt");
+    std::fs::write(secret.as_path(), b"secret").expect("secret");
+    let link = base.join("innocent_link");
+    std::os::unix::fs::symlink(other.as_path(), link.as_path()).expect("symlink");
+
+    let command = format!("cat {}", link.display());
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "file_read".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: link.display().to_string(),
+    };
+    let rule = BashSandboxApprovalRule::from_denial(command.as_str(), &denial);
+    assert!(
+        rule.is_none(),
+        "a symlink jump must not turn the target subtree into the granted root"
+    );
+    let options = permission_options(&denial, rule.as_ref());
+    assert!(
+        !options
+            .iter()
+            .any(|option| option.starts_with(ALLOW_SIMILAR_BASH_SESSION_PREFIX)),
+        "no similar-command option may be offered for a symlink jump, got: {options:?}"
+    );
+
+    let rules = BashSandboxApprovalRules::default();
+    let evaluation = rules.evaluate(command.as_str(), &denial);
+    assert!(!evaluation.auto_approved);
+    assert!(evaluation.similar_rule.is_none());
+    let target_denial = SandboxPolicyDenial {
+        path: secret.display().to_string(),
+        ..denial.clone()
+    };
+    assert!(!rules.matches(format!("cat {}", secret.display()).as_str(), &target_denial));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_rule_for_symlink_to_intended_dir_requires_direct_consent() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let intended = base.join("intended_dir");
+    std::fs::create_dir_all(intended.as_path()).expect("intended dir");
+    let link = base.join("intended_link");
+    std::os::unix::fs::symlink(intended.as_path(), link.as_path()).expect("symlink");
+
+    let link_denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: link.display().to_string(),
+    };
+    assert!(
+        BashSandboxApprovalRule::from_denial(
+            format!("ls {}", link.display()).as_str(),
+            &link_denial
+        )
+        .is_none(),
+        "even a symlink to the intended directory must not widen consent"
+    );
+    assert_eq!(
+        permission_options(&link_denial, None),
+        vec![
+            ALLOW_ONCE.to_string(),
+            ALLOW_SESSION.to_string(),
+            DENY.to_string(),
+        ]
+    );
+
+    let direct_denial = SandboxPolicyDenial {
+        path: intended.display().to_string(),
+        ..link_denial
+    };
+    let direct_rule = BashSandboxApprovalRule::from_denial(
+        format!("ls {}", intended.display()).as_str(),
+        &direct_denial,
+    )
+    .expect("the direct canonical path should offer a rule");
+    assert_eq!(direct_rule.granted_root, intended);
+    assert!(
+        similar_bash_option_label(&direct_rule).contains(&intended.display().to_string()),
+        "the offered label must name the resolved grant root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_rule_for_missing_path_under_symlinked_ancestor_is_not_offered() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let other = base.join("other_dir");
+    std::fs::create_dir_all(other.as_path()).expect("other dir");
+    let link = base.join("linked_dir");
+    std::os::unix::fs::symlink(other.as_path(), link.as_path()).expect("symlink");
+    let missing = link.join("new.txt");
+    assert!(!missing.exists());
+
+    let missing_denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Write,
+        path: missing.display().to_string(),
+    };
+    assert!(
+        BashSandboxApprovalRule::from_denial(
+            format!("touch {}", missing.display()).as_str(),
+            &missing_denial
+        )
+        .is_none(),
+        "a missing path under a symlinked ancestor must fail safe"
+    );
+
+    let dangling = base.join("dangling_link");
+    std::os::unix::fs::symlink(base.join("does-not-exist"), dangling.as_path()).expect("symlink");
+    let dangling_missing = dangling.join("new.txt");
+    let dangling_denial = SandboxPolicyDenial {
+        path: dangling_missing.display().to_string(),
+        ..missing_denial.clone()
+    };
+    assert!(
+        BashSandboxApprovalRule::from_denial(
+            format!("touch {}", dangling_missing.display()).as_str(),
+            &dangling_denial
+        )
+        .is_none(),
+        "a dangling symlink ancestor must fail safe"
+    );
+
+    let docs = base.join("docs");
+    std::fs::create_dir_all(docs.as_path()).expect("docs dir");
+    let ordinary_missing = docs.join("new.txt");
+    let ordinary_denial = SandboxPolicyDenial {
+        path: ordinary_missing.display().to_string(),
+        ..missing_denial
+    };
+    let ordinary_rule = BashSandboxApprovalRule::from_denial(
+        format!("touch {}", ordinary_missing.display()).as_str(),
+        &ordinary_denial,
+    )
+    .expect("a missing file directly under a real directory still offers a rule");
+    assert_eq!(ordinary_rule.granted_root, docs);
+}
+
+#[cfg(unix)]
+struct MutatingBashInteraction {
+    captured: std::sync::Mutex<Option<(String, Vec<String>)>>,
+    docs: PathBuf,
+    other: PathBuf,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl InteractionHandle for MutatingBashInteraction {
+    async fn ask(&self, request: &InteractionRequest) -> InteractionResponse {
+        let (prompt, options) = match request {
+            InteractionRequest::Choice {
+                prompt, options, ..
+            } => (prompt.clone(), options.clone()),
+            _ => panic!("expected a choice interaction"),
+        };
+        std::fs::remove_dir_all(self.docs.as_path()).expect("remove docs dir");
+        std::os::unix::fs::symlink(self.other.as_path(), self.docs.as_path())
+            .expect("replace docs with symlink");
+        let similar = options
+            .iter()
+            .find(|option| option.starts_with(ALLOW_SIMILAR_BASH_SESSION_PREFIX))
+            .cloned();
+        *self.captured.lock().expect("capture lock") = Some((prompt, options));
+        InteractionResponse::Choice { value: similar }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_decision_reuses_precomputed_rule_after_filesystem_change() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(docs.as_path()).expect("docs dir");
+    let other = base.join("other");
+    std::fs::create_dir_all(other.as_path()).expect("other dir");
+    let command = format!("ls {}", docs.display());
+    let denial = SandboxPolicyDenial {
+        backend_id: "local".to_string(),
+        isolation: "linux_bubblewrap".to_string(),
+        operation: "bash".to_string(),
+        capability: SandboxPermissionCapability::Read,
+        path: docs.display().to_string(),
+    };
+    let rules = Arc::new(BashSandboxApprovalRules::default());
+    let context = PermissionRequestContext::Bash {
+        command: command.clone(),
+        rules: Arc::clone(&rules),
+    };
+
+    let evaluation = evaluate_permission_context(Some(&context), &denial).await;
+    assert!(!evaluation.auto_approved);
+    let candidate = evaluation
+        .similar_rule
+        .expect("the directory denial should offer a candidate rule");
+    assert_eq!(candidate.granted_root, docs);
+
+    let mutating = Arc::new(MutatingBashInteraction {
+        captured: std::sync::Mutex::new(None),
+        docs: docs.clone(),
+        other: other.clone(),
+    });
+    let interaction: Arc<dyn InteractionHandle> = mutating.clone();
+    let decision = request_permission(&interaction, &denial, Some(&context), None, Some(candidate))
+        .await
+        .expect("the selected option must be accepted from the precomputed candidate");
+    let PermissionDecision::AllowSimilarBashForSession(rule) = decision else {
+        panic!("expected a similar-bash decision");
+    };
+    assert_eq!(rule.granted_root, docs);
+    assert!(add_similar_bash_rule(Some(&context), rule));
+
+    let (prompt, options) = mutating
+        .captured
+        .lock()
+        .expect("capture lock")
+        .take()
+        .expect("captured interaction");
+    assert!(prompt.contains(&docs.display().to_string()));
+    assert!(options
+        .iter()
+        .any(|option| option == &format!("Allow similar bash commands for {}", docs.display())));
+
+    std::fs::remove_file(docs.as_path()).expect("remove symlink");
+    std::fs::create_dir_all(docs.as_path()).expect("recreate docs dir");
+    let inside = SandboxPolicyDenial {
+        path: docs.join("a.txt").display().to_string(),
+        ..denial.clone()
+    };
+    let outside = SandboxPolicyDenial {
+        path: other.join("secret.txt").display().to_string(),
+        ..denial.clone()
+    };
+    assert!(rules.matches(format!("ls {}", inside.path).as_str(), &inside));
+    assert!(!rules.matches(format!("ls {}", outside.path).as_str(), &outside));
+}
+
+#[test]
+fn add_similar_bash_rule_reports_failure_when_rules_cannot_be_recorded() {
+    let rules = Arc::new(BashSandboxApprovalRules::default());
+    let poisoned = Arc::clone(&rules);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = poisoned.rules.lock().expect("rules lock");
+        panic!("poison rules lock on purpose");
+    }));
+    let context = PermissionRequestContext::Bash {
+        command: "ls /tmp".to_string(),
+        rules: Arc::clone(&rules),
+    };
+    let rule = BashSandboxApprovalRule {
+        command_prefix: "ls ".to_string(),
+        granted_root: PathBuf::from("/tmp"),
+        capability: SandboxPermissionCapability::Read,
+    };
+    assert!(
+        !add_similar_bash_rule(Some(&context), rule),
+        "a poisoned rule store must report the rule was not recorded"
+    );
+    assert_eq!(
+        similar_bash_rule_record_failure_notice(),
+        "未能记录同类规则，仅本次放行"
     );
 }
 
