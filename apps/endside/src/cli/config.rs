@@ -46,6 +46,30 @@ impl FileConfig {
         Self::read(&resolved.path, debug, true, resolved.is_explicit())
     }
 
+    /// Tolerant load for commands that only consume non-LLM sections (`skill`).
+    /// Invalid LLM settings are reported but do not block those commands.
+    pub fn try_load_resolved_lenient(
+        resolved: &ResolvedConfigPath,
+        debug: bool,
+    ) -> Result<Self, String> {
+        Self::read(&resolved.path, debug, false, resolved.is_explicit())
+    }
+
+    /// Validate a user-supplied path before commands that do not read the file
+    /// themselves (`skill` / `serve` / `attach` / `export`).
+    pub fn ensure_resolved_present(resolved: &ResolvedConfigPath) -> Result<(), String> {
+        if !resolved.is_explicit() {
+            return Ok(());
+        }
+        match read_config_file(&resolved.path).map_err(|error| format!("{error:#}"))? {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "config file not found: {}",
+                resolved.path.display()
+            )),
+        }
+    }
+
     fn read(
         path: &Path,
         debug: bool,

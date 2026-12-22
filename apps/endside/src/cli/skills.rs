@@ -36,7 +36,7 @@ pub(super) fn resolve_skills_config_from_file(
 
 fn try_load_skill_config(config_path: Option<&ResolvedConfigPath>) -> Result<FileConfig, String> {
     match config_path {
-        Some(resolved) => FileConfig::try_load_resolved(resolved, false),
+        Some(resolved) => FileConfig::try_load_resolved_lenient(resolved, false),
         None => Ok(FileConfig::default()),
     }
 }
