@@ -904,3 +904,40 @@ async fn list_alive_traces_pagination_excludes_ended_traces() {
         "alive paging continues past the cursor and never surfaces ended traces"
     );
 }
+
+#[tokio::test]
+async fn prefix_lookup_treats_like_wildcards_literally() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefix.db");
+    let storage = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+    let trace_id = "01HA0000000000000000000000";
+    let span_id = "01HA0000000000000000000000";
+    storage
+        .insert_span(&span(
+            span_id,
+            trace_id,
+            None,
+            "TOOL_CALL",
+            1,
+            None,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        storage.get_trace_by_prefix("01H_0000").await.unwrap(),
+        None,
+        "an underscore in the typed prefix must not match an arbitrary trace"
+    );
+    assert_eq!(
+        storage.get_span_by_prefix("01H_0000").await.unwrap(),
+        None,
+        "an underscore in the typed prefix must not match an arbitrary span"
+    );
+    assert_eq!(
+        storage.get_trace_by_prefix("01HA0000").await.unwrap(),
+        Some(trace_id.to_string()),
+        "literal prefixes keep working"
+    );
+}
