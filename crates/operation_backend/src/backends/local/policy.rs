@@ -194,9 +194,16 @@ impl LocalBackendPolicy {
         }
     }
 
-    pub(crate) fn check_read(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
+    /// Return the normalized path so the caller performs I/O on the same
+    /// resolution that passed the policy check instead of re-resolving the
+    /// original path (which could be swapped to a symlink after the check).
+    pub(crate) fn check_read(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_read(path)?;
         if config
@@ -205,7 +212,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::Read)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -215,9 +222,16 @@ impl LocalBackendPolicy {
         ))
     }
 
-    pub(crate) fn check_write(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
+    /// Return the normalized path so the caller performs I/O on the same
+    /// resolution that passed the policy check instead of re-resolving the
+    /// original path (which could be swapped to a symlink after the check).
+    pub(crate) fn check_write(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_write(path)?;
         if config
@@ -226,7 +240,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::Write)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -236,9 +250,9 @@ impl LocalBackendPolicy {
         ))
     }
 
-    pub(crate) fn check_exec_cwd(&self, path: &Path) -> Result<(), OperationError> {
+    pub(crate) fn check_exec_cwd(&self, path: &Path) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_read(path)?;
         if config
@@ -247,7 +261,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::ExecCwd)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -269,21 +283,21 @@ impl LocalBackendPolicy {
                 if !path.exists() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_read(path.as_path(), operation))
+                sandbox_denial_from_result(self.check_read(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::Write => {
                 let path = normalize_for_write(path)?;
                 if !is_authorizable_write_target(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_write(path.as_path(), operation))
+                sandbox_denial_from_result(self.check_write(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::ExecCwd => {
                 let path = normalize_for_read(path)?;
                 if !path.is_dir() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_exec_cwd(path.as_path()))
+                sandbox_denial_from_result(self.check_exec_cwd(path.as_path()).map(|_| ()))
             }
             SandboxPermissionCapability::ExecRuntime => Ok(None),
         }
@@ -383,13 +397,19 @@ impl LocalBackendPolicy {
             });
         }
 
+        // Denial paths are already normalized by the check that emitted them.
+        // Resolving them again here would let a path swapped for a symlink
+        // while the operator was deciding redirect the grant to a path they
+        // never approved. Only apply lexical normalization; symlinks that
+        // appear later must fail the subsequent check instead of widening the
+        // grant.
         let path = match request.denial.capability {
             SandboxPermissionCapability::Read | SandboxPermissionCapability::ExecCwd => {
-                normalize_for_read(Path::new(request.denial.path.as_str()))?
+                normalize_absolute_host_path(Path::new(request.denial.path.as_str()))?
             }
             SandboxPermissionCapability::ExecRuntime => PathBuf::new(),
             SandboxPermissionCapability::Write => {
-                let path = normalize_for_write(Path::new(request.denial.path.as_str()))?;
+                let path = normalize_absolute_host_path(Path::new(request.denial.path.as_str()))?;
                 if is_filesystem_root(path.as_path()) {
                     return Err(OperationError::InvalidPath {
                         message: format!("refusing to grant filesystem root: {}", path.display()),

@@ -72,6 +72,29 @@ impl LocalSearch {
     }
 }
 
+/// Check one directory entry for reading. A resolution failure (for example a
+/// symlink loop, an unreadable component or ENOTDIR) is skipped with a warning
+/// so one bad entry cannot abort a whole tree walk. Sandbox denials still
+/// propagate to keep the existing boundary semantics.
+fn check_walk_entry(
+    state: &LocalBackendState,
+    path: &Path,
+    operation: &str,
+) -> Result<Option<PathBuf>, OperationError> {
+    match state.policy.check_read(path, operation) {
+        Ok(checked) => Ok(Some(checked)),
+        Err(OperationError::InvalidPath { message }) => {
+            tracing::warn!(
+                path = %path.display(),
+                %message,
+                "skipping search entry that cannot be resolved"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[async_trait]
 impl OperationSearch for LocalSearch {
     async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError> {
@@ -92,8 +115,8 @@ impl OperationSearch for LocalSearch {
         // blocking thread; it's purely CPU/IO-bound and would stall the
         // async worker.
         let (mut host_paths, walk_truncated) = tokio::task::spawn_blocking(move || {
-            state.policy.check_read(base_dir.as_path(), "glob")?;
-            state.ensure_directory(base_dir.as_path())?;
+            let checked_base_dir = state.policy.check_read(base_dir.as_path(), "glob")?;
+            state.ensure_directory(checked_base_dir.as_path())?;
             let mut out = Vec::new();
             let mut truncated = false;
             collect_paths(
@@ -154,14 +177,15 @@ impl OperationSearch for LocalSearch {
         let mut budget = SearchBudget::new();
         let (mut files, walk_truncated): (Vec<PathBuf>, bool) =
             tokio::task::spawn_blocking(move || {
-                state
+                let checked_target_dir = state
                     .policy
                     .check_read(target_dir_for_walk.as_path(), "grep")?;
-                state.ensure_directory(target_dir_for_walk.as_path())?;
+                state.ensure_directory(checked_target_dir.as_path())?;
                 let mut out = Vec::new();
                 let mut truncated = false;
                 collect_files(
                     state.as_ref(),
+                    target_dir_for_walk.as_path(),
                     target_dir_for_walk.as_path(),
                     &mut budget,
                     &mut out,
@@ -196,9 +220,9 @@ impl OperationSearch for LocalSearch {
                 }
             }
 
-            self._state.policy.check_read(path.as_path(), "grep")?;
-            let content = std::fs::read(path.as_path())
-                .map_err(|error| io_error_for_path(path.as_path(), error))?;
+            let checked = self._state.policy.check_read(path.as_path(), "grep")?;
+            let content = std::fs::read(checked.as_path())
+                .map_err(|error| io_error_for_path(checked.as_path(), error))?;
             let text = String::from_utf8_lossy(content.as_slice());
             let matched_lines: Vec<String> = text
                 .lines()
@@ -268,33 +292,54 @@ fn collect_paths(
     entries: &mut Vec<PathBuf>,
     truncated: &mut bool,
 ) -> Result<(), OperationError> {
-    // Caller already policy-checked the walk root; re-check only when
-    // descending into a new subdirectory.
-    state.policy.check_read(current, "glob")?;
-    for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
+    let checked_current = if current == root {
+        state.policy.check_read(current, "glob")?
+    } else {
+        match check_walk_entry(state, current, "glob")? {
+            Some(checked) => checked,
+            None => return Ok(()),
+        }
+    };
+    let reader = match std::fs::read_dir(checked_current.as_path()) {
+        Ok(reader) => reader,
+        Err(error) if current != root => {
+            tracing::warn!(
+                path = %current.display(),
+                %error,
+                "skipping search directory that cannot be read"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(io_error_for_path(current, error)),
+    };
+    for entry in reader {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         if !budget.visit() {
             *truncated = true;
             return Ok(());
         }
-        let path = entry.path();
-        state.policy.check_read(path.as_path(), "glob")?;
-        let relative = path
+        // Keep the logical entry name for matching/result reporting; only the
+        // policy-checked resolution is used for filesystem I/O and recursion.
+        let logical = current.join(entry.file_name());
+        let Some(checked) = check_walk_entry(state, logical.as_path(), "glob")? else {
+            continue;
+        };
+        let relative = logical
             .strip_prefix(root)
             .ok()
             .and_then(|value| value.to_str())
             .unwrap_or("");
-        if pattern.matches(relative) || pattern.matches_path(path.as_path()) {
-            entries.push(path.clone());
+        if pattern.matches(relative) || pattern.matches_path(logical.as_path()) {
+            entries.push(logical.clone());
             if limit.is_some_and(|limit| entries.len() >= limit) {
                 return Ok(());
             }
         }
-        if path.is_dir() {
+        if checked.is_dir() {
             collect_paths(
                 state,
                 root,
-                path.as_path(),
+                logical.as_path(),
                 pattern,
                 limit,
                 budget,
@@ -311,27 +356,56 @@ fn collect_paths(
 
 fn collect_files(
     state: &LocalBackendState,
+    root: &Path,
     current: &Path,
     budget: &mut SearchBudget,
     entries: &mut Vec<PathBuf>,
     truncated: &mut bool,
 ) -> Result<(), OperationError> {
-    state.policy.check_read(current, "grep")?;
-    for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
+    let checked_current = if current == root {
+        state.policy.check_read(current, "grep")?
+    } else {
+        match check_walk_entry(state, current, "grep")? {
+            Some(checked) => checked,
+            None => return Ok(()),
+        }
+    };
+    let reader = match std::fs::read_dir(checked_current.as_path()) {
+        Ok(reader) => reader,
+        Err(error) if current != root => {
+            tracing::warn!(
+                path = %current.display(),
+                %error,
+                "skipping search directory that cannot be read"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(io_error_for_path(current, error)),
+    };
+    for entry in reader {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         if !budget.visit() {
             *truncated = true;
             return Ok(());
         }
-        let path = entry.path();
-        state.policy.check_read(path.as_path(), "grep")?;
-        if path.is_dir() {
-            collect_files(state, path.as_path(), budget, entries, truncated)?;
+        let logical = current.join(entry.file_name());
+        let Some(checked) = check_walk_entry(state, logical.as_path(), "grep")? else {
+            continue;
+        };
+        if checked.is_dir() {
+            collect_files(
+                state,
+                root,
+                logical.as_path(),
+                budget,
+                entries,
+                truncated,
+            )?;
             if *truncated {
                 return Ok(());
             }
-        } else if path.is_file() {
-            entries.push(path);
+        } else if checked.is_file() {
+            entries.push(logical);
         }
     }
     Ok(())

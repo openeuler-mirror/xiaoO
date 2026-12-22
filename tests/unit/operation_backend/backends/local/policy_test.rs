@@ -580,3 +580,101 @@ impl super::LocalBackendPolicy {
         )
     }
 }
+
+#[test]
+fn check_write_returns_the_normalized_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![root.clone()],
+        vec![root.clone()],
+        false,
+    );
+
+    let requested = root.join("out.txt");
+    let resolved = policy
+        .check_write(requested.as_path(), "file_write")
+        .unwrap();
+
+    assert_eq!(resolved, requested);
+}
+
+#[test]
+fn check_read_and_exec_cwd_return_the_normalized_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = root.join("in.txt");
+    std::fs::write(file.as_path(), b"input").unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![root.clone()],
+        vec![root.clone()],
+        false,
+    );
+
+    assert_eq!(
+        policy.check_read(file.as_path(), "file_read").unwrap(),
+        file
+    );
+    assert_eq!(policy.check_exec_cwd(root.as_path()).unwrap(), root);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_read_returns_the_resolved_symlink_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let target = root.join("target.txt");
+    std::fs::write(target.as_path(), b"input").unwrap();
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink(target.as_path(), link.as_path()).unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![root.clone()],
+        vec![root],
+        false,
+    );
+
+    assert_eq!(
+        policy.check_read(link.as_path(), "file_read").unwrap(),
+        target
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn grant_does_not_follow_a_symlink_swapped_after_denial() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let docs = workspace.join("docs");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(docs.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    std::fs::write(outside.join("secret.txt").as_path(), b"secret").unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![workspace.clone()],
+        vec![workspace],
+        false,
+    );
+    let request = grant_request(
+        SandboxPermissionCapability::Read,
+        docs.to_string_lossy().as_ref(),
+        SandboxPermissionScope::Once,
+    );
+
+    std::fs::remove_dir_all(docs.as_path()).unwrap();
+    std::os::unix::fs::symlink(outside.as_path(), docs.as_path()).unwrap();
+    policy.grant(request).unwrap();
+
+    let target = outside.join("secret.txt");
+    assert!(
+        policy.check_read(target.as_path(), "file_read").is_err(),
+        "a grant must not follow a symlink swapped in after the denial"
+    );
+    assert!(policy
+        .check_read(docs.join("secret.txt").as_path(), "file_read")
+        .is_err());
+}

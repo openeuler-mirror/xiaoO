@@ -442,7 +442,7 @@ impl LocalExec {
         let command_spec = build_command_spec(request)?;
         let command_cwd = if let Some(cwd) = request.cwd.as_ref() {
             let cwd = self._state.backend_path_to_host(cwd)?;
-            self._state.policy.check_exec_cwd(cwd.as_path())?;
+            let cwd = self._state.policy.check_exec_cwd(cwd.as_path())?;
             self._state.ensure_directory(cwd.as_path())?;
             Some(cwd)
         } else {
@@ -450,7 +450,7 @@ impl LocalExec {
             // child inherits the host process (TUI / daemon) startup directory, which
             // disagrees with the "current directory" the file tools use (#165).
             let cwd = self._state.workspace_root_host.clone();
-            self._state.policy.check_exec_cwd(cwd.as_path())?;
+            let cwd = self._state.policy.check_exec_cwd(cwd.as_path())?;
             self._state.ensure_directory(cwd.as_path())?;
             Some(cwd)
         };
