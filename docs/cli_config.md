@@ -244,7 +244,7 @@ For local JSON runs, `session_start.data.token_limits` reports the effective
 | Subcommand | Description |
 |------|------|
 | `run` | Run a single prompt through the AgentLoop |
-| `serve` | Start a local daemon server (`--port`, `--hostname`). Forwards to an externally installed `xiaoo-daemon` binary (fails if it is not installed); defaults to port `4096`, not the daemon's own default `18080` (`entry.rs`). |
+| `serve` | Start a local daemon server (`--port`, `--hostname`). Forwards to an externally installed `xiaoo-daemon` binary (fails if it is not installed); defaults to the daemon port `18080` (`entry.rs`). |
 | `export <session_id>` | Export a session transcript from a running daemon (`--port`, `--client-id`). Known inconsistency: the CLI sends `GET /api/v1/runtimes/export/{session_id}` (`entry.rs`) while the daemon only registers `POST /api/v1/runtimes/export` with the runtime id in the JSON body (`apps/serverside/src/httpserver/router.rs`), so this subcommand currently fails against the daemon. |
 | `debug` | Inspect resolved configuration and internal state |
 | `skill` | Manage skills |
@@ -513,7 +513,7 @@ Use `--timeout <positive integer>` to change it for local or attach mode:
 
 ```bash
 xiaoo --cli run --timeout 300 -p "Review the repository"
-xiaoo --cli run --attach http://127.0.0.1:4096 --timeout 900 -p "Run the checks"
+xiaoo --cli run --attach http://127.0.0.1:18080 --timeout 900 -p "Run the checks"
 ```
 
 The same deadline covers asynchronous startup, all LLM requests and retries,

@@ -1,18 +1,18 @@
 use crate::backend::GatewayBackendConfig;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use xiaoo_api::chat::HookerRegistryConfig;
 use xiaoo_api::llm::RequestHeadersConfig;
+use xiaoo_shared::config::{read_config_file, ResolvedConfigPath};
+pub use xiaoo_shared::config_sections::{CompactSection, SubagentRoleConfig};
 use xiaoo_shared::gateway::llm_assembly::config::{require_model, trimmed, UserLlmConfig};
 use xiaoo_shared::gateway::llm_assembly::required_api_key;
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::mcp_support::{self, McpSection};
 pub use xiaoo_shared::skills_support::SkillsSection;
-
-const CONFIG_ENV_VAR: &str = "XIAOO_CONFIG";
 
 /// ~/.config/xiaoo/config.toml
 #[derive(Debug, Deserialize, Default)]
@@ -33,94 +33,39 @@ pub struct FileConfig {
     pub memory_automation: MemoryAutomationConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct CompactSection {
-    pub auto_compact_ratio: Option<f64>,
-    pub blocking_ratio: Option<f64>,
-    pub summary_max_tokens: Option<usize>,
-    pub summary_preserve_tail: Option<usize>,
-    pub summary_llm_max_tokens: Option<usize>,
-    pub summary_llm_attempt_timeout_secs: Option<u64>,
-}
-
-impl CompactSection {
-    /// True when no key is set.
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// Maps `[compact]` onto the shared override struct.
-impl From<&CompactSection> for xiaoo_api::llm::CompactOverrides {
-    fn from(section: &CompactSection) -> Self {
-        Self {
-            auto_compact_ratio: section.auto_compact_ratio,
-            blocking_ratio: section.blocking_ratio,
-            summary_max_tokens: section.summary_max_tokens,
-            summary_preserve_tail: section.summary_preserve_tail,
-            summary_llm_max_tokens: section.summary_llm_max_tokens,
-            summary_llm_attempt_timeout_secs: section.summary_llm_attempt_timeout_secs,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SubagentRoleConfig {
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, bool>,
-}
-
 impl FileConfig {
-    pub fn resolve_path(path: Option<&str>) -> Option<PathBuf> {
-        if let Some(path) = path.filter(|value| !value.trim().is_empty()) {
-            return Some(PathBuf::from(path));
-        }
-
-        if let Some(path) = std::env::var_os(CONFIG_ENV_VAR)
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            return Some(path);
-        }
-
-        dirs::home_dir().map(|home| home.join(".config").join("xiaoo").join("config.toml"))
+    /// `--config` > `XIAOO_CONFIG` > 平台默认路径（与 TUI / Daemon 同一入口）。
+    pub fn resolve_path(path: Option<&str>) -> Result<ResolvedConfigPath, String> {
+        xiaoo_shared::config::resolve_config_path(path.map(Path::new)).map_err(|e| e.to_string())
     }
 
-    /// Load from the given path, or `~/.config/xiaoo/config.toml` by default.
-    pub fn load(path: Option<&str>, debug: bool) -> Self {
-        let Some(path) = Self::resolve_path(path) else {
-            return Self::default();
-        };
-        Self::load_from_path(&path, debug)
+    /// Load a resolved path with unified missing-file semantics: a path the
+    /// user supplied via `--config` / `XIAOO_CONFIG` must exist, while an
+    /// absent platform-default file just means “no file-backed settings”.
+    pub fn try_load_resolved(resolved: &ResolvedConfigPath, debug: bool) -> Result<Self, String> {
+        Self::read(&resolved.path, debug, true, resolved.is_explicit())
     }
 
-    pub fn load_from_path(path: &Path, debug: bool) -> Self {
-        Self::read(path, debug, false).unwrap_or_else(|error| {
-            eprintln!("[config] {error}");
-            Self::default()
-        })
-    }
-
-    pub fn try_load_from_path(path: &Path, debug: bool) -> Result<Self, String> {
-        Self::read(path, debug, true)
-    }
-
-    fn read(path: &Path, debug: bool, require_valid_llm: bool) -> Result<Self, String> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+    fn read(
+        path: &Path,
+        debug: bool,
+        require_valid_llm: bool,
+        missing_is_error: bool,
+    ) -> Result<Self, String> {
+        let content = match read_config_file(path).map_err(|error| format!("{error:#}"))? {
+            Some(content) => content,
+            None if missing_is_error => {
+                return Err(format!("config file not found: {}", path.display()))
             }
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            None => return Ok(Self::default()),
         };
-        let root = toml::from_str::<toml::Value>(&content)
-            .map_err(|_| format!("invalid TOML in {}", path.display()))?;
+        let root = toml::from_str::<toml::Value>(&content).map_err(|error| {
+            format!(
+                "invalid TOML in {}{}",
+                path.display(),
+                xiaoo_shared::toml_errors::locate_toml_error(&content, &error)
+            )
+        })?;
         let llm = match root
             .get("llm")
             .map(|section| parse_llm(section, path))
@@ -166,7 +111,7 @@ impl FileConfig {
         home: Option<&Path>,
         toml_source: &Path,
     ) -> Result<Vec<mcp_support::McpServerConfig>, mcp_support::McpConfigError> {
-        crate::support::config::load_merged_mcp_servers(
+        mcp_support::load_merged_mcp_servers(
             &self.mcp.servers,
             explicit_path,
             workspace,

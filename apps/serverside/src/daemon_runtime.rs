@@ -271,7 +271,7 @@ impl ConfiguredRuntimeResolver {
             .await?;
 
         let trace = config.resolve_trace_config();
-        let skills_config = config.resolve_skills_config();
+        let skills_config = config.resolve_skills_config(&agent.workspace_root);
         let skill_registry: Arc<dyn SkillRegistry> =
             Arc::new(FileSkillRegistry::new(&skills_config));
 

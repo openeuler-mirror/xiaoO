@@ -3,13 +3,31 @@ use std::io::Write;
 use tempfile::NamedTempFile;
 use xiaoo_shared::testing::guard_rate_limit_settings;
 
+fn load_from_path(path: &Path, debug: bool) -> FileConfig {
+    FileConfig::read(path, debug, false, false).unwrap_or_else(|error| {
+        eprintln!("[config] {error}");
+        FileConfig::default()
+    })
+}
+
 /// Writes the TOML to a temp file and loads it — every parse case shares
 /// this plumbing.
 fn load_config(content: &str) -> FileConfig {
     let mut temp_file = NamedTempFile::new().unwrap();
     temp_file.write_all(content.as_bytes()).unwrap();
     temp_file.flush().unwrap();
-    FileConfig::load_from_path(temp_file.path(), false)
+    load_from_path(temp_file.path(), false)
+}
+
+/// Test-local wrapper: read a path as if it were the platform default.
+fn try_load_from_path(path: &Path, debug: bool) -> Result<FileConfig, String> {
+    FileConfig::try_load_resolved(
+        &xiaoo_shared::config::ResolvedConfigPath {
+            path: path.to_path_buf(),
+            source: xiaoo_shared::config::ConfigPathSource::Default,
+        },
+        debug,
+    )
 }
 
 #[test]
@@ -210,8 +228,8 @@ enabled = true
     )
     .unwrap();
 
-    assert!(FileConfig::try_load_from_path(temp.path(), true).is_err());
-    let config = FileConfig::load_from_path(temp.path(), false);
+    assert!(try_load_from_path(temp.path(), true).is_err());
+    let config = load_from_path(temp.path(), false);
     assert!(config.llm.is_none());
     let compact = config.compact.unwrap();
     assert_eq!(compact.summary_max_tokens, Some(128));
@@ -243,8 +261,8 @@ description = "Reviewer"
         )
         .unwrap();
 
-        let error = FileConfig::try_load_from_path(temp.path(), true).unwrap_err();
-        let config = FileConfig::load_from_path(temp.path(), false);
+        let error = try_load_from_path(temp.path(), true).unwrap_err();
+        let config = load_from_path(temp.path(), false);
         assert!(error.contains(&format!("llm.{table}")));
         assert!(!error.contains("do-not-print-this-value"));
         assert!(config.subagent.contains_key("review"));
@@ -344,7 +362,7 @@ model = "glm-5"
     )
     .unwrap();
 
-    let error = FileConfig::try_load_from_path(temp.path(), false).unwrap_err();
+    let error = try_load_from_path(temp.path(), false).unwrap_err();
     assert!(error.contains("mutually exclusive"));
     assert!(error.contains("llm.provider"));
     assert!(error.contains("llm.model"));
@@ -367,8 +385,8 @@ description = "Reviewer"
     )
     .unwrap();
 
-    let error = FileConfig::try_load_from_path(temp.path(), true).unwrap_err();
-    let config = FileConfig::load_from_path(temp.path(), false);
+    let error = try_load_from_path(temp.path(), true).unwrap_err();
+    let config = load_from_path(temp.path(), false);
     assert!(config.llm.is_none());
     assert!(error.contains("[[llm.models]]"));
     assert!(config.subagent.contains_key("review"));
@@ -377,7 +395,7 @@ description = "Reviewer"
     let temp = NamedTempFile::new().unwrap();
     std::fs::write(temp.path(), "\n[[llm.models]]\n").unwrap();
 
-    assert!(FileConfig::try_load_from_path(temp.path(), true).is_err());
+    assert!(try_load_from_path(temp.path(), true).is_err());
 }
 
 #[test]
@@ -401,7 +419,7 @@ models = []
 mod cases;
 
 fn local_model(path: &Path) -> Result<UserLlmConfig, String> {
-    let config = FileConfig::try_load_from_path(path, false)?;
+    let config = try_load_from_path(path, false)?;
     resolve_model(config.llm.unwrap_or_default(), None, None, None, None).map(|(model, _)| model)
 }
 
@@ -656,4 +674,34 @@ async fn user_acp_rejects_invalid_summary_settings_before_the_first_turn() {
             .expect(field);
         assert!(error.contains("[compact]"), "{field}: {error}");
     }
+}
+
+#[test]
+fn explicit_missing_config_fails_but_missing_platform_default_is_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing.toml");
+
+    let explicit = xiaoo_shared::config::ResolvedConfigPath {
+        path: missing.clone(),
+        source: xiaoo_shared::config::ConfigPathSource::Explicit,
+    };
+    let error = FileConfig::try_load_resolved(&explicit, false)
+        .expect_err("explicit missing config must fail");
+    assert!(
+        error.contains("config file not found"),
+        "unexpected error: {error}"
+    );
+
+    let from_env = xiaoo_shared::config::ResolvedConfigPath {
+        path: missing,
+        source: xiaoo_shared::config::ConfigPathSource::Environment,
+    };
+    assert!(FileConfig::try_load_resolved(&from_env, false).is_err());
+
+    let default = xiaoo_shared::config::ResolvedConfigPath {
+        path: temp.path().join("default.toml"),
+        source: xiaoo_shared::config::ConfigPathSource::Default,
+    };
+    let config = FileConfig::try_load_resolved(&default, false).expect("missing default is empty");
+    assert!(config.llm.is_none());
 }

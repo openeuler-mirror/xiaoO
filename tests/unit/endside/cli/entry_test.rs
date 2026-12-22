@@ -18,6 +18,53 @@ fn parses_explicit_mcp_config_path() {
     );
 }
 
+#[test]
+fn serve_and_export_default_to_the_daemon_port() {
+    let serve = Args::try_parse_from(["xiaoo", "serve"]).unwrap();
+    assert!(matches!(
+        serve.command,
+        Some(Command::Serve { port, .. }) if port == xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT
+    ));
+
+    let export = Args::try_parse_from(["xiaoo", "export", "session-1"]).unwrap();
+    assert!(matches!(
+        export.command,
+        Some(Command::Export { port, .. }) if port == xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT
+    ));
+}
+
+#[test]
+fn serve_forwards_resolved_config_and_mcp_path() {
+    let config = ResolvedConfigPath {
+        path: PathBuf::from("/tmp/custom-config.toml"),
+        source: xiaoo_shared::config::ConfigPathSource::Explicit,
+    };
+    let command = daemon_serve_command(
+        18_080,
+        "127.0.0.1",
+        Some(&config),
+        Some(Path::new("/tmp/custom-mcp.json")),
+    );
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+    assert_eq!(
+        args,
+        [
+            "--port",
+            "18080",
+            "--host",
+            "127.0.0.1",
+            "--config",
+            "/tmp/custom-config.toml",
+            "--mcp-config",
+            "/tmp/custom-mcp.json",
+        ]
+    );
+}
+
 /// Decision table for `generate_title_from_prompt`: long prompts truncate
 /// at ten words, short ones pass verbatim, blank ones yield no title.
 #[test]

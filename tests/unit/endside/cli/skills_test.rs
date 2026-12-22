@@ -1,6 +1,94 @@
 use super::*;
 use std::fs;
 use tempfile::tempdir;
+use xiaoo_shared::skills_support::SkillsSection;
+
+#[test]
+fn skill_resolution_uses_the_explicit_workspace() {
+    let workspace = tempdir().unwrap().path().join("workspace");
+    let file_cfg = FileConfig {
+        skills: Some(SkillsSection {
+            dirs: Some(vec!["team-skills".to_string()]),
+            ..SkillsSection::default()
+        }),
+        ..FileConfig::default()
+    };
+
+    let resolved = resolve_skills_config_from_file(&file_cfg, &workspace);
+
+    assert_eq!(
+        resolved.skills_dirs.first(),
+        Some(&workspace.join(PROJECT_SKILLS_DIR))
+    );
+    assert!(resolved
+        .skills_dirs
+        .contains(&workspace.join("team-skills")));
+}
+
+#[test]
+fn configured_dirs_survive_default_identity_collisions() {
+    let home = Path::new("/home/alice");
+    let file_cfg = FileConfig {
+        skills: Some(SkillsSection {
+            dirs: Some(vec![
+                "team-skills".to_string(),
+                "/opt/custom-skills".to_string(),
+            ]),
+            ..SkillsSection::default()
+        }),
+        ..FileConfig::default()
+    };
+
+    let context = build_skill_context(&file_cfg, home, Some(home));
+    assert_eq!(
+        context.configured_dirs,
+        vec![
+            home.join("team-skills"),
+            PathBuf::from("/opt/custom-skills")
+        ]
+    );
+
+    let workspace = Path::new("/usr/lib");
+    let context = build_skill_context(&file_cfg, workspace, Some(home));
+    assert_eq!(
+        context.configured_dirs,
+        vec![
+            workspace.join("team-skills"),
+            PathBuf::from("/opt/custom-skills"),
+        ]
+    );
+}
+
+#[test]
+fn explicit_missing_skill_config_is_an_error() {
+    let missing = tempdir().unwrap().path().join("missing.toml");
+    let config_path = ResolvedConfigPath {
+        path: missing,
+        source: xiaoo_shared::config::ConfigPathSource::Explicit,
+    };
+
+    let error = try_load_skill_config(Some(&config_path)).unwrap_err();
+
+    assert!(error.contains("config file not found"), "{error}");
+}
+
+#[test]
+fn skill_config_loads_the_explicit_resolved_path() {
+    let temp = tempdir().unwrap();
+    let config_path = temp.path().join("custom.toml");
+    fs::write(&config_path, "[skills]\ndirs = [\"team-skills\"]\n").unwrap();
+    let resolved = ResolvedConfigPath {
+        path: config_path,
+        source: xiaoo_shared::config::ConfigPathSource::Explicit,
+    };
+
+    let config = try_load_skill_config(Some(&resolved)).unwrap();
+
+    assert_eq!(
+        config.skills.unwrap().dirs,
+        Some(vec!["team-skills".to_string()])
+    );
+}
 
 #[test]
 fn copy_dir_rejects_destination_inside_source() {

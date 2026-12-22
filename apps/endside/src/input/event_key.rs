@@ -967,6 +967,7 @@ impl App {
                 .messages
                 .push(crate::chat::Message::system(render_skills_overview(
                     &self.state.agent_config,
+                    &self.state.workspace,
                 )));
             self.state.chat_state.stick_to_bottom = true;
             return Ok(());

@@ -1,6 +1,17 @@
 use serde_json::{json, Value};
 
 use crate::daemon_config::{MCP_REAPER_INTERVAL_DEFAULT_SECS, MCP_TIMEOUT_DEFAULT_SECS};
+use crate::httpserver::rate_limit::{
+    DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_ENABLED, DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND,
+};
+use xiaoo_shared::backend::DEFAULT_MAX_SANDBOX_CNT;
+use xiaoo_shared::config::defaults as config_defaults;
+use xiaoo_shared::gateway::memory_automation::{
+    DEFAULT_CONTEXT_MESSAGES, DEFAULT_MAX_RETRIES, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_PATH,
+    DEFAULT_RECALL_TOKEN_BUDGET, DEFAULT_RECALL_TOP_K, DEFAULT_RETRY_BACKOFF_MS,
+};
+use xiaoo_shared::hook_support::DEFAULT_MAX_PROMPT_CHAIN_DEPTH;
+use xiaoo_shared::mcp_support::DEFAULT_TIMEOUT_MS;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -37,7 +48,7 @@ pub fn config_schema() -> Value {
                 field_default("kvcache_debug_enabled", "boolean", false, json!(false)),
             ]),
             section("channels", "渠道", "object", &[
-                field_default("interaction_timeout_secs", "integer", false, json!(600)),
+                field_default("interaction_timeout_secs", "integer", false, json!(config_defaults::DEFAULT_INTERACTION_TIMEOUT_SECS)),
             ]),
             section("channels.feishu", "飞书", "object", &[
                 field_default("enabled", "boolean", false, json!(false)),
@@ -65,18 +76,18 @@ pub fn config_schema() -> Value {
                 field("allowed_origins", "string_array", false),
             ]),
             section("http.rate_limit", "HTTP 限流", "object", &[
-                field_default("enabled", "boolean", false, json!(true)),
-                field_default("requests_per_second", "integer", false, json!(2)),
-                field_default("burst", "integer", false, json!(10)),
+                field_default("enabled", "boolean", false, json!(DEFAULT_RATE_LIMIT_ENABLED)),
+                field_default("requests_per_second", "integer", false, json!(DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND)),
+                field_default("burst", "integer", false, json!(DEFAULT_RATE_LIMIT_BURST)),
             ]),
             section("http.rate_limit.routes.*", "路由限流", "map", &[
-                field_default("requests_per_second", "integer", false, json!(2)),
-                field_default("burst", "integer", false, json!(10)),
+                field_default("requests_per_second", "integer", false, json!(DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND)),
+                field_default("burst", "integer", false, json!(DEFAULT_RATE_LIMIT_BURST)),
             ]),
             section("http.dashboard", "Dashboard", "object", &[
                 field_default("enabled", "boolean", false, json!(true)),
-                field_default("host", "string", false, json!("127.0.0.1")),
-                field_default("port", "integer", false, json!(28081)),
+                field_default("host", "string", false, json!(config_defaults::DEFAULT_DASHBOARD_HOST)),
+                field_default("port", "integer", false, json!(config_defaults::DEFAULT_DASHBOARD_PORT)),
             ]),
             section("agents", "Agent 实例", "object", &[
                 field("default_agent_id", "string", false),
@@ -111,7 +122,7 @@ pub fn config_schema() -> Value {
                 field("disabled", "string_array", false),
                 field("policies", "json_map", false),
                 field("plugins", "path_array", false),
-                field_default("max_prompt_chain_depth", "integer", false, json!(128)),
+                field_default("max_prompt_chain_depth", "integer", false, json!(DEFAULT_MAX_PROMPT_CHAIN_DEPTH)),
             ]),
             section("mcp.servers[]", "MCP Client", "array", &[
                 field("name", "string", true),
@@ -124,7 +135,7 @@ pub fn config_schema() -> Value {
                 field("agent_id", "string", false),
                 field("headers", "string_map", false),
                 field_default("enabled", "boolean", false, json!(true)),
-                field_default("timeout_ms", "integer", false, json!(30000)),
+                field_default("timeout_ms", "integer", false, json!(DEFAULT_TIMEOUT_MS)),
                 field("effect", "effect", false),
             ]),
             section("mcp_server", "MCP Server", "object", &[
@@ -165,13 +176,13 @@ pub fn config_schema() -> Value {
             section("memory_automation", "长期记忆", "object", &[
                 field_default("enabled", "boolean", false, json!(false)),
                 field("server", "string", false),
-                field_default("recall_top_k", "integer", false, json!(5)),
-                field_default("recall_token_budget", "integer", false, json!(512)),
-                field_default("context_messages", "integer", false, json!(0)),
-                field_default("queue_path", "path", false, json!("memory-automation-queue.jsonl")),
-                field_default("queue_capacity", "integer", false, json!(256)),
-                field_default("max_retries", "integer", false, json!(5)),
-                field_default("retry_backoff_ms", "integer", false, json!(250)),
+                field_default("recall_top_k", "integer", false, json!(DEFAULT_RECALL_TOP_K)),
+                field_default("recall_token_budget", "integer", false, json!(DEFAULT_RECALL_TOKEN_BUDGET)),
+                field_default("context_messages", "integer", false, json!(DEFAULT_CONTEXT_MESSAGES)),
+                field_default("queue_path", "path", false, json!(DEFAULT_QUEUE_PATH)),
+                field_default("queue_capacity", "integer", false, json!(DEFAULT_QUEUE_CAPACITY)),
+                field_default("max_retries", "integer", false, json!(DEFAULT_MAX_RETRIES)),
+                field_default("retry_backoff_ms", "integer", false, json!(DEFAULT_RETRY_BACKOFF_MS)),
                 field("allowed_agent_roles", "string_array", false),
             ]),
             section("server.operation_backend", "运行后端", "object", &[
@@ -180,8 +191,8 @@ pub fn config_schema() -> Value {
             ]),
             section("cron", "Cron", "object", &[
                 field("jobs_dir", "path", false),
-                field_default("max_concurrent_jobs", "integer", false, json!(3)),
-                field_default("default_timeout_secs", "integer", false, json!(3600)),
+                field_default("max_concurrent_jobs", "integer", false, json!(config_defaults::DEFAULT_CRON_MAX_CONCURRENT_JOBS)),
+                field_default("default_timeout_secs", "integer", false, json!(config_defaults::DEFAULT_CRON_TIMEOUT_SECS)),
             ]),
             section("trace", "追踪", "object", &[
                 enum_field("storage_backend", &["moirai-sqlite", "stdout", "noop"]),
@@ -203,7 +214,7 @@ pub fn config_schema() -> Value {
                 field("agent_order", "string_array", false),
             ]),
             section("sandbox", "沙箱全局设置", "external", &[
-                field_default("max_sandbox_cnt", "integer", false, json!(20)),
+                field_default("max_sandbox_cnt", "integer", false, json!(DEFAULT_MAX_SANDBOX_CNT)),
             ]),
             section("cron.jobs[]", "Cron 任务", "external", &[
                 field("name", "string", true),
@@ -213,8 +224,8 @@ pub fn config_schema() -> Value {
                 field("agent_role", "string", false),
                 field("timeout_secs", "integer", false),
                 field_default("enabled", "boolean", false, json!(true)),
-                field_default("max_retries", "integer", false, json!(0)),
-                field_default("retry_delay_secs", "integer", false, json!(60)),
+                field_default("max_retries", "integer", false, json!(config_defaults::DEFAULT_CRON_MAX_RETRIES)),
+                field_default("retry_delay_secs", "integer", false, json!(config_defaults::DEFAULT_CRON_RETRY_DELAY_SECS)),
             ]),
         ]
     })

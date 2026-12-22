@@ -1371,9 +1371,9 @@ fn root_stream_agent_matching_is_case_insensitive() {
     let (_, mut state) = runtime_and_state();
     let agent_config = std::sync::Arc::make_mut(&mut state.agent_config);
     agent_config.agents.default_agent_id = Some("Review".to_string());
-    agent_config.agents.list = vec![crate::support::config::AgentConfig {
+    agent_config.agents.list = vec![xiaoo_shared::config_sections::AgentConfig {
         id: "Review".to_string(),
-        ..crate::support::config::AgentConfig::default()
+        ..xiaoo_shared::config_sections::AgentConfig::default()
     }];
 
     // Daemon reports the configured id verbatim ("Review"); the TUI

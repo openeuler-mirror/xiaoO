@@ -1,80 +1,34 @@
 use crate::backend::GatewayBackendConfig;
-use crate::cli::config::CompactSection;
 use crate::provider_defaults::default_api_key_env_for_provider;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use xiaoo_api::chat::HookerRegistryConfig;
 use xiaoo_api::chat::ReasoningEffort;
 use xiaoo_api::llm::{
     FlatLlmConnection, FlatLlmConnectionTarget, LlmModelEntry, RequestHeadersConfig,
 };
-use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
-use xiaoo_shared::config_lock::{hidden_sibling, ConfigFileLock};
+use xiaoo_shared::config::{read_config_file, write_config_atomically};
+use xiaoo_shared::config_lock::ConfigFileLock;
+pub use xiaoo_shared::config_sections::{
+    install_builtin_agent_roles, AgentRoleConfig, AgentsConfig, CompactSection, LspConfig,
+    SubagentRoleConfig,
+};
 use xiaoo_shared::gateway::llm_assembly::config::{
     require_model, LlmProfileConfig, UserLlmConfig, UserRateLimit,
 };
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::lsp_support::{build_extra_server_configs, LspServiceRegistry};
 use xiaoo_shared::mcp_support::{self, McpSection};
-use xiaoo_shared::skills_support::SkillsConfig as ResolvedSkillsConfig;
 pub use xiaoo_shared::skills_support::SkillsSection;
+use xiaoo_shared::skills_support::{resolve_skills_config, SkillsConfig as ResolvedSkillsConfig};
 use xiaoo_shared::text_utils::non_blank_trimmed;
 
 use super::config_doc;
-
-const DEFAULT_AGENT_ID: &str = "main";
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct LspConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub disabled_servers: Vec<String>,
-    #[serde(default)]
-    pub extra_servers: Vec<ExtraServerConfig>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExtraServerConfig {
-    pub id: String,
-    pub extensions: Vec<String>,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub root_markers: Vec<String>,
-    pub language_id: String,
-}
-
-impl xiaoo_shared::lsp_support::ExtraServerConfigView for ExtraServerConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn extensions(&self) -> &[String] {
-        &self.extensions
-    }
-
-    fn command(&self) -> &str {
-        &self.command
-    }
-
-    fn args(&self) -> &[String] {
-        &self.args
-    }
-
-    fn root_markers(&self) -> &[String] {
-        &self.root_markers
-    }
-
-    fn language_id(&self) -> &str {
-        &self.language_id
-    }
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -408,130 +362,23 @@ fn effective_api_base<'a>(provider: &str, api_base: &'a str) -> &'a str {
     api_base.trim_end_matches('/')
 }
 
-/// TUI-side mirror of the daemon's `AgentsConfig`
-/// (`apps/serverside/src/daemon_config.rs`). `default_agent_id` is
-/// `Option<String>` so the daemon's standard "unset" spelling — the key
-/// ABSENT — round-trips as `None` and never materializes as
-/// `default_agent_id = "main"` on save (which would either flip the
-/// daemon's root agent or fail its startup validation on an empty list).
-/// An explicit-but-blank `""` is treated as unset here for local-mode
-/// compatibility; the daemon rejects that spelling at startup, so it
-/// cannot fork remote-mode resolution.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct AgentsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub list: Vec<AgentConfig>,
-}
-
-/// TUI-side mirror of the daemon's `AgentConfig`
-/// (`apps/serverside/src/daemon_config.rs`). The TUI does not consume
-/// `default`/`profile_id`/`system_prompt`, but they MUST parse
-/// (and round-trip through `save_to`) so the shared config.toml keeps the
-/// daemon's fields intact and both sides resolve the same root agent id:
-/// `resolve_default_agent_id` mirrors the daemon's fallback chain, which
-/// includes the `default = true` entry. `workspace` is the exception: the
-/// TUI reads it to suppress the client-cwd hint for pinned agents
-/// (see `remote_open_workspace_hint`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct AgentConfig {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub default: bool,
-    /// Explicit workspace pin; when set, the daemon's configured workspace
-    /// wins over the client-cwd hint (see `remote_open_workspace_hint`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-/// Write via a temp sibling + `fs::rename` so a crash cannot truncate a good file.
-fn write_config_atomically(path: &Path, content: &str) -> Result<()> {
-    let temp_path = hidden_sibling(path, &unique_temp_suffix());
-    let result =
-        write_temp_file(&temp_path, content, path).and_then(|_| fs::rename(&temp_path, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result.with_context(|| format!("failed to write config file {}", path.display()))
-}
-
-fn unique_temp_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static CALL: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "tmp-{}-{}-{}",
-        std::process::id(),
-        nanos,
-        CALL.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-/// `create_new` (no symlink following), the destination's permission bits, and a flush.
-fn write_temp_file(temp_path: &Path, content: &str, dest: &Path) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp_path)?;
-    if let Some(mode) = fs::metadata(dest)
-        .ok()
-        // Mask off the file-type bits; chmod only sees permission bits.
-        .map(|meta| meta.permissions().mode() & 0o7777)
-    {
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    file.write_all(content.as_bytes())?;
-    file.sync_all()
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct AgentRoleConfig {
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, bool>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SubagentRoleConfig {
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, bool>,
-}
-
 impl Config {
     /// Read and parse the config, returning the content from the same
     /// read: the TUI's identity snapshot must hash the bytes that entered
     /// memory (`ConfigFileIdentity::from_loaded_content`).
     pub fn load_from_with_content(path: &Path) -> Result<(Self, String)> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let content = match read_config_file(path)? {
+            Some(content) => content,
+            None => {
+                // Keep the NotFound kind: ACP maps it to “user model config not
+                // found” for both the platform default and an explicit path.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("config file not found: {}", path.display()),
+                )
+                .into());
+            }
+        };
         let config = Self::parse_config(&content, path)?;
         Ok((config, content))
     }
@@ -616,7 +463,7 @@ impl Config {
         home: Option<&Path>,
         toml_source: &Path,
     ) -> Result<(), mcp_support::McpConfigError> {
-        self.runtime_mcp_servers = Some(load_merged_mcp_servers(
+        self.runtime_mcp_servers = Some(mcp_support::load_merged_mcp_servers(
             &self.mcp.servers,
             explicit_path,
             workspace,
@@ -676,21 +523,9 @@ impl Config {
     /// daemon's `resolve_agent_by_id` (which trims); whitespace-only
     /// spellings are treated as unset, like `""`.
     pub fn resolve_default_agent_id(&self) -> String {
-        if let Some(id) = self
-            .agents
-            .default_agent_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-        {
-            return id.trim().to_lowercase();
-        }
-        self.agents
-            .list
-            .iter()
-            .find(|agent| agent.default)
-            .or_else(|| self.agents.list.first())
-            .map(|agent| agent.id.to_lowercase())
-            .unwrap_or_else(|| DEFAULT_AGENT_ID.to_string())
+        // 回退链与 daemon 共用 `AgentsConfig::resolve_default_agent_id`；
+        // TUI 本地按既有约定统一折叠为小写，供 UI 与远端事件路由使用。
+        self.agents.resolve_default_agent_id().to_lowercase()
     }
 
     /// Mirrors the daemon's `validate_agents`
@@ -701,32 +536,8 @@ impl Config {
     /// bootstrap too, instead of silently resolving the first `default =
     /// true` entry.
     pub fn validate_default_agent_id(&self) -> Result<()> {
-        if self
-            .agents
-            .list
-            .iter()
-            .filter(|agent| agent.default)
-            .count()
-            > 1
-        {
-            bail!("only one agents.list item may set default=true");
-        }
-
-        let ids = self.list_agent_ids();
-        if ids.is_empty() {
-            return Ok(());
-        }
-
-        let default_agent_id = self.resolve_default_agent_id();
-        if ids.contains(&default_agent_id) {
-            return Ok(());
-        }
-
-        bail!(
-            "default agent id {:?} not in agents.list (available: {:?})",
-            default_agent_id,
-            ids
-        )
+        // 与 daemon 使用同一份结构校验，避免共享 config.toml 只被一侧拒绝。
+        self.agents.validate()
     }
 
     pub fn agent_role_ids(&self) -> Vec<String> {
@@ -771,54 +582,8 @@ impl Config {
         active_role.and_then(|role_id| self.agent_role(role_id))
     }
 
-    pub fn resolve_skills_config(&self) -> ResolvedSkillsConfig {
-        let mut skills_dirs = Vec::new();
-
-        // Priority 1: Project level (highest)
-        skills_dirs.push(PathBuf::from(".xiaoo/skills"));
-
-        // Priority 2: Config file user dirs (medium)
-        if let Some(skills) = self.skills.as_ref() {
-            if let Some(extra_dirs) = skills.dirs.as_ref() {
-                for dir in extra_dirs {
-                    let path = PathBuf::from(dir);
-                    let dir_str = path.to_string_lossy();
-                    if dir_str != ".xiaoo/skills"
-                        && !dir_str.ends_with("/.xiaoo/skills")
-                        && !dir_str.ends_with("\\.xiaoo\\skills")
-                        && dir_str != "/usr/lib/.xiaoo/skills"
-                    {
-                        skills_dirs.push(path);
-                    }
-                }
-            }
-        }
-
-        // Priority 3: User level
-        if let Some(home) = dirs::home_dir() {
-            skills_dirs.push(home.join(".xiaoo").join("skills"));
-        }
-
-        // Priority 4: System level (lowest) - for built-in skills like xiaoo-guardian
-        skills_dirs.push(PathBuf::from("/usr/lib/.xiaoo/skills"));
-
-        ResolvedSkillsConfig {
-            skills_dirs,
-            allow_scripts: self
-                .skills
-                .as_ref()
-                .and_then(|skills| skills.allow_scripts)
-                .unwrap_or(false),
-            disabled: self
-                .skills
-                .as_ref()
-                .map(|skills| skills.disabled.iter().cloned().collect())
-                .unwrap_or_default(),
-            max_listing_description_chars: SkillsSection::resolve_listing_limit(
-                self.skills.as_ref(),
-            ),
-            ..ResolvedSkillsConfig::default()
-        }
+    pub fn resolve_skills_config(&self, workspace: &Path) -> ResolvedSkillsConfig {
+        resolve_skills_config(self.skills.as_ref(), workspace, dirs::home_dir().as_deref())
     }
 
     pub fn build_lsp_registry(&self) -> Option<Arc<LspServiceRegistry>> {
@@ -832,24 +597,6 @@ impl Config {
             lsp.disabled_servers.clone(),
         )))
     }
-}
-
-pub(crate) fn load_merged_mcp_servers(
-    toml_servers: &[mcp_support::McpServerConfig],
-    explicit_path: Option<&Path>,
-    workspace: &Path,
-    home: Option<&Path>,
-    toml_source: &Path,
-) -> Result<Vec<mcp_support::McpServerConfig>, mcp_support::McpConfigError> {
-    let json_source = mcp_support::resolve_json_config_path(explicit_path, workspace, home);
-    let json_servers = mcp_support::load_json_servers(explicit_path, workspace, home)?;
-    let fallback_json_source = workspace.join(".mcp.json");
-    mcp_support::merge_server_configs(
-        toml_servers.to_vec(),
-        json_servers,
-        toml_source,
-        json_source.as_deref().unwrap_or(&fallback_json_source),
-    )
 }
 
 pub fn require_tui_bootstrap_config(config: Option<Config>, config_path: &Path) -> Result<Config> {
@@ -882,30 +629,6 @@ pub fn require_tui_bootstrap_config(config: Option<Config>, config_path: &Path) 
 
     config.llm.apply_rate_limit();
     Ok(config)
-}
-
-fn install_builtin_agent_roles(agent_roles: &mut BTreeMap<String, AgentRoleConfig>) -> Result<()> {
-    if agent_roles.contains_key(PLAN_AGENT_ID) {
-        bail!("agent role `{PLAN_AGENT_ID}` is builtin and cannot be overridden in config");
-    }
-
-    agent_roles.insert(
-        PLAN_AGENT_ID.to_string(),
-        AgentRoleConfig {
-            description: PLAN_AGENT_DESCRIPTION.to_string(),
-            prompt: Some(PLAN_AGENT_PROMPT.to_string()),
-            max_turns: None,
-            tools: BTreeMap::from([
-                ("bash".to_string(), false),
-                ("file_edit".to_string(), false),
-                ("file_write".to_string(), false),
-                ("send_file".to_string(), false),
-                ("spawn_subagent".to_string(), false),
-            ]),
-        },
-    );
-
-    Ok(())
 }
 
 pub fn save_llm_secret(config_path: &Path, env_name: &str, secret: &str) -> Result<()> {

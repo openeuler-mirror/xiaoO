@@ -461,7 +461,7 @@ pub(crate) async fn build_runtime_config_from_inputs(
         hooker: inputs.agent_config.hooker.clone(),
         operation_backend: inputs.agent_config.operation_backend.clone(),
         lsp_registry: inputs.agent_config.build_lsp_registry(),
-        skills_config: inputs.agent_config.resolve_skills_config(),
+        skills_config: inputs.agent_config.resolve_skills_config(&inputs.workspace),
         subagent_roles: inputs
             .agent_config
             .subagent

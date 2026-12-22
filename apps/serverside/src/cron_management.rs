@@ -3,6 +3,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::daemon_config::DaemonConfig;
+use xiaoo_shared::config::defaults::{
+    default_cron_jobs_dir, DEFAULT_CRON_MAX_CONCURRENT_JOBS, DEFAULT_CRON_TIMEOUT_SECS,
+};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CronIssue {
@@ -157,7 +160,7 @@ pub fn cron_report(config: &DaemonConfig) -> CronReport {
     let (max_concurrent_jobs, default_timeout_secs) = config
         .cron_section()
         .map(|section| (section.max_concurrent_jobs, section.default_timeout_secs))
-        .unwrap_or((3, 3600));
+        .unwrap_or((DEFAULT_CRON_MAX_CONCURRENT_JOBS, DEFAULT_CRON_TIMEOUT_SECS));
 
     if !configured {
         return CronReport {
@@ -225,11 +228,13 @@ pub fn cron_report(config: &DaemonConfig) -> CronReport {
 }
 
 fn cron_jobs_file(config: &DaemonConfig) -> PathBuf {
-    let configured = config
-        .cron_section()
-        .map(|section| section.jobs_dir.as_str())
-        .unwrap_or("~/.config/xiaoo/cron");
-    expand_home(configured).join("jobs.toml")
+    let jobs_dir = match config.cron_section() {
+        Some(section) => section.resolve_jobs_dir().ok(),
+        None => default_cron_jobs_dir().ok(),
+    };
+    jobs_dir
+        .map(|dir| expand_home(&dir).join("jobs.toml"))
+        .unwrap_or_default()
 }
 
 fn expand_home(path: &str) -> PathBuf {

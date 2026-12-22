@@ -7,6 +7,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use xiaoo_shared::config::defaults::{
+    default_cron_jobs_dir, DEFAULT_CRON_MAX_RETRIES, DEFAULT_CRON_RETRY_DELAY_SECS,
+    DEFAULT_CRON_TIMEOUT_SECS,
+};
+use xiaoo_shared::config::write_config_atomically;
+use xiaoo_shared::config_sections::CronSection;
 use xiaoo_shared::cron::validate_cron_expr as validate_cron_expr_inner;
 
 /// A cron job entry for TUI display and editing.
@@ -84,26 +90,6 @@ struct JobToml {
     retry_delay_secs: Option<u64>,
 }
 
-/// Simple cron section from config.toml (only what the TUI needs).
-#[derive(Debug, Clone, Default, Deserialize)]
-struct CronSectionRaw {
-    #[serde(default = "default_cron_jobs_dir")]
-    jobs_dir: String,
-    #[serde(default = "default_cron_timeout")]
-    default_timeout_secs: u64,
-}
-
-fn default_cron_jobs_dir() -> String {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config/xiaoo/cron")
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn default_cron_timeout() -> u64 {
-    3600
-}
-
 // ── Public API ──────────────────────────────────────────────────
 
 /// Load the cron configuration and the parsed jobs from the current config.
@@ -117,16 +103,17 @@ pub fn load_cron_snapshot(
     let config_content = fs::read_to_string(config_path)
         .map_err(|e| anyhow::anyhow!("failed to read config.toml: {e}"))?;
 
-    // A missing or broken cron config must not block the TUI: the whole
-    // chain is .ok()-tolerant and falls back to the default dir and timeout.
-    let cron_section: Option<CronSectionRaw> = toml::from_str(&config_content)
+    // A missing or malformed `[cron]` section falls back to the shared
+    // defaults. Failing to resolve the platform default directory itself is
+    // still surfaced instead of silently using a process-relative path.
+    let cron_section: Option<CronSection> = toml::from_str(&config_content)
         .ok()
         .and_then(|v: toml::Value| v.get("cron").cloned())
-        .and_then(|v| CronSectionRaw::deserialize(v).ok());
+        .and_then(|v| CronSection::deserialize(v).ok());
 
     let (jobs_dir, default_timeout_secs, cron_section_present) = match cron_section {
-        Some(cfg) => (cfg.jobs_dir, cfg.default_timeout_secs, true),
-        None => (default_cron_jobs_dir(), default_cron_timeout(), false),
+        Some(cfg) => (cfg.resolve_jobs_dir()?, cfg.default_timeout_secs, true),
+        None => (default_cron_jobs_dir()?, DEFAULT_CRON_TIMEOUT_SECS, false),
     };
 
     let jobs_dir = shellexpand::tilde(&jobs_dir).into_owned();
@@ -171,7 +158,7 @@ pub fn write_jobs(params: &WriteJobsParams, jobs: &[CronJobEntry]) -> anyhow::Re
             } else {
                 None
             },
-            retry_delay_secs: if j.retry_delay_secs != 60 {
+            retry_delay_secs: if j.retry_delay_secs != DEFAULT_CRON_RETRY_DELAY_SECS {
                 Some(j.retry_delay_secs)
             } else {
                 None
@@ -190,7 +177,7 @@ pub fn write_jobs(params: &WriteJobsParams, jobs: &[CronJobEntry]) -> anyhow::Re
     let content = toml::to_string_pretty(&jobs_toml)
         .map_err(|e| anyhow::anyhow!("failed to serialize jobs.toml: {e}"))?;
 
-    fs::write(&params.jobs_file, &content)
+    write_config_atomically(&params.jobs_file, &content)
         .map_err(|e| anyhow::anyhow!("failed to write jobs.toml: {e}"))?;
 
     Ok(())
@@ -220,8 +207,8 @@ fn parse_jobs_toml(content: &str, default_timeout: u64) -> anyhow::Result<Vec<Cr
                 agent_role: j.agent_role,
                 timeout_secs: j.timeout_secs.unwrap_or(default_timeout),
                 enabled: j.enabled.unwrap_or(true),
-                max_retries: j.max_retries.unwrap_or(0),
-                retry_delay_secs: j.retry_delay_secs.unwrap_or(60),
+                max_retries: j.max_retries.unwrap_or(DEFAULT_CRON_MAX_RETRIES),
+                retry_delay_secs: j.retry_delay_secs.unwrap_or(DEFAULT_CRON_RETRY_DELAY_SECS),
             })
         })
         .collect()
