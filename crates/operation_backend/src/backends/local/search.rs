@@ -10,6 +10,62 @@ use async_trait::async_trait;
 use glob::Pattern;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Maximum filesystem entries visited by one glob/grep walk.
+///
+/// A recursive walk over a large tree (for example the whole workshop
+/// `workdirs` directory) can run for many minutes. The walk runs on a
+/// blocking thread, so cancelling the async tool call does not stop it and
+/// the CLI cannot exit until the walk finishes. Bound it explicitly.
+const MAX_SEARCH_ENTRIES: usize = 200_000;
+
+/// Maximum wall-clock time for one glob/grep walk.
+const MAX_SEARCH_DURATION: Duration = Duration::from_secs(30);
+
+/// Per-walk budget shared by `collect_paths` and `collect_files`.
+struct SearchBudget {
+    deadline: Instant,
+    visited: usize,
+    max_entries: usize,
+    duration: Duration,
+}
+
+impl SearchBudget {
+    fn new() -> Self {
+        Self::with_limits(MAX_SEARCH_ENTRIES, MAX_SEARCH_DURATION)
+    }
+
+    fn with_limits(max_entries: usize, duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+            visited: 0,
+            max_entries,
+            duration,
+        }
+    }
+
+    fn visit(&mut self) -> Result<(), OperationError> {
+        self.visited += 1;
+        if self.visited > self.max_entries {
+            return Err(OperationError::ExecutionFailed {
+                message: format!(
+                    "search aborted after visiting {} entries; narrow the path or pattern",
+                    self.max_entries
+                ),
+            });
+        }
+        if Instant::now() >= self.deadline {
+            return Err(OperationError::ExecutionFailed {
+                message: format!(
+                    "search aborted after {}s; narrow the path or pattern",
+                    self.duration.as_secs()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct LocalSearch {
     _state: Arc<LocalBackendState>,
@@ -35,6 +91,7 @@ impl OperationSearch for LocalSearch {
             }
         })?;
         let limit = request.limit;
+        let mut budget = SearchBudget::new();
 
         // Move the recursive walk (read_dir + canonicalize + is_dir) onto a
         // blocking thread; it's purely CPU/IO-bound and would stall the
@@ -48,6 +105,8 @@ impl OperationSearch for LocalSearch {
                 base_dir.as_path(),
                 base_dir.as_path(),
                 &pattern,
+                limit,
+                &mut budget,
                 &mut out,
             )?;
             Ok::<_, OperationError>(out)
@@ -85,13 +144,19 @@ impl OperationSearch for LocalSearch {
         // Walk the tree on the blocking pool — `read_dir` + `canonicalize`
         // per entry are syscalls we don't want on the async worker.
         let target_dir_for_walk = target_dir.clone();
+        let mut budget = SearchBudget::new();
         let mut files: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
             state
                 .policy
                 .check_read(target_dir_for_walk.as_path(), "grep")?;
             state.ensure_directory(target_dir_for_walk.as_path())?;
             let mut out = Vec::new();
-            collect_files(state.as_ref(), target_dir_for_walk.as_path(), &mut out)?;
+            collect_files(
+                state.as_ref(),
+                target_dir_for_walk.as_path(),
+                &mut budget,
+                &mut out,
+            )?;
             Ok::<_, OperationError>(out)
         })
         .await
@@ -178,8 +243,11 @@ fn collect_paths(
     root: &Path,
     current: &Path,
     pattern: &Pattern,
+    limit: Option<usize>,
+    budget: &mut SearchBudget,
     entries: &mut Vec<PathBuf>,
 ) -> Result<(), OperationError> {
+    budget.visit()?;
     // Caller already policy-checked the walk root; re-check only when
     // descending into a new subdirectory.
     state.policy.check_read(current, "glob")?;
@@ -194,9 +262,15 @@ fn collect_paths(
             .unwrap_or("");
         if pattern.matches(relative) || pattern.matches_path(path.as_path()) {
             entries.push(path.clone());
+            if limit.is_some_and(|limit| entries.len() >= limit) {
+                return Ok(());
+            }
         }
         if path.is_dir() {
-            collect_paths(state, root, path.as_path(), pattern, entries)?;
+            collect_paths(state, root, path.as_path(), pattern, limit, budget, entries)?;
+            if limit.is_some_and(|limit| entries.len() >= limit) {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -205,15 +279,17 @@ fn collect_paths(
 fn collect_files(
     state: &LocalBackendState,
     current: &Path,
+    budget: &mut SearchBudget,
     entries: &mut Vec<PathBuf>,
 ) -> Result<(), OperationError> {
+    budget.visit()?;
     state.policy.check_read(current, "grep")?;
     for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         let path = entry.path();
         state.policy.check_read(path.as_path(), "grep")?;
         if path.is_dir() {
-            collect_files(state, path.as_path(), entries)?;
+            collect_files(state, path.as_path(), budget, entries)?;
         } else if path.is_file() {
             entries.push(path);
         }

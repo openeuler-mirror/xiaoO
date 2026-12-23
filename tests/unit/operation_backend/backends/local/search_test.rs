@@ -46,3 +46,25 @@ fn grep_outside_policy_root_is_denied() {
     ));
     let _ = std::fs::remove_dir_all(root.as_path());
 }
+
+#[test]
+fn search_budget_aborts_after_entry_limit() {
+    let mut budget = SearchBudget::with_limits(2, Duration::from_secs(60));
+    assert!(budget.visit().is_ok());
+    assert!(budget.visit().is_ok());
+    let error = budget.visit().unwrap_err();
+    assert!(
+        matches!(error, OperationError::ExecutionFailed { .. }),
+        "third visit must exceed the entry budget, got {error:?}"
+    );
+}
+
+#[test]
+fn search_budget_aborts_after_deadline() {
+    let mut budget = SearchBudget::with_limits(1_000, Duration::from_millis(0));
+    let error = budget.visit().unwrap_err();
+    assert!(
+        matches!(error, OperationError::ExecutionFailed { .. }),
+        "expired budget must abort, got {error:?}"
+    );
+}
