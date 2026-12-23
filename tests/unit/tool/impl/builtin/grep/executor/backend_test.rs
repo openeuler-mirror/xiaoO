@@ -193,6 +193,28 @@ fn bounded_collector_stops_at_cap() {
     assert_eq!(lines, vec!["a", "b", "c", "d"]);
 }
 
+/// Collector must bound the byte length of a single line, not just the line
+/// count. This is defense in depth for non-local backends that buffer a whole
+/// line before the sink sees it (the local backend already caps at 1 MiB).
+#[test]
+fn bounded_collector_truncates_overlong_line() {
+    let collector = BoundedLineCollector::for_head_limit(3, 0);
+    let long_line = "x".repeat(MAX_COLLECTED_LINE_BYTES + 1024);
+
+    assert!(collector.on_line(&long_line));
+    let lines = collector.into_lines();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].len() <= MAX_COLLECTED_LINE_BYTES + 64,
+        "line must stay near the byte cap, got {} bytes",
+        lines[0].len()
+    );
+    assert!(
+        lines[0].contains("grep: line truncated"),
+        "truncated line must carry a visible marker"
+    );
+}
+
 /// `resolve_head_limit`: omitted→250, 0→2000, >cap→2000, at-cap→pass.
 #[test]
 fn resolve_head_limit_handles_all_branches() {

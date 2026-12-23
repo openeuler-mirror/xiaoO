@@ -624,6 +624,13 @@ pub(super) const MAX_TOOL_OUTPUT_BYTES: usize = 50 * 1024;
 pub(super) const MAX_TOOL_OUTPUT_LINES: usize = 2_000;
 const TRUNCATED_TOOL_OUTPUT_DIR: &str = "truncated_tool_output";
 const TRUNCATED_RETENTION_DAYS: u64 = 7;
+/// Maximum bytes of a single truncated tool output persisted to disk.
+///
+/// The old code wrote the full output, so one pathological multi-hundred-MiB
+/// tool result could fill the disk and then be re-read by a later `grep`.
+/// Larger outputs are saved as head+tail around an explicit truncation
+/// marker; the model can still page the region it needs with `file_read`.
+pub(super) const MAX_SAVED_TOOL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Lazy-cleanup day-counter — guards `maybe_cleanup_truncated_dir` to run
 /// at most once per day so truncation calls stay cheap.
@@ -709,12 +716,13 @@ pub(super) fn truncate_tool_output(tool_name: &str, call_id: &str, output: &str)
         std::fs::create_dir_all(&dir).ok()?;
         let filename = format!("{}.{}.{}.txt", tool_name, now_ms(), call_id);
         let path = dir.join(&filename);
-        std::fs::write(&path, output).ok().map(|_| {
+        write_saved_tool_output(&path, output).ok().map(|_| {
             maybe_cleanup_truncated_dir(&dir);
             path
         })
     });
 
+    let saved_capped = output.len() > MAX_SAVED_TOOL_OUTPUT_BYTES;
     let trigger = if hit_byte_limit {
         "byte limit"
     } else {
@@ -722,13 +730,44 @@ pub(super) fn truncate_tool_output(tool_name: &str, call_id: &str, output: &str)
     };
 
     let location = saved_path
-        .map(|path| format!("Full output saved to: {}\n", path.display()))
+        .map(|path| {
+            let cap_note = if saved_capped {
+                " (saved output capped at 8 MiB; head and tail kept)"
+            } else {
+                ""
+            };
+            format!("Full output saved to: {}{}\n", path.display(), cap_note)
+        })
         .unwrap_or_default();
     format!(
         "{preview}\n[Tool output truncated ({trigger}): omitted {omitted_bytes} bytes ({omitted_lines} lines), \
          showing first {kept_bytes} bytes ({kept_lines} lines)]\n\
-         {location}Use `file_read` with offset/limit or `grep` to search the full content."
+         {location}Use `file_read` with offset/limit to page through the saved content; \
+         avoid `grep` on files with very long lines."
     )
+}
+
+/// Persist a truncated tool output without letting one result fill the disk.
+pub(super) fn write_saved_tool_output(
+    path: &std::path::Path,
+    output: &str,
+) -> std::io::Result<()> {
+    if output.len() <= MAX_SAVED_TOOL_OUTPUT_BYTES {
+        return std::fs::write(path, output);
+    }
+
+    let head_end = char_boundary_before(output, MAX_SAVED_TOOL_OUTPUT_BYTES / 2);
+    let tail_len = MAX_SAVED_TOOL_OUTPUT_BYTES - head_end;
+    let tail_start = char_boundary_before(output, output.len().saturating_sub(tail_len));
+    let saved = format!(
+        "{}\n[xiaoo: saved output truncated: {} bytes total; showing first {} and last {} bytes]\n{}",
+        &output[..head_end],
+        output.len(),
+        head_end,
+        output.len() - tail_start,
+        &output[tail_start..],
+    );
+    std::fs::write(path, saved)
 }
 
 /// Lazy cleanup of truncated tool output files older than

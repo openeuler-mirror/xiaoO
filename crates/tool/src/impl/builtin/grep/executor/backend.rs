@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use super::super::validation::backend as validation;
 use super::constants::{
     default_timeout_ms, max_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT,
-    MAX_COLLECTION_WINDOW, RG_MAX_COLUMNS, VCS_DIRECTORIES_TO_EXCLUDE,
+    MAX_COLLECTION_WINDOW, MAX_COLLECTED_LINE_BYTES, RG_MAX_COLUMNS,
+    VCS_DIRECTORIES_TO_EXCLUDE,
 };
 use super::input::{GrepInput, OutputMode};
 use super::output::GrepOutput;
@@ -1009,12 +1010,26 @@ impl LineSink for BoundedLineCollector {
         if guard.kept.len() >= self.max_keep {
             return false;
         }
-        // Strip `\r` so CRLF sources yield clean lines. Do NOT pre-skip
-        // `offset` here — pagination is applied downstream by
-        // `apply_head_limit`.
-        guard.kept.push(line.replace('\r', ""));
+        guard.kept.push(normalize_collected_line(line));
         true
     }
+}
+
+/// Normalize one collected line: strip `\r` and bound its byte length.
+///
+/// Do NOT pre-skip `offset` here — pagination is applied downstream by
+/// `apply_head_limit`.
+fn normalize_collected_line(line: &str) -> String {
+    if line.len() <= MAX_COLLECTED_LINE_BYTES {
+        return line.replace('\r', "");
+    }
+    let mut end = MAX_COLLECTED_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut normalized = line[..end].replace('\r', "");
+    normalized.push_str(" [...grep: line truncated at 1 MiB...]");
+    normalized
 }
 
 #[cfg(test)]

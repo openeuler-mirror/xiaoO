@@ -31,6 +31,12 @@ pub const MAX_COLLECTION_WINDOW: u32 = ABSOLUTE_HARD_CAP + 1;
 /// Lines longer than this are replaced by rg with a placeholder.
 pub const RG_MAX_COLUMNS: u32 = 500;
 
+/// Maximum bytes kept for one collected line. The local exec backend already
+/// truncates lines at 1 MiB and appends a marker; the extra headroom avoids
+/// re-truncating that marked line. Non-local backends may buffer a much
+/// larger line before the sink sees it, so this is the defense in depth.
+pub const MAX_COLLECTED_LINE_BYTES: usize = 1024 * 1024 + 256;
+
 pub const VCS_DIRECTORIES_TO_EXCLUDE: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 
 pub const DEFAULT_TIMEOUT_ENV_VAR: &str = "GREP_DEFAULT_TIMEOUT_MS";
