@@ -123,8 +123,8 @@ struct CompactSummaryResponse {
     new_context: Vec<String>,
 }
 
-pub async fn summarize_messages_with_previous(
-    messages: &[ChatMessage],
+pub async fn summarize_messages_with_previous<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
     previous_summary: Option<&str>,
     estimator: &dyn TokenEstimator,
     budget: &SummaryCompressionBudget,
@@ -139,9 +139,10 @@ pub async fn summarize_messages_with_previous(
         })?;
 
     let rendered_new_lines = messages
-        .iter()
+        .into_iter()
         .map(|message| render_message_line(message, estimator, budget.max_summary_tokens))
         .collect::<Vec<_>>();
+    let covered_message_count = rendered_new_lines.len();
     let (new_lines, new_duplicate_lines) = normalize_and_dedupe_lines(rendered_new_lines);
     let (previous_lines, previous_duplicate_lines) =
         extract_previous_summary_lines(previous_summary);
@@ -157,7 +158,7 @@ pub async fn summarize_messages_with_previous(
     }
 
     let source = CompactSummarySource {
-        covered_message_count: messages.len(),
+        covered_message_count,
         previous_context: previous_lines,
         new_context: new_lines,
     };
@@ -196,7 +197,7 @@ pub async fn summarize_messages_with_previous(
         result => result?,
     };
     let merged_lines = build_summary_lines(
-        messages.len(),
+        covered_message_count,
         &normalize_model_lines(compact_summary.previous_context),
         &normalize_model_lines(compact_summary.new_context),
     );
@@ -244,7 +245,7 @@ pub async fn summarize_messages_with_previous(
 
     Ok(SummaryCompressionResult {
         summary,
-        covered_message_count: messages.len(),
+        covered_message_count,
         estimated_tokens,
         compressed_line_count: compressed_lines.len(),
         removed_duplicate_lines,

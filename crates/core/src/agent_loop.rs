@@ -8,13 +8,12 @@ use agent_contracts::trace::{TraceOutcome, TraceSpanHandle, TraceSpanKind};
 use agent_contracts::{Hooker, RuntimeView};
 use agent_llm::{AssistantMessageExt, ChatMessageExt, MessageRoleExt};
 use agent_types::chat::{ChatSystemTransformInput, ChatSystemTransformResult, ModelRef};
-use agent_types::compression::{CompressedView, ContextSeverity};
+use agent_types::compression::ContextSeverity;
 use agent_types::context::prompt::result::PromptBuildResult;
 use agent_types::hook::{
     HookInvokeInput, HookInvokeMetadata, HookInvokeOutput, HookInvokePrimary, HookPointId,
 };
 use agent_types::outcome::{AgentError, AgentOutcome};
-use agent_types::tool::ToolExecutionResult;
 use agent_types::{
     AgentId, AssistantMessage, ChatMessage, ContentBlock, LlmError, MessageRole, StopReason,
     StreamChunk, Usage,
@@ -57,11 +56,10 @@ struct PendingCompression {
 
 pub struct TurnState {
     pub turn_number: u32,
-    pub compression_output: Option<CompressedView>,
+    estimated_input_tokens: usize,
     pending_compression: Option<PendingCompression>,
     pub build_messages_output: Option<PromptBuildResult>,
     pub assistant_message: Option<AssistantMessage>,
-    pub tool_results: Vec<ToolExecutionResult>,
     pub decision: Option<LoopDecision>,
     pub turn_span: Option<TraceSpanHandle>,
     pub ttft_ms: u64,
@@ -75,11 +73,10 @@ impl TurnState {
     pub fn new(turn_number: u32) -> Self {
         Self {
             turn_number,
-            compression_output: None,
+            estimated_input_tokens: 0,
             pending_compression: None,
             build_messages_output: None,
             assistant_message: None,
-            tool_results: Vec::new(),
             decision: None,
             turn_span: None,
             ttft_ms: 0,
@@ -111,6 +108,7 @@ impl LoopContext<'_> {
                 self.turn.checkpoint_restored = true;
                 self.turn.assistant_message = None;
                 self.turn.build_messages_output = None;
+                self.turn.estimated_input_tokens = 0;
             }
         }
     }
@@ -539,7 +537,7 @@ pub async fn run_agent_loop(
     let messages = ctx.state.messages.read().clone();
     let turn_count = ctx.state.turn_count;
     let token_usage = ctx.state.token_usage.clone();
-    let estimated_input_tokens = current_turn_estimated_input_tokens(&ctx);
+    let estimated_input_tokens = ctx.turn.estimated_input_tokens;
 
     Ok(LoopRunResult::Complete(AgentOutcome::Complete {
         reply,
@@ -770,6 +768,8 @@ async fn pre_check_token_budget(
         "Pre-check failed: input tokens exceed available budget, triggering compression"
     );
 
+    // The oversized request will be rebuilt. Release it before summarization.
+    ctx.turn.build_messages_output = None;
     compress(ctx, CompressionTrigger::PreCheckExceeded).await?;
     build_messages(ctx).await?;
 
@@ -919,6 +919,7 @@ async fn compress(
             if model_message_content_changed(&messages, &view.messages) {
                 prune_stale_tool_output(&mut view.messages);
             }
+            drop(messages);
             // Pipeline rewrites can retain stale per-message cache values.
             // Recompute after all rewrites, including tool-output pruning.
             for message in &mut view.messages {
@@ -961,9 +962,9 @@ async fn compress(
                     .await;
             }
 
-            *ctx.state.messages.write() = view.messages.clone();
-            ctx.state.compression_meta = view.updated_meta.clone();
-            ctx.turn.compression_output = Some(view);
+            // Keep one authoritative history, shared with the runtime view.
+            *ctx.state.messages.write() = view.messages;
+            ctx.state.compression_meta = view.updated_meta;
             // 压缩已 wholesale 重写历史，L2 提示消息已被吃掉——账本清空，
             // 仍相关的 skill 可再次发现（语义见 `skill_hint_sent` 字段注释）
             ctx.state.skill_hint_sent.clear();
@@ -1195,6 +1196,7 @@ async fn build_messages(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
                     )
                     .await;
             }
+            ctx.turn.estimated_input_tokens = result.estimated_input_tokens;
             ctx.turn.build_messages_output = Some(result);
             Ok(())
         }
@@ -1547,10 +1549,12 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
         return Ok(());
     }
 
+    // A retry builds a fresh prompt. Do not pin the request through tool
+    // execution, context-limit recovery, or final session snapshotting.
     let build_result = ctx
         .turn
         .build_messages_output
-        .as_ref()
+        .take()
         .expect("build_messages must run before llm_call");
 
     let start = std::time::Instant::now();
@@ -1781,16 +1785,11 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
             .diff_deleted(&response.kv_cache_chunk_hashes);
         spawn_evict(deleted_hashes);
 
-        let assistant_text = ctx
-            .turn
-            .assistant_message
-            .as_ref()
-            .and_then(|m| m.text.as_ref())
-            .map(|s| s.as_str())
-            .unwrap_or("");
+        // Prefetch and eviction only read the keys. Empty values keep the
+        // snapshot format without copying the entire reply for every chunk.
         ctx.state
             .kv_cache_map
-            .replace(&response.kv_cache_chunk_hashes, assistant_text);
+            .replace(&response.kv_cache_chunk_hashes, "");
 
         if !response.kv_cache_chunk_hashes.is_empty()
             && ctx.snapshot.feature_flags.kvcache_debug_enabled
@@ -2406,7 +2405,7 @@ fn build_outcome_max_turns(ctx: &LoopContext<'_>) -> AgentOutcome {
         messages: ctx.state.messages.read().clone(),
         turn_count: ctx.state.turn_count,
         token_usage: ctx.state.token_usage.clone(),
-        estimated_input_tokens: current_turn_estimated_input_tokens(ctx),
+        estimated_input_tokens: ctx.turn.estimated_input_tokens,
     }
 }
 
@@ -2416,7 +2415,7 @@ fn build_outcome_budget(ctx: &LoopContext<'_>) -> AgentOutcome {
         messages: ctx.state.messages.read().clone(),
         turn_count: ctx.state.turn_count,
         token_usage: ctx.state.token_usage.clone(),
-        estimated_input_tokens: current_turn_estimated_input_tokens(ctx),
+        estimated_input_tokens: ctx.turn.estimated_input_tokens,
     }
 }
 
@@ -2426,16 +2425,8 @@ fn build_outcome_cancelled(ctx: &LoopContext<'_>) -> AgentOutcome {
         messages: ctx.state.messages.read().clone(),
         turn_count: ctx.state.turn_count,
         token_usage: ctx.state.token_usage.clone(),
-        estimated_input_tokens: current_turn_estimated_input_tokens(ctx),
+        estimated_input_tokens: ctx.turn.estimated_input_tokens,
     }
-}
-
-fn current_turn_estimated_input_tokens(ctx: &LoopContext<'_>) -> usize {
-    ctx.turn
-        .build_messages_output
-        .as_ref()
-        .map(|result| result.estimated_input_tokens)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ impl PromptBuilderImpl {
         }
 
         let decision = decide_prompt(&input.messages, !input.visible_tools.is_empty())?;
+        let history = std::mem::take(&mut input.messages);
         let context = collect_prompt_context(&input);
         // Compose the system prompt: cache-stable parts only (base, workspace,
         // skills, repo map, environment), un-joined. They feed both the joined
@@ -50,15 +51,13 @@ impl PromptBuilderImpl {
             });
         }
 
-        let mut messages = Vec::with_capacity(input.messages.len() + 2);
+        let mut messages = Vec::with_capacity(history.len() + 2);
         messages.push(ChatMessage::system(system_text));
 
         messages.extend(
-            input
-                .messages
-                .iter()
-                .filter(|m| m.role != MessageRole::System)
-                .cloned(),
+            history
+                .into_iter()
+                .filter(|m| m.role != MessageRole::System),
         );
 
         // Per-turn-volatile context (horizon, plan, memory) rides in an

@@ -128,12 +128,8 @@ impl ContextManager {
             });
         }
 
-        let candidate_messages = candidates
-            .iter()
-            .map(|index| messages[*index].clone())
-            .collect::<Vec<_>>();
-
-        let candidates_include_summary = candidate_messages.iter().any(is_compression_summary);
+        let candidate_messages = || candidates.iter().map(|&index| &messages[index]);
+        let candidates_include_summary = candidate_messages().any(is_compression_summary);
         let previous_summary = if candidates_include_summary {
             None
         } else {
@@ -141,7 +137,7 @@ impl ContextManager {
         };
 
         let summary = summarize_messages_with_previous(
-            &candidate_messages,
+            candidate_messages(),
             previous_summary,
             self.estimator.as_ref(),
             &self.config.summary_budget,
@@ -149,17 +145,16 @@ impl ContextManager {
             &self.summary_request,
         )
         .await?;
-        let inherited_message_id = candidate_messages
-            .iter()
-            .find_map(|message| message.message_id.clone());
+        let inherited_message_id =
+            candidate_messages().find_map(|message| message.message_id.clone());
         let summary_message = ChatMessage::new(
             MessageRole::Assistant,
             vec![ContentBlock::Text {
                 text: format!("auto_compact:\n{}", summary.summary),
             }],
             inherited_message_id,
-            candidate_messages
-                .last()
+            candidate_messages()
+                .next_back()
                 .map(|message| message.timestamp_ms)
                 .unwrap_or_default(),
             None,
