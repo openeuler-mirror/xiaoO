@@ -229,6 +229,8 @@ pub struct SavedMessage {
     pub tool_state: Option<SavedToolMessageState>,
     #[serde(default)]
     pub completion_check_state: Option<CompletionCheckMessageState>,
+    #[serde(default)]
+    pub source_message_timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -359,7 +361,8 @@ fn build_snapshot(
             .chat_state
             .messages
             .iter()
-            .filter(|message| !message.is_streaming)
+            // Notices are not persisted; they are rebuilt from the markers on load.
+            .filter(|message| !message.is_streaming && message.notice_kind.is_none())
             .map(SavedMessage::from_message)
             .collect(),
         session_file_changes: state.session_file_changes().clone(),
@@ -809,6 +812,19 @@ pub fn apply_snapshot(
     let input_history = state.chat_state.input_history.clone();
     state.chat_state = chat_state_with_messages(&state.agent_config, snapshot.chat_messages);
     state.chat_state.set_input_history(input_history);
+    // A snapshot is always local, so its notices name this TUI's config.
+    if let Some(loop_state) = snapshot
+        .session_record
+        .as_ref()
+        .and_then(|record| record.loop_state.as_ref())
+    {
+        crate::chat::insert_cutoff_notices(
+            &mut state.chat_state.messages,
+            xiaoo_api::runtime::checkpoint::RestoreTruncation::from(loop_state),
+            crate::chat::TurnConfigOrigin::Local,
+            &loop_state.messages,
+        );
+    }
 
     if let Some(metrics) = snapshot.status_metrics {
         state.status_panel.total_tokens = metrics.total_tokens;
@@ -939,6 +955,7 @@ impl SavedMessage {
             timestamp: message.timestamp.to_rfc3339(),
             tool_state: message.tool_state.as_ref().map(SavedToolMessageState::from),
             completion_check_state: message.completion_check_state.clone(),
+            source_message_timestamp_ms: message.source_message_timestamp_ms,
         }
     }
 
@@ -957,6 +974,8 @@ impl SavedMessage {
             completion_check_state: self.completion_check_state,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: self.source_message_timestamp_ms,
         }
     }
 }

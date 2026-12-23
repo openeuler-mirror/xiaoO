@@ -36,6 +36,33 @@ pub struct LoopState {
     /// 补偿注入并清空——消费即清，不区分是否命中；restore 若回滚越过
     /// 写操作，信号随快照一并复位（证据已不在历史）
     pub pending_write_pivot: Vec<String>,
+    /// Output-cap truncations of the lane's cut-off rounds.
+    pub output_budget_truncations: Vec<OutputBudgetTruncation>,
+    /// `ChatMessage::timestamp_ms` each turn-count-capped round ended on.
+    pub max_turns_reached_message_timestamps_ms: Vec<u64>,
+}
+
+/// Anchor and token accounting of a round the provider cut off at its output cap.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct OutputBudgetTruncation {
+    /// `ChatMessage::timestamp_ms` of the message the lane ended on.
+    pub message_timestamp_ms: u64,
+    pub reasoning_tokens: u64,
+    pub visible_tokens: u64,
+}
+
+/// A soft-termination marker a lane records when a round is cut off.
+#[derive(Clone, Copy, Debug)]
+pub enum CutoffMarker {
+    OutputBudget(OutputBudgetTruncation),
+    MaxTurns(u64),
+}
+
+/// Whether `timestamp_ms` still names a message this lane's transcript can render.
+fn anchor_renders(messages: &[ChatMessage], timestamp_ms: u64) -> bool {
+    messages.iter().any(|message| {
+        message.timestamp_ms == timestamp_ms && message.projects_to_transcript_entry()
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +85,10 @@ pub struct LoopStateSnapshot {
     /// 形态），`serde(default)` 兼容旧快照
     #[serde(default)]
     pub pending_write_pivot: Vec<String>,
+    #[serde(default)]
+    pub output_budget_truncations: Vec<OutputBudgetTruncation>,
+    #[serde(default)]
+    pub max_turns_reached_message_timestamps_ms: Vec<u64>,
 }
 
 impl LoopState {
@@ -83,6 +114,8 @@ impl LoopState {
             tool_executed: false,
             skill_hint_sent: HashSet::new(),
             pending_write_pivot: Vec::new(),
+            output_budget_truncations: Vec::new(),
+            max_turns_reached_message_timestamps_ms: Vec::new(),
         }
     }
 
@@ -97,6 +130,10 @@ impl LoopState {
             kv_cache_map: self.kv_cache_map.clone(),
             skill_hint_sent: self.skill_hint_sent.clone(),
             pending_write_pivot: self.pending_write_pivot.clone(),
+            output_budget_truncations: self.output_budget_truncations.clone(),
+            max_turns_reached_message_timestamps_ms: self
+                .max_turns_reached_message_timestamps_ms
+                .clone(),
         }
     }
 
@@ -118,7 +155,43 @@ impl LoopState {
             tool_executed: false,
             skill_hint_sent: snapshot.skill_hint_sent,
             pending_write_pivot: snapshot.pending_write_pivot,
+            output_budget_truncations: snapshot.output_budget_truncations,
+            max_turns_reached_message_timestamps_ms: snapshot
+                .max_turns_reached_message_timestamps_ms,
         }
+    }
+
+    /// Records `marker`, replacing an entry already anchored to the same message.
+    pub fn record_cutoff_marker(&mut self, marker: CutoffMarker) {
+        match marker {
+            CutoffMarker::OutputBudget(truncation) => {
+                match self.output_budget_truncations.iter_mut().find(|recorded| {
+                    recorded.message_timestamp_ms == truncation.message_timestamp_ms
+                }) {
+                    Some(recorded) => *recorded = truncation,
+                    None => self.output_budget_truncations.push(truncation),
+                }
+            }
+            CutoffMarker::MaxTurns(timestamp_ms) => {
+                if !self
+                    .max_turns_reached_message_timestamps_ms
+                    .contains(&timestamp_ms)
+                {
+                    self.max_turns_reached_message_timestamps_ms
+                        .push(timestamp_ms);
+                }
+            }
+        }
+    }
+
+    /// Drops the markers whose anchor no longer names a renderable message; call
+    /// it wherever history is replaced wholesale (compression, checkpoint restore).
+    pub fn prune_cutoff_markers(&mut self) {
+        let messages = self.messages.read();
+        self.output_budget_truncations
+            .retain(|truncation| anchor_renders(&messages, truncation.message_timestamp_ms));
+        self.max_turns_reached_message_timestamps_ms
+            .retain(|timestamp_ms| anchor_renders(&messages, *timestamp_ms));
     }
 
     pub fn messages_arc(&self) -> Arc<RwLock<Vec<ChatMessage>>> {

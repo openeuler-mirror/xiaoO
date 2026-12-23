@@ -85,52 +85,67 @@ pub(crate) fn normalize_model_name(model: &str) -> String {
     }
 }
 
-pub(crate) fn build_gemini_request_body(request: &LlmRequest, model: &str) -> GeminiRequestBody {
-    let wire_messages = crate::convert::chat_messages_to_wire(&request.messages);
-    let mut system_parts = Vec::new();
-    let mut contents = Vec::new();
+/// Appends `content`, folding it into the previous entry when `merge` is set
+/// and the roles match — the adjacency a dropped contentless assistant leaves.
+fn push_content(contents: &mut Vec<GeminiContent>, content: GeminiContent, merge: bool) {
+    match contents.last_mut() {
+        Some(last) if merge && last.role == content.role => last.parts.extend(content.parts),
+        _ => contents.push(content),
+    }
+}
 
-    for msg in &wire_messages {
+pub(crate) fn build_gemini_request_body(request: &LlmRequest, model: &str) -> GeminiRequestBody {
+    let mut system_parts = Vec::new();
+    let mut contents: Vec<GeminiContent> = Vec::new();
+    let mut repair_adjacency = false;
+
+    for kept in crate::convert::kept_messages(&request.messages) {
+        let msg = crate::convert::chat_message_to_wire(kept.message);
+        repair_adjacency |= kept.dropped_before;
         if msg.role == "system" {
             if let Some(ref content) = msg.content {
                 system_parts.push(content.clone());
             }
-        } else {
-            let role = match msg.role.as_str() {
-                "assistant" => Some("model".to_string()),
-                "user" => Some("user".to_string()),
-                _ => Some("user".to_string()),
-            };
+            continue;
+        }
 
-            if let Some(ref tool_calls) = msg.tool_calls {
-                for tool_call in tool_calls {
-                    contents.push(GeminiContent {
-                        role: Some("model".to_string()),
-                        parts: vec![GeminiPart::function_call(
-                            tool_call.function.name.clone(),
-                            parse_tool_arguments(&tool_call.function.arguments),
-                        )],
-                    });
-                }
-            }
+        let role = match msg.role.as_str() {
+            "assistant" => Some("model".to_string()),
+            "user" => Some("user".to_string()),
+            _ => Some("user".to_string()),
+        };
 
-            if msg.role == "tool" {
-                contents.push(GeminiContent {
-                    role,
-                    parts: vec![GeminiPart::function_response(
-                        msg.tool_call_id.clone().unwrap_or_default(),
-                        msg.content.clone().unwrap_or_default(),
+        let mut entries: Vec<GeminiContent> = Vec::new();
+        if let Some(ref tool_calls) = msg.tool_calls {
+            for tool_call in tool_calls {
+                entries.push(GeminiContent {
+                    role: Some("model".to_string()),
+                    parts: vec![GeminiPart::function_call(
+                        tool_call.function.name.clone(),
+                        parse_tool_arguments(&tool_call.function.arguments),
                     )],
                 });
-                continue;
             }
+        }
 
-            if let Some(ref content) = msg.content {
-                contents.push(GeminiContent {
-                    role,
-                    parts: vec![GeminiPart::text(content.clone())],
-                });
-            }
+        if msg.role == "tool" {
+            entries.push(GeminiContent {
+                role,
+                parts: vec![GeminiPart::function_response(
+                    msg.tool_call_id.clone().unwrap_or_default(),
+                    msg.content.clone().unwrap_or_default(),
+                )],
+            });
+        } else if let Some(ref content) = msg.content {
+            entries.push(GeminiContent {
+                role,
+                parts: vec![GeminiPart::text(content.clone())],
+            });
+        }
+
+        for entry in entries {
+            push_content(&mut contents, entry, repair_adjacency);
+            repair_adjacency = false;
         }
     }
 

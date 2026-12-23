@@ -257,6 +257,12 @@ impl DriverState {
                             &state.session_id,
                             &state.messages.read(),
                             checkpoint.context.todos(),
+                            super::RestoreTruncation {
+                                output_budget_truncations: state.output_budget_truncations.clone(),
+                                max_turns_reached_message_timestamps_ms: state
+                                    .max_turns_reached_message_timestamps_ms
+                                    .clone(),
+                            },
                         );
                     }
                 }

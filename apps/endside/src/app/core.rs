@@ -833,10 +833,21 @@ impl App {
             Ok(Ok(record)) => {
                 self.state
                     .bind_remote_workspace(record.runtime.workspace_root.clone());
+                let notices = record
+                    .loop_state
+                    .as_ref()
+                    .map(xiaoo_api::runtime::checkpoint::RestoreTruncation::from)
+                    .unwrap_or_default();
                 let loop_messages = record.loop_state.map(|ls| ls.messages).unwrap_or_default();
-                let display_messages =
+                let mut display_messages =
                     crate::chat::messages_from_chat_messages(loop_messages.clone());
                 self.state.session_messages = loop_messages;
+                crate::chat::insert_cutoff_notices(
+                    &mut display_messages,
+                    notices,
+                    crate::chat::TurnConfigOrigin::Daemon,
+                    &self.state.session_messages,
+                );
                 display_messages
             }
             Ok(Err(error)) => {

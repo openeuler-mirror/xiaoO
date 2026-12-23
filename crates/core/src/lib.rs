@@ -13,7 +13,7 @@ pub mod token_estimator;
 pub use agent_loop::run_agent_loop;
 pub use input::{AgentLoopInput, LoopStopRule, PendingUserMessageSource};
 pub use kvcache::{spawn_evict, spawn_prefetch, KvCacheMap};
-pub use loop_state::{LoopState, LoopStateSnapshot};
+pub use loop_state::{CutoffMarker, LoopState, LoopStateSnapshot, OutputBudgetTruncation};
 pub use runtime::{AgentRuntime, AgentRuntimeBuilder, RuntimePatch};
 pub use runtime_support::{
     BasicAgentContext, BasicRuntimeView, EmptySkillRegistry, NoopInteractionHandle,

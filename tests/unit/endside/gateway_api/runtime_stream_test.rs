@@ -10,7 +10,7 @@ use crate::chat::{
     FileChangeDelta, Message, MessageRole, TodoDisplayStatus, ToolExecutionStatus,
     ToolExecutionUpdate,
 };
-use crate::gateway::MemoryAutomationHealth;
+use crate::gateway::{MemoryAutomationHealth, TurnOutcome};
 use crate::session_gateway::SessionTurnUpdate;
 use crate::status_panel::MemoryStatus;
 
@@ -719,6 +719,7 @@ fn finish_stream_done_clears_per_call_state_but_preserves_file_totals() {
             total_tokens: 0,
             estimated_input_tokens: 0,
             messages: Vec::new(),
+            turn_outcome: None,
         },
     );
 
@@ -769,6 +770,7 @@ fn first_token_latency_is_recorded_once_and_completion_uses_reported_prompt_toke
             total_tokens: 42,
             estimated_input_tokens: 18,
             messages: Vec::new(),
+            turn_outcome: None,
         },
     );
 
@@ -803,6 +805,7 @@ fn completion_accumulates_usage_totals_across_turns_without_changing_ctx_semanti
             total_tokens: 15,
             estimated_input_tokens: 18,
             messages: Vec::new(),
+            turn_outcome: None,
         },
     );
 
@@ -826,6 +829,7 @@ fn completion_accumulates_usage_totals_across_turns_without_changing_ctx_semanti
             total_tokens: 32,
             estimated_input_tokens: 31,
             messages: Vec::new(),
+            turn_outcome: None,
         },
     );
 
@@ -860,6 +864,7 @@ fn completion_falls_back_to_estimated_input_tokens_when_prompt_usage_is_missing(
             total_tokens: 30,
             estimated_input_tokens: 24,
             messages: Vec::new(),
+            turn_outcome: None,
         },
     );
 
@@ -868,6 +873,43 @@ fn completion_falls_back_to_estimated_input_tokens_when_prompt_usage_is_missing(
     assert_eq!(state.status_panel.total_tokens, 6);
     assert_eq!(state.status_panel.input_context_tokens, 24);
     assert!(state.status_panel.input_context_tokens_estimated);
+}
+
+/// A soft termination ends as a normal `Ok` turn: the notice is its only explanation.
+#[test]
+fn budget_exhausted_done_surfaces_a_truncation_notice() {
+    for (turn_outcome, expect_notice) in [
+        (Some(TurnOutcome::BudgetExhausted), true),
+        (Some(TurnOutcome::Complete), false),
+    ] {
+        let (mut runtime, mut state) = runtime_and_state();
+        state
+            .chat_state
+            .messages
+            .push(Message::assistant_streaming());
+        runtime.stream_message_index = Some(0);
+
+        runtime.finish_stream_done(
+            &mut state,
+            PendingStreamDone {
+                prompt_tokens: 10,
+                completion_tokens: 0,
+                reasoning_tokens: 4096,
+                total_tokens: 4106,
+                estimated_input_tokens: 10,
+                messages: Vec::new(),
+                turn_outcome: turn_outcome.clone(),
+            },
+        );
+
+        let last = state.chat_state.messages.last().expect("stream message");
+        assert_eq!(
+            last.role == MessageRole::Error,
+            expect_notice,
+            "turn_outcome={turn_outcome:?}"
+        );
+        assert!(!expect_notice || last.content.contains("max_tokens"));
+    }
 }
 
 fn chat_text_message(
@@ -954,6 +996,8 @@ fn cancel_streaming_drains_terminal_done_and_ignores_ghost_updates() {
         cached_tokens: 0,
         estimated_input_tokens: 0,
         messages: messages.clone(),
+        // A soft termination must stay invisible while draining a cancelled turn.
+        turn_outcome: Some(TurnOutcome::BudgetExhausted),
     })
     .expect("done update should send");
 
@@ -1035,6 +1079,7 @@ fn cancel_during_reveal_drain_still_applies_pending_done() {
         total_tokens: 8,
         estimated_input_tokens: 0,
         messages: messages.clone(),
+        turn_outcome: None,
     });
     runtime.stream_rx = None;
     runtime.stream_reveal_buffer = "tail".to_string();
@@ -1087,6 +1132,7 @@ async fn settle_in_flight_turn_pumps_drain_until_done() {
             cached_tokens: 0,
             estimated_input_tokens: 0,
             messages,
+            turn_outcome: None,
         });
     });
 
@@ -1218,6 +1264,7 @@ async fn checkpoint_restore_refreshes_chat_and_discards_old_reveal_buffer() {
                 title: "stale plan".into(),
                 items: Vec::new(),
             },
+            truncation: Default::default(),
         })
         .unwrap();
         if cancelled {
@@ -1229,6 +1276,7 @@ async fn checkpoint_restore_refreshes_chat_and_discards_old_reveal_buffer() {
                 cached_tokens: 0,
                 estimated_input_tokens: 0,
                 messages: restored.clone(),
+                turn_outcome: None,
             })
             .unwrap();
         } else {
@@ -1288,9 +1336,9 @@ fn checkpoint_restore_replaces_or_clears_todo_panel_even_after_cancel() {
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let sink = ChannelLoopEventSink::new(tx, Arc::new(Mutex::new(None)));
-            sink.on_restore(&state.session_id, &[], &todos);
+            sink.on_restore(&state.session_id, &[], &todos, Default::default());
             // Ignore another session's restore, including its todo payload.
-            sink.on_restore("other-session", &[], &[]);
+            sink.on_restore("other-session", &[], &[], Default::default());
             runtime.stream_rx = Some(rx);
             runtime.draining_after_cancel = cancelled;
             state.render_state.cached_area = Some(ratatui::layout::Rect::new(0, 0, 80, 24));

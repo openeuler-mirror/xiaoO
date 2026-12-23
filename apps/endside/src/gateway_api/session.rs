@@ -10,7 +10,7 @@ use tokio::sync::{
 use crate::backend::BackendManager;
 use crate::chat::{FileChangeDelta, ToolExecutionUpdate};
 use crate::gateway::{
-    InMemorySessionStore, SessionControlPlane, SessionStore, TurnMemoryAutomation,
+    InMemorySessionStore, SessionControlPlane, SessionStore, TurnMemoryAutomation, TurnOutcome,
 };
 use crate::interaction_prompt::PromptRequest;
 use crate::status_panel::MemoryStatus;
@@ -29,6 +29,8 @@ pub enum SessionTurnUpdate {
         session_id: String,
         messages: Vec<xiaoo_api::chat::ChatMessage>,
         plan: TodoSnapshotUpdate,
+        /// Cutoff markers of the rolled-back lane, to rebuild its notices.
+        truncation: xiaoo_api::runtime::checkpoint::RestoreTruncation,
     },
     TurnStart {
         agent_id: AgentId,
@@ -118,6 +120,8 @@ pub enum SessionTurnUpdate {
         cached_tokens: u64,
         estimated_input_tokens: u64,
         messages: Vec<xiaoo_api::chat::ChatMessage>,
+        /// Root turn's terminal kind; `None` when unreported.
+        turn_outcome: Option<TurnOutcome>,
     },
     HookActions(Vec<xiaoo_api::chat::HookAction>),
     Err(String),

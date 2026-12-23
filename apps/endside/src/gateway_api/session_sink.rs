@@ -25,6 +25,7 @@ impl xiaoo_api::runtime::checkpoint::CheckpointUpdateSink for ChannelLoopEventSi
         session_id: &str,
         messages: &[xiaoo_api::chat::ChatMessage],
         todos: &[xiaoo_api::runtime::checkpoint::CheckpointTodoItem],
+        truncation: xiaoo_api::runtime::checkpoint::RestoreTruncation,
     ) {
         let plan = xiaoo_shared::plan::todo_snapshot_from_tool_args(
             &serde_json::json!({"todos": todos}).to_string(),
@@ -34,6 +35,7 @@ impl xiaoo_api::runtime::checkpoint::CheckpointUpdateSink for ChannelLoopEventSi
             session_id: session_id.to_owned(),
             messages: messages.to_vec(),
             plan,
+            truncation,
         });
     }
 }

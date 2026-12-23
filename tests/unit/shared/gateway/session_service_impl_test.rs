@@ -861,6 +861,8 @@ async fn open_session_preserves_imported_loop_state() {
         kv_cache_map: Default::default(),
         skill_hint_sent: Default::default(),
         pending_write_pivot: Default::default(),
+        output_budget_truncations: Vec::new(),
+        max_turns_reached_message_timestamps_ms: Vec::new(),
     });
     store.save(seeded.clone()).await;
 
