@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::cli::config::{resolve_model, FileConfig};
 use crate::cli::{
-    build_compression_pipeline, build_llm_provider, resolve_effective_context_window,
-    validate_model_output_limit, CliConfig, CliEventSink,
+    build_compression_pipeline, build_llm_provider, resolve_cli_budget, CliConfig, CliEventSink,
 };
 
 use super::attach::run_with_attach;
@@ -30,8 +29,8 @@ use xiaoo_shared::gateway::{
 };
 
 use xiaoo_api::chat::AgentId;
+use xiaoo_api::chat::FeatureFlags;
 use xiaoo_api::chat::ReasoningEffort;
-use xiaoo_api::chat::{FeatureFlags, TokenBudgetConfig};
 use xiaoo_api::chat::{HookerDefaultMode, HookerRegistryConfig};
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompts/cli_default_system_prompt.txt");
@@ -333,7 +332,8 @@ where
                     .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
                 system_prompt: system,
                 max_turns,
-                context_limit_tokens: context_window.or(llm.context_window),
+                context_limit_tokens: context_window,
+                file_context_window: llm.context_window,
                 max_output_tokens: max_tokens,
                 turn_max_tokens: llm.max_tokens,
                 enable_tools: !no_tools,
@@ -355,7 +355,16 @@ where
                 memory_automation: file_cfg.memory_automation.clone(),
             };
 
-            run_once(config, prompt, debug, format, session_title, target).await;
+            run_once(
+                config,
+                prompt,
+                debug,
+                format,
+                session_title,
+                target,
+                config_path.as_deref().unwrap_or(default_toml_source),
+            )
+            .await;
         }
         Some(Command::Serve { port, hostname }) => {
             handle_serve_command(port, hostname).await;
@@ -409,6 +418,7 @@ async fn run_once(
     format: OutputFormat,
     title: Option<String>,
     target: RunOnceTarget,
+    config_path: &Path,
 ) {
     let RunOnceTarget {
         session,
@@ -446,6 +456,17 @@ async fn run_once(
         }
     };
 
+    let budget = deadline
+        .run(
+            &interrupt,
+            resolve_cli_budget(&config, &llm_provider, config_path),
+        )
+        .await
+        .and_then(|result| result.map_err(RunAbort::Error))
+        .unwrap_or_else(|abort| exit_abort(abort, format == OutputFormat::Json));
+    let total_budget = budget.token_budget.total_budget;
+    let llm_provider = Arc::new(llm_provider.with_turn_max_tokens(budget.max_tokens));
+
     // 2. Compression pipeline
     let compression_pipeline = match build_compression_pipeline(&config, &llm_provider) {
         Ok(p) => p,
@@ -458,42 +479,6 @@ async fn run_once(
     };
 
     // 3. Session runtime config
-    let total_budget = deadline
-        .run(&interrupt, async {
-            tokio::try_join!(
-                resolve_effective_context_window(&config, &llm_provider),
-                validate_model_output_limit(&config),
-            )
-            .map(|(window, ())| window)
-        })
-        .await
-        .and_then(|result| result.map_err(RunAbort::Error))
-        .unwrap_or_else(|abort| exit_abort(abort, format == OutputFormat::Json));
-    let output_budget = config.output_budget();
-    let reserved_for_output = output_budget.map_or_else(
-        || {
-            let default = total_budget / 10;
-            if config.context_limit_tokens.is_some() {
-                default.max(1)
-            } else {
-                default
-            }
-        },
-        |limit| limit as usize,
-    );
-    let reserved_for_system = total_budget / 20;
-    if (config.context_limit_tokens.is_some() || output_budget.is_some())
-        && reserved_for_output >= total_budget.saturating_sub(reserved_for_system)
-    {
-        exit_run_error(
-            format!(
-                "Context window of {total_budget} tokens leaves no input budget after reserving \
-                 {reserved_for_output} output tokens and {reserved_for_system} system tokens"
-            ),
-            format == OutputFormat::Json,
-        );
-    }
-
     let runtime_config = HostedSessionRuntimeConfig {
         descriptor: SessionRuntimeDescriptor {
             agent_id: AgentId(agent.clone().unwrap_or_else(|| "defaultagent".into())),
@@ -514,12 +499,7 @@ async fn run_once(
                 kvcache_debug_enabled: config.kvcache_debug_enabled,
                 ..FeatureFlags::default()
             },
-            token_budget: TokenBudgetConfig {
-                total_budget,
-                reserved_for_output,
-                reserved_for_system,
-                hard_limit_ratio: 0.9,
-            },
+            token_budget: budget.token_budget,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             max_turns: Some(config.max_turns),
             subagent_roles: config
@@ -592,6 +572,7 @@ async fn run_once(
     };
     let cancel = CancellationToken::new();
     let bindings = SessionRuntimeBindings {
+        compact: None,
         checkpoint_driver: None,
         loop_event_sink,
         tool_event_sink: json_sink.map(|sink| sink as Arc<dyn xiaoo_api::events::ToolEventSink>),
@@ -673,7 +654,7 @@ async fn run_once(
             "agent": agent,
             "token_limits": {
                 "context_limit_tokens": total_budget,
-                "max_output_tokens": reserved_for_output,
+                "max_output_tokens": budget.max_tokens,
             },
         });
         if format == OutputFormat::Json {

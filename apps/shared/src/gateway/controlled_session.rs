@@ -245,7 +245,7 @@ impl ControlledModelProfile {
         provider: &LlmProviderWrapper,
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
-        user_budget: Option<&TokenBudgetConfig>,
+        settings: Option<&UserModelSettings>,
     ) -> ResolvedModel {
         let responses = provider.responses_state();
         let metered = Arc::new(MeteredProvider {
@@ -253,7 +253,7 @@ impl ControlledModelProfile {
             usage: usage.clone(),
         });
         let policy = limits.request_policy(self);
-        let provider = if user_budget.is_some() {
+        let provider = if settings.is_some() {
             provider
                 .clone()
                 .with_inner(metered)
@@ -263,7 +263,12 @@ impl ControlledModelProfile {
         };
         ResolvedModel {
             name: self.model.clone(),
-            token_budget: user_budget.cloned().unwrap_or_else(|| self.token_budget()),
+            settings: settings.cloned().unwrap_or_else(|| UserModelSettings {
+                token_budget: self.token_budget(),
+                compact: Default::default(),
+                kvcache_enabled: false,
+                kvcache_debug_enabled: false,
+            }),
             provider: Arc::new(provider.with_failure_observer(Arc::new(move |failure| {
                 usage
                     .lock()
@@ -294,9 +299,17 @@ impl ControlledModelProfile {
     }
 }
 
+#[derive(Clone)]
+pub struct UserModelSettings {
+    pub token_budget: TokenBudgetConfig,
+    pub compact: compact::CompactOverrides,
+    pub kvcache_enabled: bool,
+    pub kvcache_debug_enabled: bool,
+}
+
 pub struct ControlledModel<'a>(
     pub &'a ControlledModelProfile,
-    pub Option<(&'a UserModelInput, &'a TokenBudgetConfig)>,
+    pub Option<(&'a UserModelInput, &'a UserModelSettings)>,
     pub SessionCredentials,
 );
 
@@ -334,11 +347,11 @@ impl ControlledModel<'_> {
     ) -> anyhow::Result<ResolvedModel> {
         let Self(profile, input, ref credentials) = self;
         match input {
-            Some((input, budget)) => {
+            Some((input, settings)) => {
                 self.remember_credential().await;
                 let provider = input.create(profile.model.clone())?;
                 profile.validate_provider_limits(&provider)?;
-                Ok(profile.wrap_provider(&provider, usage, limits, Some(budget)))
+                Ok(profile.wrap_provider(&provider, usage, limits, Some(settings)))
             }
             None => profile.resolve(usage, limits, credentials).await,
         }
@@ -346,8 +359,8 @@ impl ControlledModel<'_> {
 }
 
 struct ResolvedModel {
+    settings: UserModelSettings,
     name: String,
-    token_budget: TokenBudgetConfig,
     provider: Arc<LlmProviderWrapper>,
     responses: Option<ResponsesState>,
 }
@@ -607,10 +620,11 @@ impl SessionRuntimeResolver for ControlledResolver {
                     tool_execution: has_tools,
                     skill_matching: false,
                     skill_discovery: false,
-                    kvcache_debug_enabled: false,
+                    kvcache_enabled: model.settings.kvcache_enabled,
+                    kvcache_debug_enabled: model.settings.kvcache_debug_enabled,
                     ..Default::default()
                 },
-                token_budget: model.token_budget.clone(),
+                token_budget: model.settings.token_budget.clone(),
                 workspace_root: self.cwd.clone(),
                 max_turns: Some(self.role.turn_limit()),
                 subagent_roles: Default::default(),
@@ -619,7 +633,10 @@ impl SessionRuntimeResolver for ControlledResolver {
             llm_provider: model.provider.clone(),
             tool_registry: Some(tools),
             skill_registry: None,
-            bindings: SessionRuntimeBindings::default(),
+            bindings: SessionRuntimeBindings {
+                compact: Some(model.settings.compact.clone()),
+                ..Default::default()
+            },
             compression_pipeline: None,
             trace: serde_json::json!({"storage_backend": "noop"}),
             hooker: no_hooks(),

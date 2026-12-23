@@ -1,6 +1,7 @@
 use super::*;
 use std::io::Write;
 use tempfile::NamedTempFile;
+use xiaoo_shared::testing::guard_rate_limit_settings;
 
 /// Writes the TOML to a temp file and loads it — every parse case shares
 /// this plumbing.
@@ -422,12 +423,13 @@ async fn tui_model(path: &Path) -> anyhow::Result<crate::gateway::HostedSessionR
 #[tokio::test]
 async fn local_clients_use_the_same_user_model() {
     use xiaoo_api::chat::ReasoningEffort;
+    let _guard = guard_rate_limit_settings().await;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.toml");
     std::fs::write(&path, cases::VALID).unwrap();
     let cli = local_model(&path).unwrap();
     let tui = tui_model(&path).await.unwrap();
-    let (acp, _, budget) = crate::acp::user_model_from_path(&path).await.unwrap();
+    let (acp, _, settings) = crate::acp::user_model_from_path(&path).await.unwrap();
     assert_eq!(cli.max_tokens, Some(3072));
     assert_eq!(cli.context_window, Some(49152));
     assert_eq!(cli.reasoning_effort, Some(ReasoningEffort::High));
@@ -443,7 +445,7 @@ async fn local_clients_use_the_same_user_model() {
         tui.descriptor.llm.unwrap().reasoning_effort,
         cli.reasoning_effort
     );
-    for budget in [tui.descriptor.token_budget, budget] {
+    for budget in [tui.descriptor.token_budget, settings.token_budget] {
         assert_eq!(budget.total_budget, 49152);
         assert_eq!(budget.reserved_for_output, 3072);
     }
@@ -451,6 +453,7 @@ async fn local_clients_use_the_same_user_model() {
 
 #[tokio::test]
 async fn local_clients_reject_invalid_settings_and_missing_credentials() {
+    let _guard = guard_rate_limit_settings().await;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.toml");
     for content in cases::invalid_configs() {
@@ -546,4 +549,111 @@ fn connection_overrides_do_not_forward_file_credentials_or_headers() {
     assert!(changed.request_headers.is_empty());
     assert!(changed.api_key_env.is_none());
     assert_eq!(key.as_deref(), Some("override"));
+}
+
+#[tokio::test]
+async fn local_clients_share_the_large_window_fallback() {
+    assert_local_budget(cases::LARGE_WINDOW, 1_048_576, 104_857).await;
+}
+
+#[tokio::test]
+async fn local_clients_bound_inferred_output_to_leave_one_input_token() {
+    let file = cases::LARGE_WINDOW.replace("1048576", "2050");
+    assert_local_budget(&file, 2050, 1).await;
+}
+
+#[tokio::test]
+async fn local_clients_use_the_catalog_output_and_configured_window() {
+    let mut server = mockito::Server::new_async().await;
+    let catalog = server.mock("GET", "/v1/models")
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"data":[{"id":"large-window","context_length":2000000,"max_output_tokens":65536}]}"#)
+        .expect(1).create_async().await;
+    let file = cases::LARGE_WINDOW
+        .replace("http://127.0.0.1:1", &server.url())
+        .replace("1048576", "200000");
+    assert_local_budget(&file, 200_000, 65_536).await;
+    catalog.assert_async().await;
+}
+
+async fn assert_local_budget(content: &str, window: u32, expected: u32) {
+    use crate::cli::{build_llm_provider, resolve_cli_budget};
+    let _guard = guard_rate_limit_settings().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(&path, content).unwrap();
+    let file = local_model(&path).unwrap();
+    assert_eq!(file.max_tokens, None);
+    let mut cli = crate::cli::tests::test_config();
+    cli.provider = file.provider.unwrap();
+    cli.model = file.model.unwrap();
+    cli.api_base = file.api_base;
+    cli.file_context_window = file.context_window;
+    cli.turn_max_tokens = file.max_tokens;
+    let provider = build_llm_provider(&cli, None).unwrap();
+    let cli = resolve_cli_budget(&cli, &provider, &path).await.unwrap();
+    let tui = tui_model(&path).await.unwrap();
+    let (acp, _, settings) = crate::acp::user_model_from_path(&path).await.unwrap();
+    assert_eq!(cli.max_tokens, expected);
+    assert_eq!(acp.max_tokens, Some(expected));
+    assert_eq!(acp.context_window, Some(window));
+    assert_eq!(acp.reserved_for_output, Some(expected));
+    for b in [
+        &cli.token_budget,
+        &tui.descriptor.token_budget,
+        &settings.token_budget,
+    ] {
+        cases::assert_turn_budget(b, window as usize, cli.max_tokens);
+    }
+    assert!(settings.kvcache_enabled && settings.kvcache_debug_enabled);
+    for compact in [tui.compact.unwrap(), settings.compact] {
+        assert_eq!(compact.auto_compact_ratio, Some(0.6));
+        assert_eq!(compact.summary_llm_max_tokens, Some(8192));
+    }
+}
+
+#[tokio::test]
+async fn user_acp_and_tui_apply_admission_limits() {
+    use xiaoo_api::llm::{global_settings, RateLimitSettings};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{}[llm.rate_limit]\nmax_concurrent=3\nrequests_per_minute=90",
+            cases::VALID
+        ),
+    )
+    .unwrap();
+    let expected = RateLimitSettings {
+        max_concurrent: 3,
+        requests_per_minute: 90,
+    };
+    {
+        let _guard = guard_rate_limit_settings().await;
+        crate::acp::user_model_from_path(&path).await.unwrap();
+        assert_eq!(global_settings(), expected);
+    }
+    let _guard = guard_rate_limit_settings().await;
+    tui_model(&path).await.unwrap();
+    assert_eq!(global_settings(), expected);
+}
+
+#[tokio::test]
+async fn user_acp_rejects_invalid_summary_settings_before_the_first_turn() {
+    let _guard = guard_rate_limit_settings().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    for field in [
+        "summary_llm_max_tokens",
+        "summary_preserve_tail",
+        "auto_compact_ratio",
+    ] {
+        std::fs::write(&path, format!("{}[compact]\n{field} = 0", cases::VALID)).unwrap();
+        let error = crate::acp::user_model_from_path(&path)
+            .await
+            .err()
+            .expect(field);
+        assert!(error.contains("[compact]"), "{field}: {error}");
+    }
 }

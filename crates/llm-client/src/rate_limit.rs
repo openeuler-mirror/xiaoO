@@ -108,6 +108,7 @@ impl From<RateLimitSection> for RateLimitSettings {
     }
 }
 
+#[derive(Clone, Copy)]
 struct GlobalState {
     settings: RateLimitSettings,
     /// 是否经 [`apply_global_settings`] 显式配置。本地端点（Ollama）没有
@@ -139,6 +140,34 @@ pub fn global_settings() -> RateLimitSettings {
         .lock()
         .expect("rate-limit global lock should not be poisoned")
         .settings
+}
+
+/// Serialize application tests and restore the implicit local-endpoint
+/// exemption as well as the numeric limits before releasing the lock.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub async fn guard_rate_limit_settings() -> impl Drop {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct Restore {
+        previous: GlobalState,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *GLOBAL.lock().unwrap_or_else(|error| error.into_inner()) = self.previous;
+        }
+    }
+
+    let lock = LOCK.lock().await;
+    let previous = *GLOBAL
+        .lock()
+        .expect("rate-limit global lock should not be poisoned");
+    Restore {
+        previous,
+        _lock: lock,
+    }
 }
 
 /// 连续补充令牌桶。时间源用 `tokio::time::Instant` 而非 std：闸门时序是

@@ -104,7 +104,10 @@ impl AppRuntimeFactory {
         let compression_pipeline: Arc<dyn CompressionPipeline> =
             match resolved.compression_pipeline.clone() {
                 Some(pipeline) => pipeline,
-                None => build_context_manager(None, Arc::clone(&llm_provider))?,
+                None => build_context_manager(
+                    resolved.bindings.compact.as_ref(),
+                    Arc::clone(&llm_provider),
+                )?,
             };
         let tool_registry: Arc<dyn ToolRegistry> = resolved
             .tool_registry

@@ -139,7 +139,15 @@ impl FileConfig {
         }
         Ok(Self {
             llm,
-            compact: parse_optional_section(&root, "compact", path),
+            compact: if require_valid_llm {
+                root.get("compact")
+                    .cloned()
+                    .map(toml::Value::try_into)
+                    .transpose()
+                    .map_err(|_| format!("invalid [compact] in {}", path.display()))?
+            } else {
+                parse_optional_section(&root, "compact", path)
+            },
             trace: parse_optional_section(&root, "trace", path),
             skills: parse_optional_section(&root, "skills", path),
             hooker: parse_optional_section(&root, "hooker", path),

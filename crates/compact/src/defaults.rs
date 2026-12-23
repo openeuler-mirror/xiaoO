@@ -96,6 +96,26 @@ pub fn build_context_manager(
 
     let estimator = Arc::new(default_token_estimator()?);
 
+    let (config, completion) = resolve_settings(&ov);
+    let cm = ContextManager::new(estimator, config, llm_provider, completion)?;
+    Ok(Arc::new(cm))
+}
+
+impl CompactOverrides {
+    /// Validate the same effective settings before a turn-bound provider exists.
+    pub fn validate(&self) -> CompactResult<()> {
+        use agent_llm::CompletionConfigExt;
+        let (config, completion) = resolve_settings(self);
+        config.validate()?;
+        completion
+            .validate()
+            .map_err(|reason| crate::CompactError::InvalidConfiguration {
+                message: format!("summary_llm_max_tokens: {reason}"),
+            })
+    }
+}
+
+fn resolve_settings(ov: &CompactOverrides) -> (ContextManagerConfig, CompletionConfig) {
     let config = ContextManagerConfig {
         thresholds: ContextThresholds {
             auto_compact_ratio: ov.auto_compact_ratio.unwrap_or(DEFAULT_AUTO_COMPACT_RATIO),
@@ -119,8 +139,7 @@ pub fn build_context_manager(
         temperature: DEFAULT_SUMMARY_TEMPERATURE,
     };
 
-    let cm = ContextManager::new(estimator, config, llm_provider, completion)?;
-    Ok(Arc::new(cm))
+    (config, completion)
 }
 
 #[cfg(test)]

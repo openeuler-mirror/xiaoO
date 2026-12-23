@@ -1,6 +1,5 @@
 use super::{
-    evaluate_max_tokens_against_window, resolve_visible_tool_names, resolve_window_with_probe,
-    tui_entry_context, ProbeConclusion,
+    resolve_visible_tool_names, resolve_window_with_probe, tui_entry_context, ProbeConclusion,
 };
 use crate::app_state::AppState;
 use crate::config::{AgentRoleConfig, Config};
@@ -156,7 +155,7 @@ fn tui_entry_context_carries_instance_id_for_remote() {
 }
 
 #[tokio::test]
-async fn tui_sends_the_full_reply_limit_when_the_reserve_is_capped() {
+async fn tui_sends_the_full_configured_reply_limit() {
     let root = tempfile::tempdir().unwrap();
     let mut server = mockito::Server::new_async().await;
     let _catalog = server
@@ -194,60 +193,46 @@ async fn tui_sends_the_full_reply_limit_when_the_reserve_is_capped() {
 }
 
 #[tokio::test]
-async fn large_replies_keep_history_without_relaxing_window_validation() {
-    use xiaoo_api::llm::{CompactionPolicy, DEFAULT_AUTO_COMPACT_RATIO};
+async fn explicit_reply_limits_reserve_the_full_output_and_leave_room_for_input() {
+    use xiaoo_api::llm::CompactionPolicy;
 
     let mut config = Config::default();
     let path = std::path::Path::new("config.toml");
-    config.llm.max_tokens = Some(65_536);
-    config.llm.context_window = Some(128_000);
-    let budget = super::resolve_model_token_budget(&config, path)
-        .await
-        .unwrap();
-    assert_eq!(budget.reserved_for_output, 16_384);
-    let history = CompactionPolicy::from_budget(&budget)
-        .history_limit()
-        .unwrap();
-    assert_eq!(
-        (history as f64 * DEFAULT_AUTO_COMPACT_RATIO) as usize,
-        82_176
-    );
-    config.llm.context_window = Some(67_584);
-    assert!(super::resolve_model_token_budget(&config, path)
-        .await
-        .is_err());
-
-    config.llm.max_tokens = Some(2047);
-    config.llm.context_window = Some(4096);
-    let budget = super::resolve_model_token_budget(&config, path)
-        .await
-        .unwrap();
-    assert_eq!(
-        CompactionPolicy::from_budget(&budget)
+    for (window, limit, expected_history) in [
+        (128_000, 65_536, 60_416),
+        (67_585, 65_536, 1),
+        (4096, 2047, 1),
+    ] {
+        config.llm.context_window = Some(window);
+        config.llm.max_tokens = Some(limit);
+        let resolved = super::resolve_model_token_budget(&config, path)
+            .await
+            .unwrap();
+        let budget = resolved.token_budget;
+        let max_tokens = resolved.max_tokens as usize;
+        assert_eq!(resolved.max_tokens, limit);
+        assert_eq!(budget.reserved_for_output, max_tokens);
+        let history_limit = CompactionPolicy::from_budget(&budget)
             .history_limit()
-            .unwrap(),
-        1
-    );
-    config.llm.max_tokens = Some(2048);
-    assert!(super::resolve_model_token_budget(&config, path)
-        .await
-        .is_err());
+            .unwrap();
+        assert_eq!(history_limit, expected_history);
+        assert!(history_limit + budget.reserved_for_system + max_tokens <= budget.total_budget);
+    }
+    for (window, limit) in [(67_584, 65_536), (4096, 2048)] {
+        config.llm.context_window = Some(window);
+        config.llm.max_tokens = Some(limit);
+        assert!(super::resolve_model_token_budget(&config, path)
+            .await
+            .is_err());
+    }
 }
 
-/// Decision table for `evaluate_max_tokens_against_window`: a roomy
-/// max_tokens passes; anything at/over the window (or within the system
-/// reserve band below it) is rejected with a message that must name the
-/// model, the config path and the offending numbers — otherwise the
-/// rejection is undiagnosable.
-#[test]
-fn evaluate_max_tokens_against_window_decision_table() {
+#[tokio::test]
+async fn invalid_output_reports_model_window_and_config_path() {
     let path = std::path::Path::new("/tmp/config.toml");
-
-    // Plenty of input space left → Ok.
-    assert_eq!(
-        evaluate_max_tokens_against_window(128_000, 8_192, "glm-5.2", path),
-        Ok(())
-    );
+    let mut config = Config::default();
+    config.llm.model = "glm-5.2".into();
+    config.llm.context_window = Some(128_000);
 
     let reserve = DEFAULT_SYSTEM_TOKEN_RESERVE.to_string();
     // (max_tokens, extra text the rejection must carry)
@@ -260,7 +245,9 @@ fn evaluate_max_tokens_against_window_decision_table() {
         // the window reads as a contradiction (127000 < 128000 yet rejected).
         (127_000, reserve.as_str()),
     ] {
-        let error = evaluate_max_tokens_against_window(128_000, max_tokens, "glm-5.2", path)
+        config.llm.max_tokens = Some(max_tokens);
+        let error = super::resolve_model_token_budget(&config, path)
+            .await
             .expect_err("no input space left");
         assert!(error.contains("NO space for input"), "got: {error}");
         assert!(error.contains("glm-5.2"), "got: {error}");

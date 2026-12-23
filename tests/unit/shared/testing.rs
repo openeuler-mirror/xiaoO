@@ -11,6 +11,7 @@ use std::sync::Arc;
 use agent_contracts::{LlmProvider, ProviderCapabilities};
 use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
 use async_trait::async_trait;
+pub use llm_client::rate_limit::guard_rate_limit_settings;
 use xiaoo_api::llm::LlmProviderWrapper;
 
 /// 现成的 `LlmProvider` 测试桩，capabilities 可参数化。

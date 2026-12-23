@@ -10,9 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::{fs, path::Path};
 use xiaoo_api::chat::{
-    system_reserve, validate_max_tokens_against_window, AgentId, FeatureFlags,
-    HookerRegistryConfig, ReasoningEffort, TokenBudgetConfig, ToolName,
-    MAX_REASONABLE_OUTPUT_RATIO,
+    AgentId, FeatureFlags, HookerRegistryConfig, ReasoningEffort, TokenBudgetConfig, ToolName,
 };
 use xiaoo_api::llm::LlmProviderWrapper;
 use xiaoo_api::llm::{build_context_manager, CompactOverrides, CompressionPipeline};
@@ -21,7 +19,9 @@ use xiaoo_api::skills::SkillRegistry;
 use xiaoo_api::tools::ToolRegistry;
 use xiaoo_shared::backend::GatewayBackendConfig;
 use xiaoo_shared::gateway::hosted_runtime_resolver::SUBAGENT_SYSTEM_PROMPT;
-use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, LlmAssemblyInput};
+use xiaoo_shared::gateway::llm_assembly::{
+    build_llm_provider, resolve_model_budget, LlmAssemblyInput, ModelBudget,
+};
 use xiaoo_shared::gateway::prompt_utils::{
     compose_channel_system_prompt, compose_subagent_delegation_rules, generate_skills_dirs_table,
     ChannelPromptSections,
@@ -36,8 +36,6 @@ use xiaoo_shared::gateway::{
     SessionRuntimeResolver,
 };
 
-const DEFAULT_MIN_PROMPT_TOKEN_RESERVE: usize = 2048;
-const DEFAULT_HARD_LIMIT_RATIO: f64 = 0.8;
 const MCP_CHATBOT_INSTANCE_ID: &str = "chatbot";
 const MCP_AGENT_INSTANCE_ID: &str = "agent";
 const MCP_CHATBOT_SYSTEM_PROMPT: &str = r#"You are xiaoO Chatbot, a direct-answer assistant.
@@ -78,7 +76,7 @@ struct EffectiveLlmConfig {
     api_key: Option<String>,
     request_headers: xiaoo_api::llm::RequestHeadersConfig,
     context_window: Option<usize>,
-    max_output_tokens: usize,
+    max_output_tokens: Option<usize>,
     kvcache_enabled: bool,
     kvcache_debug_enabled: bool,
     reasoning_effort: ReasoningEffort,
@@ -103,7 +101,6 @@ struct CachedProvider {
 impl EffectiveLlmConfig {
     fn from_profile(
         llm: &LlmConfig,
-        default_output_tokens: usize,
         profile_id: Option<String>,
         profile: Option<&LlmProfileConfig>,
     ) -> Self {
@@ -117,7 +114,7 @@ impl EffectiveLlmConfig {
             api_key: None,
             request_headers: selected.request_headers.clone(),
             context_window: selected.context_window.or(llm.context_window),
-            max_output_tokens: selected.max_tokens.unwrap_or(default_output_tokens),
+            max_output_tokens: selected.max_tokens.or(llm.max_tokens),
             kvcache_enabled: selected
                 .kvcache_enabled
                 .or(llm.kvcache_enabled)
@@ -128,6 +125,23 @@ impl EffectiveLlmConfig {
                 .unwrap_or_default(),
             reasoning_effort: selected.reasoning_effort,
         }
+    }
+
+    async fn budget(
+        &self,
+        window: usize,
+        path: &Path,
+    ) -> Result<ModelBudget, SessionRuntimeResolveError> {
+        let configured = self
+            .max_output_tokens
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| SessionRuntimeResolveError::ResolveFailed {
+                message: "max_tokens exceeds u32".into(),
+            })?;
+        resolve_model_budget(&self.to_assembly_input(None), window, configured, path)
+            .await
+            .map_err(|message| SessionRuntimeResolveError::ResolveFailed { message })
     }
 
     fn session_config(&self) -> xiaoo_shared::gateway::LlmRuntimeConfig {
@@ -183,7 +197,6 @@ struct ResolvedLlmRuntime {
 pub struct ConfiguredRuntimeResolver {
     agent: ResolvedAgentConfig,
     llm: LlmConfig,
-    default_output_tokens: usize,
     /// Env-var names this daemon may resolve an api key from: the global
     /// `[llm].api_key_env` plus every enabled profile's `api_key_env`.
     /// The merge (see `effective_llm_config`) derives `api_key_env` from
@@ -242,10 +255,8 @@ impl ConfiguredRuntimeResolver {
             .map(|id| config.app.llm.profile(id))
             .transpose()?;
 
-        let default_output_tokens = config.max_output_tokens();
         let mut startup_llm = EffectiveLlmConfig::from_profile(
             &config.app.llm,
-            default_output_tokens,
             agent.profile_id.clone(),
             startup_profile,
         );
@@ -255,15 +266,9 @@ impl ConfiguredRuntimeResolver {
                 .await
                 .context("failed to resolve llm provider config")?;
         let effective_context_window = context_window as usize;
-        let token_budget =
-            build_token_budget(effective_context_window, startup_llm.max_output_tokens);
-
-        validate_token_budget_config(
-            &token_budget,
-            startup_llm.max_output_tokens,
-            &agent.model,
-            config.config_path(),
-        )?;
+        startup_llm
+            .budget(effective_context_window, config.config_path())
+            .await?;
 
         let trace = config.resolve_trace_config();
         let skills_config = config.resolve_skills_config();
@@ -295,7 +300,6 @@ impl ConfiguredRuntimeResolver {
         Ok(Self {
             agent,
             llm: config.app.llm.clone(),
-            default_output_tokens,
             allowed_api_key_env,
             startup_signature: startup_llm.signature(),
             config_path: config.config_path().to_path_buf(),
@@ -335,15 +339,14 @@ impl ConfiguredRuntimeResolver {
             self.resolve_override_provider(&effective, signature)
                 .await?
         };
-        let token_budget =
-            build_token_budget(effective_context_window, effective.max_output_tokens);
-
-        validate_token_budget_config(
-            &token_budget,
-            effective.max_output_tokens,
-            &effective.model,
-            &self.config_path,
-        )?;
+        let ModelBudget {
+            max_tokens,
+            token_budget,
+        } = effective
+            .budget(effective_context_window, &self.config_path)
+            .await?;
+        // Profiles sharing a connection can have different turn limits.
+        let llm_provider = Arc::new(llm_provider.with_turn_max_tokens(max_tokens));
 
         let compression_pipeline = build_compression_pipeline(self.compact.as_ref(), &llm_provider)
             .map_err(|error| SessionRuntimeResolveError::ResolveFailed {
@@ -453,12 +456,7 @@ impl ConfiguredRuntimeResolver {
         // endpoint/key rotations propagate to existing sessions.
         // `optional_non_empty` trims the candidates so padded config values
         // match the (trimmed) allowlist entries instead of tripping it.
-        let mut effective = EffectiveLlmConfig::from_profile(
-            &self.llm,
-            self.default_output_tokens,
-            profile_id,
-            profile,
-        );
+        let mut effective = EffectiveLlmConfig::from_profile(&self.llm, profile_id, profile);
         if let Some(env_name) = effective.api_key_env.as_deref() {
             if !self.allowed_api_key_env.contains(env_name) {
                 return Err(SessionRuntimeResolveError::ResolveFailed {
@@ -1102,62 +1100,6 @@ fn resolve_profile_allowed_tool_names(
             resolve_allowed_tool_names(all_tool_names, agent_role, policy)
         }
     }
-}
-
-fn build_token_budget(total_budget: usize, configured_output_tokens: usize) -> TokenBudgetConfig {
-    let total_budget = total_budget.max(1);
-    let reserved_for_system = system_reserve(total_budget);
-    let reserved_for_prompt = DEFAULT_MIN_PROMPT_TOKEN_RESERVE.min(
-        total_budget
-            .saturating_sub(reserved_for_system)
-            .saturating_sub(1),
-    );
-    let reserved_for_output = configured_output_tokens.min(
-        total_budget
-            .saturating_sub(reserved_for_system)
-            .saturating_sub(reserved_for_prompt),
-    );
-
-    TokenBudgetConfig {
-        total_budget,
-        reserved_for_output,
-        reserved_for_system,
-        hard_limit_ratio: DEFAULT_HARD_LIMIT_RATIO,
-    }
-}
-
-/// Reject an unusable startup configuration or session without terminating the daemon.
-fn validate_token_budget_config(
-    budget: &TokenBudgetConfig,
-    configured_max_tokens: usize,
-    model: &str,
-    config_path: &Path,
-) -> Result<(), SessionRuntimeResolveError> {
-    let max_reasonable_output_tokens =
-        (budget.total_budget as f64 * MAX_REASONABLE_OUTPUT_RATIO) as usize;
-
-    if configured_max_tokens > max_reasonable_output_tokens {
-        // Percentage is derived from the ratio constant, not restated as a
-        // literal, so the two cannot diverge.
-        tracing::warn!(
-            "max_tokens {} exceeds {:.0}% of the estimated context window for model {}. \
-             This may limit input space.",
-            configured_max_tokens,
-            MAX_REASONABLE_OUTPUT_RATIO * 100.0,
-            model
-        );
-    }
-
-    validate_max_tokens_against_window(
-        configured_max_tokens,
-        budget.total_budget,
-        // The daemon clips the output reserve to preserve input space.
-        0,
-        model,
-        config_path,
-        "[llm]",
-    )
-    .map_err(|message| SessionRuntimeResolveError::ResolveFailed { message })
 }
 
 fn build_system_prompt(

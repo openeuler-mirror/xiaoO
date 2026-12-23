@@ -202,6 +202,7 @@ impl SessionGateway {
                 driver.set_update_sink(loop_sink.clone());
             }
             let bindings = SessionRuntimeBindings {
+                compact: None,
                 checkpoint_driver,
                 loop_event_sink: Some(loop_sink),
                 tool_event_sink: Some(Arc::new(ChannelToolEventSink::new(

@@ -14,12 +14,10 @@ use crate::gateway::{
     AppTurnRequest, GatewayEntryContext, HostedSessionRuntimeConfig, LlmRuntimeConfig,
     SessionOpenRequest, SessionRuntimeDescriptor,
 };
-use xiaoo_api::chat::AgentId;
-use xiaoo_api::chat::{
-    system_reserve, validate_max_tokens_against_window, FeatureFlags, ReasoningEffort,
-    TokenBudgetConfig,
+use xiaoo_api::chat::{AgentId, FeatureFlags, ReasoningEffort};
+use xiaoo_shared::gateway::llm_assembly::{
+    required_api_key, resolve_model_budget, LlmAssemblyInput, ModelBudget,
 };
-use xiaoo_shared::gateway::llm_assembly::{build_llm_provider, required_api_key, LlmAssemblyInput};
 use xiaoo_shared::gateway::tool_assembly::{
     apply_role_tools_mask, discover_tool_names, ToolAssemblyInput,
 };
@@ -42,8 +40,6 @@ pub(crate) fn session_taken_over_notice_plain() -> String {
     "This session has been taken over by another xiaoo process; use /sessions or /remote to switch to a different session."
         .to_string()
 }
-
-pub(crate) const DEFAULT_REPLY_TOKENS: u32 = 16_384;
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompts/tui_default_system_prompt.txt");
 
@@ -372,7 +368,7 @@ impl TurnConfigInputs {
 
 /// Build a turn's [`HostedSessionRuntimeConfig`] from a submit-time
 /// snapshot; fatal failures (a `max_tokens` that leaves no input space on a
-/// resolved window — see [`evaluate_max_tokens_against_window`] — or an
+/// resolved window — see [`resolve_model_budget`] — or an
 /// outright unresolvable window — see [`unresolved_window_error`]) surface
 /// via `SessionTurnUpdate::Err`.
 pub(crate) async fn build_runtime_config_from_inputs(
@@ -396,10 +392,9 @@ pub(crate) async fn build_runtime_config_from_inputs(
     if let Some(name) = inputs.agent_config.llm.api_key_env.as_deref() {
         required_api_key(name).map_err(|e| e.to_string())?;
     }
-    let token_budget =
-        resolve_model_token_budget(&inputs.agent_config, &inputs.config_path).await?;
+    let budget = resolve_model_token_budget(&inputs.agent_config, &inputs.config_path).await?;
 
-    let mut runtime_config = HostedSessionRuntimeConfig {
+    Ok(HostedSessionRuntimeConfig {
         descriptor: SessionRuntimeDescriptor {
             agent_id: AgentId(agent_id),
             model: inputs.agent_config.llm.model.clone(),
@@ -418,7 +413,7 @@ pub(crate) async fn build_runtime_config_from_inputs(
                 redact_secrets_display: inputs.agent_config.tui.redact_secrets_display,
                 ..Default::default()
             },
-            token_budget,
+            token_budget: budget.token_budget,
             workspace_root: inputs.workspace.clone(),
             max_turns: role_config.and_then(|role| role.max_turns),
             subagent_roles: inputs
@@ -485,38 +480,13 @@ pub(crate) async fn build_runtime_config_from_inputs(
             .collect(),
         mcp_servers: inputs.agent_config.mcp_servers().to_vec(),
         memory_automation: inputs.agent_config.memory_automation.clone(),
-    };
-
-    // The default prompt builder uses the reserve as the request limit.
-    // Keep the configured generation limit on agent turns when they differ.
-    let max_tokens = inputs
-        .agent_config
-        .llm
-        .max_tokens
-        .unwrap_or(DEFAULT_REPLY_TOKENS);
-    let budget = &runtime_config.descriptor.token_budget;
-    if budget.reserved_for_output != max_tokens as usize {
-        let (provider, _) = build_llm_provider(LlmAssemblyInput {
-            provider: runtime_config.provider.clone(),
-            model: runtime_config.model.clone(),
-            api_base: runtime_config.api_base.clone(),
-            api_key: None,
-            api_key_env: runtime_config.api_key_env.clone(),
-            request_headers: runtime_config.request_headers.clone(),
-            context_window_override: Some(u32::try_from(budget.total_budget).unwrap_or(u32::MAX)),
-            agent_id: None,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        runtime_config.llm_provider = Some(Arc::new(provider.with_turn_max_tokens(max_tokens)));
-    }
-    Ok(runtime_config)
+    })
 }
 
 pub(crate) async fn resolve_model_token_budget(
     config: &Config,
     config_path: &Path,
-) -> Result<TokenBudgetConfig, String> {
+) -> Result<ModelBudget, String> {
     let llm = &config.llm;
     let total_budget = match llm.context_window {
         Some(window) => window as usize,
@@ -524,17 +494,17 @@ pub(crate) async fn resolve_model_token_budget(
             .await
             .ok_or_else(|| unresolved_window_error(&llm.provider, &llm.model, config_path))?,
     };
-    let max_tokens = llm.max_tokens.unwrap_or(DEFAULT_REPLY_TOKENS);
-    evaluate_max_tokens_against_window(total_budget, max_tokens, &llm.model, config_path)?;
-    // Reserve at most a normal reply for history planning. Validate the full
-    // request limit above so a small window cannot hide an invalid setting.
-    let reserved_for_output = max_tokens.min(DEFAULT_REPLY_TOKENS);
-    Ok(TokenBudgetConfig {
-        total_budget,
-        reserved_for_output: reserved_for_output as usize,
-        reserved_for_system: system_reserve(total_budget),
-        hard_limit_ratio: 1.0,
-    })
+    let input = LlmAssemblyInput {
+        provider: llm.provider.clone(),
+        model: llm.model.clone(),
+        api_base: (!llm.api_base.is_empty()).then(|| llm.api_base.clone()),
+        api_key_env: llm.api_key_env.clone(),
+        api_key: None,
+        request_headers: llm.request_headers.clone(),
+        context_window_override: llm.context_window,
+        agent_id: None,
+    };
+    resolve_model_budget(&input, total_budget, llm.max_tokens, config_path).await
 }
 
 /// Resolve the turn's context window: dynamic probing bounded by
@@ -568,32 +538,6 @@ pub(crate) async fn warm_context_window_cache(
         return;
     }
     let _ = resolve_window_with_shared_cache(&llm, None, static_window, PROBE_TOTAL_BUDGET).await;
-}
-
-/// Turn-time `max_tokens` gate — the single enforcement point every
-/// dispatch funnels through (see [`build_runtime_config_from_inputs`]),
-/// including provider/model switches made at runtime via `/connect`.
-///
-/// A budget whose output and system reserves leave no input space is
-/// unrunnable, whatever the window's trust level (probed or estimated):
-/// it is rejected here, before any RPC or API call — failing fast beats
-/// letting the turn die mid-flight. The rejection text comes from the
-/// shared `xiaoo_api::chat::validate_max_tokens_against_window` — the
-/// same source the daemon's startup validation uses.
-fn evaluate_max_tokens_against_window(
-    window: usize,
-    max_tokens: u32,
-    model: &str,
-    config_path: &std::path::Path,
-) -> Result<(), String> {
-    validate_max_tokens_against_window(
-        max_tokens as usize,
-        window,
-        system_reserve(window),
-        model,
-        config_path,
-        "[llm]",
-    )
 }
 
 /// Turn-path error for the outright window-resolution failure (probe

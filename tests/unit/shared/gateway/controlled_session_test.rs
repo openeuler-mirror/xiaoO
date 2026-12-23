@@ -460,11 +460,22 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
         ..Default::default()
     };
     let usage = Arc::new(Mutex::new(TurnUsage::default()));
-    let user = ControlledModel(&profile, Some((&input, &budget)), Default::default())
+    let settings = UserModelSettings {
+        token_budget: budget.clone(),
+        compact: compact::CompactOverrides {
+            summary_llm_max_tokens: Some(767),
+            ..Default::default()
+        },
+        kvcache_enabled: true,
+        kvcache_debug_enabled: true,
+    };
+    let user = ControlledModel(&profile, Some((&input, &settings)), Default::default())
         .resolve(usage.clone(), limits)
         .await
         .unwrap();
-    assert_eq!(user.token_budget, budget);
+    assert_eq!(user.settings.token_budget, budget);
+    assert!(user.settings.kvcache_enabled && user.settings.kvcache_debug_enabled);
+    assert_eq!(user.settings.compact.summary_llm_max_tokens, Some(767));
     assert_eq!(user.provider.repair_retries(), 1);
     let user_policy = user.provider.request_policy().unwrap();
     assert_eq!(user_policy.max_tokens, Some(4096));
@@ -530,8 +541,13 @@ async fn user_model_checks_provider_output_limits_before_opening() {
     let mut assembly = profile.assembly_input(Default::default());
     assembly.api_key = Some("test-provider-key".into());
     let input = UserModelInput::prepare(assembly).unwrap();
-    let budget = profile.token_budget();
-    let error = ControlledModel(&profile, Some((&input, &budget)), Default::default())
+    let settings = UserModelSettings {
+        token_budget: profile.token_budget(),
+        compact: Default::default(),
+        kvcache_enabled: false,
+        kvcache_debug_enabled: false,
+    };
+    let error = ControlledModel(&profile, Some((&input, &settings)), Default::default())
         .resolve(
             Arc::new(Mutex::new(TurnUsage::default())),
             ControlledLimits::default(),

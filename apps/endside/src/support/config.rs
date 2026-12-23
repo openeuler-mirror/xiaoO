@@ -15,7 +15,9 @@ use xiaoo_api::llm::{
 };
 use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
 use xiaoo_shared::config_lock::{hidden_sibling, ConfigFileLock};
-use xiaoo_shared::gateway::llm_assembly::config::{require_model, LlmProfileConfig, UserLlmConfig};
+use xiaoo_shared::gateway::llm_assembly::config::{
+    require_model, LlmProfileConfig, UserLlmConfig, UserRateLimit,
+};
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::lsp_support::{build_extra_server_configs, LspServiceRegistry};
 use xiaoo_shared::mcp_support::{self, McpSection};
@@ -163,7 +165,7 @@ pub struct LlmConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, LlmProfileConfig>,
     pub active_profile: Option<String>,
-    pub rate_limit: Option<toml::Value>,
+    pub rate_limit: Option<UserRateLimit>,
     #[serde(skip)]
     pub(crate) models_normalized: bool,
 }
@@ -188,13 +190,19 @@ impl From<UserLlmConfig> for LlmConfig {
             kvcache_debug_enabled: raw.kvcache_debug_enabled,
             profiles: raw.profiles,
             active_profile: raw.active_profile,
-            rate_limit: raw.rate_limit.map(|limit| limit.table),
+            rate_limit: raw.rate_limit,
             models_normalized: false,
         }
     }
 }
 
 impl LlmConfig {
+    pub(crate) fn apply_rate_limit(&self) {
+        if let Some(limit) = &self.rate_limit {
+            xiaoo_api::llm::apply_global_settings(limit.settings.into());
+        }
+    }
+
     /// Apply the shared activation rule and mirror entry 0; idempotent.
     pub fn normalize_models(&mut self) -> Result<()> {
         if self.models.is_empty() || self.models_normalized {
@@ -872,6 +880,7 @@ pub fn require_tui_bootstrap_config(config: Option<Config>, config_path: &Path) 
         )
     })?;
 
+    config.llm.apply_rate_limit();
     Ok(config)
 }
 
