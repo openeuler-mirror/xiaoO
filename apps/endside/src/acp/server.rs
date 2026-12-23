@@ -30,7 +30,7 @@ use xiaoo_api::{
 use xiaoo_shared::gateway::{
     controlled_delegation::ClientOperationCapabilities,
     controlled_mcp::ControlledMcpSet,
-    controlled_session::{ControlledRole, ControlledSession},
+    controlled_session::{ControlledRole, ControlledSession, SessionCredentials},
     controlled_state::PortableContext,
     TurnOutcome,
 };
@@ -320,8 +320,7 @@ impl Server {
         let cwd = validate_workspace(&request.cwd, &[])?;
         let state = Conversation::decode(&request.state)
             .map_err(|_| invalid("invalid or unsupported portable state"))?;
-        let saved_profile = self
-            .config
+        self.config
             .models
             .get(&state.model_profile)
             .ok_or_else(|| invalid("unknown saved model profile"))?;
@@ -329,9 +328,6 @@ impl Server {
             .model_profile
             .as_deref()
             .unwrap_or(&state.model_profile);
-        if profile != state.model_profile {
-            self.config.model(saved_profile).remember_credential().await;
-        }
         let context = PortableContext {
             messages: state.messages,
             plan: state.plan,
@@ -372,7 +368,8 @@ impl Server {
             .models
             .get(profile)
             .ok_or_else(|| invalid("unknown model profile"))?;
-        let model = self.config.model(configured);
+        let credentials = SessionCredentials::default();
+        let model = self.config.model(configured, &credentials);
         model
             .validate_token_budget()
             .map_err(|error| invalid(&format!("model profile {profile:?}: {error}")))?;
@@ -388,14 +385,16 @@ impl Server {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let session_id = acp::SessionId::new(id.clone());
-        if !mcp_bindings.is_empty() {
-            for profile in self.config.models.values() {
-                self.config.model(profile).remember_credential().await;
-            }
+        for profile in self.config.models.values() {
+            self.config
+                .model(profile, &credentials)
+                .remember_credential()
+                .await;
         }
         let mcp = ControlledMcpSet::connect(
             &self.config.mcp_servers,
             &mcp_bindings,
+            credentials.clone(),
             self.config.limits.retry_count,
         )
         .await
@@ -414,6 +413,7 @@ impl Server {
                 connection,
                 session_id.clone(),
                 &self.config.delegation,
+                credentials.clone(),
             ));
             (
                 ControlledSession::open_delegated(
@@ -439,7 +439,8 @@ impl Server {
             )
         };
         if imported.is_some_and(|state| {
-            ControlledSession::contains_configured_credential(state, &history.logical_messages())
+            Conversation::context_contains_credential(state, &credentials)
+                || history.contains_credential(&credentials)
         }) {
             if let Ok(runtime) = runtime {
                 let _ = runtime.close().await;
@@ -509,26 +510,20 @@ impl Server {
             .portable_context()
             .await
             .map_err(|_| Error::new(-32000, "conversation cannot be exported"))?;
-        let raw =
-            Conversation::encode(&state.profile, context, &state.history).map_err(|error| {
+        let credentials = &session.runtime.credentials;
+        let raw = Conversation::encode(&state.profile, context, &state.history, credentials)
+            .map_err(|error| {
                 let message = match error {
                     EncodeError::IncompleteHistory => {
                         "conversation history has unfinished tool calls"
                     }
-                    EncodeError::Serialization => "conversation cannot be exported",
+                    EncodeError::Credential | EncodeError::Serialization => {
+                        "conversation cannot be exported"
+                    }
                     EncodeError::SizeLimit => "conversation exceeds portable state limits",
                 };
                 Error::new(-32000, message)
             })?;
-        if ControlledSession::contains_configured_credential(
-            &raw,
-            &state.history.logical_messages(),
-        ) {
-            return Err(Error::new(
-                -32000,
-                "conversation contains a configured credential",
-            ));
-        }
         Ok(json!({"state": raw}))
     }
 
@@ -548,20 +543,11 @@ impl Server {
         if mcp != session.mcp_bindings {
             return Err(invalid("MCP servers must match the session binding"));
         }
-        let history = state
-            .history
-            .as_json()
-            .map_err(|_| Error::new(-32000, "history replay could not be encoded"))?;
-        if ControlledSession::contains_configured_credential(
-            &history,
-            &state.history.logical_messages(),
-        ) {
-            return Err(Error::new(
-                -32000,
-                "history contains a configured credential",
-            ));
-        }
-        for update in state.history.updates() {
+        let mut history = state.history.clone();
+        history
+            .redact(&session.runtime.credentials)
+            .map_err(|_| Error::new(-32000, "history cannot be replayed"))?;
+        for update in history.updates() {
             connection
                 .send_notification(acp::SessionNotification::new(
                     request.session_id.clone(),
@@ -617,7 +603,7 @@ impl Server {
                     .models
                     .get(&value)
                     .ok_or_else(|| invalid("unknown model profile"))?;
-                let model = self.config.model(configured);
+                let model = self.config.model(configured, &session.runtime.credentials);
                 model
                     .validate_token_budget()
                     .map_err(|error| invalid(&format!("model profile {value:?}: {error}")))?;
@@ -1080,9 +1066,11 @@ async fn run_prompt(
         Ok((_, usage)) => {
             let mut data = json!({"usage": usage, "turn": turn_meta});
             if let Some(mut failure) = usage.model_failure.clone() {
-                if failure.request_id.as_ref().is_some_and(|id| {
-                    ControlledSession::contains_configured_credential(&json!(id), &[])
-                }) {
+                if failure
+                    .request_id
+                    .as_ref()
+                    .is_some_and(|id| session.runtime.credentials.contains(&json!(id)))
+                {
                     failure.request_id = None;
                 }
                 data["modelError"] = json!(failure);

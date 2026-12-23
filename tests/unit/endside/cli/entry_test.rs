@@ -40,8 +40,8 @@ fn generate_title_truncates_long_prompts_and_rejects_blank_ones() {
 }
 
 #[test]
-fn task_timeout_defaults_to_ten_minutes_and_accepts_override() {
-    for (extra, expected) in [(vec![], 600), (vec!["--timeout", "120"], 120)] {
+fn task_timeout_defaults_to_twelve_hours_and_accepts_override() {
+    for (extra, expected) in [(vec![], 43_200), (vec!["--timeout", "120"], 120)] {
         let mut arguments = vec!["xiaoo", "run", "--prompt", "hello"];
         arguments.extend(extra);
         let args = Args::try_parse_from(arguments).unwrap();

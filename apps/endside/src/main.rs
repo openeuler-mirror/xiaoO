@@ -20,6 +20,7 @@ mod gateway_api;
 mod input;
 mod render;
 mod services;
+mod signal_watch;
 mod state;
 mod support;
 mod terminal_lifecycle;

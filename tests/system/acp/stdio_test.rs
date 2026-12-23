@@ -503,8 +503,8 @@ async fn user_model_exports_protect_wire_credentials_but_allow_routing_values() 
             .await;
         if is_credential {
             assert_eq!(
-                exported["error"]["message"],
-                "conversation contains a configured credential"
+                exported["result"]["state"]["messages"][0]["blocks"][0]["text"],
+                "*".repeat(input.len())
             );
             assert!(!exported.to_string().contains(input));
         } else {

@@ -19,7 +19,7 @@ fn form_answers_are_limited_by_unicode_code_points() {
     ] {
         let input = json!({"questions": [question]});
         let answer = |value: &str| {
-            let form = QuestionForm::from_tool(&input).unwrap();
+            let form = QuestionForm::from_tool(&input, &Default::default()).unwrap();
             let response = serde_json::from_value(json!({
                 "action": "accept",
                 "content": {"question_1": value},

@@ -183,6 +183,7 @@ limits without an additional flag.
 | `--max-turns` | Maximum number of turns | 10 |
 | `--context-window` | Effective context window for a local run | Dynamically resolved model window, with a static provider fallback |
 | `--max-tokens` | Output ceiling per model completion for a local run | One tenth of the effective context window for agent turns |
+| `--timeout` | Overall task deadline in seconds, covering startup, tool execution and all turns; never resets | `43200` (12 hours) |
 | `--no-tools` | Disable tool execution | false |
 | `--tools` | Comma-separated allowlist of tool names; empty/unset = all tools | - |
 | `--reasoning-effort` | Reasoning effort: default, off, high, max | default |
@@ -507,8 +508,8 @@ partial text/reasoning from failed attempts.
 
 ## CLI task deadline
 
-`xiaoo --cli run` defaults to an overall deadline of **600 seconds**. Use
-`--timeout <positive integer>` to change it for local or attach mode:
+`xiaoo --cli run` defaults to an overall deadline of **43200 seconds (12 hours)**.
+Use `--timeout <positive integer>` to change it for local or attach mode:
 
 ```bash
 xiaoo --cli run --timeout 300 -p "Review the repository"
@@ -517,7 +518,13 @@ xiaoo --cli run --attach http://127.0.0.1:4096 --timeout 900 -p "Run the checks"
 
 The same deadline covers asynchronous startup, all LLM requests and retries,
 tool execution, and all agent turns. It does not reset when a new phase starts
-or a stream produces output. It is independent of the LLM request timeout.
+or a stream produces output. It is independent of the LLM request timeout, and
+raising it does not relax the per-call budgets: a single `bash` tool call still
+stops at **120 seconds** by default and a single `grep` call at **300 seconds**,
+both capped at **600 seconds** (raise `BASH_MAX_TIMEOUT_MS` /
+`GREP_MAX_TIMEOUT_MS` for longer single commands), non-streaming LLM calls keep
+their 180 s per-attempt / 360 s overall budgets, and streaming calls still have
+no total budget — see [LLM request timeout and retries](#llm-request-timeout-and-retries).
 
 On expiry, local CLI cancels the turn, terminates CLI-owned process groups
 (including running shell tools), and closes the session. Attach mode sends cancel
@@ -529,6 +536,38 @@ allows up to 5 seconds, and local MCP shutdown allows up to 5 seconds. Cleanup
 may therefore extend process lifetime beyond the task deadline. Shutdown errors
 are reported explicitly, including when an unreachable daemon prevents confirming
 that its session closed. CLI-owned process groups are reaped before error exit.
+
+## Interrupts (SIGINT / SIGTERM)
+
+`xiaoo --cli run` installs its own SIGINT/SIGTERM handling; the other
+subcommands (`serve`, `export`, `debug`, `skill`) keep the operating system's
+default behaviour.
+
+The **first** signal cancels the run gracefully and takes the same cleanup path
+as an expired deadline: the turn is cancelled, CLI-owned process groups
+(including running shell tools) are terminated, the session is closed — bounded
+by the same 30-second shutdown limit — and in attach mode the lease is detached.
+An `error` event is emitted in JSON mode. The CLI then **dies by that same
+signal**, so a parent shell observes a signal death and honours the
+wait-and-cooperative-exit convention on Ctrl+C; shells still report **130** for
+SIGINT and **143** for SIGTERM. A signal that arrives while a phase is not
+cancellable is still honoured by the watchdog below.
+
+A **second** signal, or a **52-second** grace period elapsing without the
+graceful path finishing, force-exits the same way — after reaping CLI-owned
+process groups and, in JSON mode, emitting an `error` event. The grace period is
+derived from the cleanup chain it must cover — attach cancel (5 s), session
+close (30 s), attach detach (5 s), local MCP shutdown (5 s) and process-group
+reaping (5 s), plus 2 s of slack — so raising one budget cannot silently
+truncate the others. The forced path may additionally wait for an in-flight reap
+(≤ 5 s) and run its own (≤ 5 s), so an interrupt terminates the process within
+roughly a minute. Reaping itself is best-effort inside its 5-second budget: with
+17 or more live process groups the per-group 300 ms grace no longer fits and the
+remaining groups are SIGKILLed directly, and a group registered after a sweep
+started is not covered by that sweep.
+
+Tool commands run in their own process groups, so a terminal Ctrl+C does not
+reach them directly — the explicit reap above is what stops them.
 
 ## JSON response usage
 

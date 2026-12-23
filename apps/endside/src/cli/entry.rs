@@ -9,20 +9,24 @@ use crate::cli::{
 };
 
 use super::attach::run_with_attach;
-use super::deadline::{run_local_turn, TaskDeadline, DEFAULT_TASK_TIMEOUT_SECS};
+use super::deadline::{
+    run_local_turn, RunAbort, TaskDeadline, DEFAULT_TASK_TIMEOUT_SECS, MCP_CLOSE_TIMEOUT,
+};
+use super::interrupt::CliInterrupt;
 use super::json_events::JsonEventSink;
 use super::skills::{handle_skill_command, resolve_skills_config_from_file, SkillCommands};
 use tokio_util::sync::CancellationToken;
 
+use crate::signal_watch::PROCESS_GROUP_REAP_BUDGET;
 use clap::Parser;
 use serde_json::Value;
 use xiaoo_api::events::LoopEventSink;
-use xiaoo_shared::backend::ProcessGroupCleanupGuard;
+use xiaoo_shared::backend::{reap_process_groups_within, ProcessGroupCleanupGuard};
 use xiaoo_shared::gateway::{
     session_record::SubagentRoleRecord, AppBootstrap, AppTurnRequest, GatewayEntryContext,
     HostedSessionRuntimeConfig, HostedSessionRuntimeResolver, InMemorySessionStore,
     LlmRuntimeConfig, McpMemoryAutomation, ReaperPolicy, SessionRuntimeBindings,
-    SessionRuntimeDescriptor, SessionRuntimeResolver, SessionStore,
+    SessionRuntimeDescriptor, SessionRuntimeResolver, SessionStore, TurnMemoryAutomation,
 };
 
 use xiaoo_api::chat::AgentId;
@@ -237,10 +241,12 @@ where
             agent,
             attach,
         }) => {
+            // Signal listeners are process-wide, so only `run` installs them.
+            let interrupt = CliInterrupt::spawn(format == OutputFormat::Json);
             let deadline = TaskDeadline::new(timeout_secs)
                 .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
             let prompt = deadline
-                .run(async move {
+                .run(&interrupt, async move {
                     tokio::task::spawn_blocking(move || {
                         let stdin = std::io::stdin();
                         resolve_prompt(&prompt, stdin.is_terminal(), &mut stdin.lock())
@@ -249,13 +255,14 @@ where
                     .map_err(|error| format!("Failed to read prompt: {error}"))?
                 })
                 .await
-                .and_then(|result| result)
-                .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
+                .and_then(|result| result.map_err(RunAbort::Error))
+                .unwrap_or_else(|abort| exit_abort(abort, format == OutputFormat::Json));
             let session_title = title.or_else(|| generate_title_from_prompt(&prompt));
             let target = RunOnceTarget {
                 session,
                 agent,
                 deadline,
+                interrupt,
             };
             if let Some(url) = attach {
                 run_with_attach(
@@ -392,6 +399,7 @@ pub(super) struct RunOnceTarget {
     pub(super) session: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) deadline: TaskDeadline,
+    pub(super) interrupt: CliInterrupt,
 }
 
 async fn run_once(
@@ -406,6 +414,7 @@ async fn run_once(
         session,
         agent,
         deadline,
+        interrupt,
     } = target;
     if debug {
         eprintln!(
@@ -450,7 +459,7 @@ async fn run_once(
 
     // 3. Session runtime config
     let total_budget = deadline
-        .run(async {
+        .run(&interrupt, async {
             tokio::try_join!(
                 resolve_effective_context_window(&config, &llm_provider),
                 validate_model_output_limit(&config),
@@ -458,8 +467,8 @@ async fn run_once(
             .map(|(window, ())| window)
         })
         .await
-        .and_then(|result| result)
-        .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json));
+        .and_then(|result| result.map_err(RunAbort::Error))
+        .unwrap_or_else(|abort| exit_abort(abort, format == OutputFormat::Json));
     let output_budget = config.output_budget();
     let reserved_for_output = output_budget.map_or_else(
         || {
@@ -595,12 +604,12 @@ async fn run_once(
     // 5. Bootstrap gateway
     let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::default());
     let memory_automation = match deadline
-        .run(McpMemoryAutomation::connect(
-            config.memory_automation.clone(),
-            &config.mcp_servers,
-        ))
+        .run(
+            &interrupt,
+            McpMemoryAutomation::connect(config.memory_automation.clone(), &config.mcp_servers),
+        )
         .await
-        .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json))
+        .unwrap_or_else(|abort| exit_abort(abort, format == OutputFormat::Json))
     {
         Ok(automation) => automation,
         Err(error) => {
@@ -625,20 +634,7 @@ async fn run_once(
     ) {
         Ok(d) => d,
         Err(e) => {
-            if let Some(automation) = memory_automation_for_shutdown {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    automation.close(),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        eprintln!("[warn] failed to close MCP memory automation: {error}")
-                    }
-                    Err(_) => eprintln!("[warn] MCP memory automation close timed out after 5 seconds"),
-                }
-            }
+            close_memory_automation(memory_automation_for_shutdown).await;
             exit_run_error(format!("Failed to bootstrap session: {e}"), format == OutputFormat::Json);
         }
     };
@@ -703,6 +699,7 @@ async fn run_once(
     // session so SessionClosed lifecycle hookers fire in CLI mode as well.
     let turn_result = run_local_turn(
         deadline,
+        &interrupt,
         deps.session_service.as_ref(),
         deps.session_control_plane.as_ref(),
         request,
@@ -710,13 +707,7 @@ async fn run_once(
     )
     .await;
     let duration_ms = turn_started.elapsed().as_millis() as u64;
-    if let Some(automation) = memory_automation_for_shutdown {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), automation.close()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("[warn] failed to close MCP memory automation: {error}"),
-            Err(_) => eprintln!("[warn] MCP memory automation close timed out after 5 seconds"),
-        }
-    }
+    close_memory_automation(memory_automation_for_shutdown).await;
 
     match turn_result {
         Ok(result) => {
@@ -736,7 +727,22 @@ async fn run_once(
                 println!("{}", result.raw_reply);
             }
         }
-        Err(error) => exit_run_error(error, format == OutputFormat::Json),
+        Err(abort) => exit_abort(abort, format == OutputFormat::Json),
+    }
+}
+
+/// Best-effort MCP memory-automation shutdown, bounded by [`MCP_CLOSE_TIMEOUT`].
+async fn close_memory_automation(automation: Option<Arc<dyn TurnMemoryAutomation>>) {
+    let Some(automation) = automation else {
+        return;
+    };
+    match tokio::time::timeout(MCP_CLOSE_TIMEOUT, automation.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("[warn] failed to close MCP memory automation: {error}"),
+        Err(_) => eprintln!(
+            "[warn] MCP memory automation close timed out after {} seconds",
+            MCP_CLOSE_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -793,19 +799,34 @@ fn json_response(
     })
 }
 
-/// process::exit skips Drop; explicitly reap CLI-owned process groups first.
-pub(super) fn exit_run_error(message: String, is_json: bool) -> ! {
+/// Report the abort, reap CLI-owned process groups (`process::exit` and a
+/// signal death both skip `Drop`), then terminate: exit 1, or die by the
+/// interrupt's own signal so a parent shell sees a signal death.
+pub(super) fn exit_abort(abort: RunAbort, is_json: bool) -> ! {
     if is_json {
-        println!(
-            "{}",
-            serde_json::json!({"type": "error", "data": {"message": message}})
-        );
-        let _ = std::io::stdout().flush();
+        emit_json_error(abort.message());
     } else {
-        eprintln!("[error] {message}");
+        eprintln!("[error] {}", abort.message());
     }
-    drop(ProcessGroupCleanupGuard);
-    std::process::exit(1);
+    reap_process_groups_within(PROCESS_GROUP_REAP_BUDGET);
+    match abort.interrupt_kind() {
+        Some(kind) => kind.die_by_signal(),
+        None => std::process::exit(1),
+    }
+}
+
+pub(super) fn exit_run_error(message: String, is_json: bool) -> ! {
+    exit_abort(RunAbort::Error(message), is_json)
+}
+
+/// JSON-mode `error` event, flushed so neither `process::exit` nor a signal
+/// death can drop it. Shared with the interrupt watchdog's forced exit.
+pub(super) fn emit_json_error(message: &str) {
+    println!(
+        "{}",
+        serde_json::json!({"type": "error", "data": {"message": message}})
+    );
+    let _ = std::io::stdout().flush();
 }
 
 fn generate_title_from_prompt(prompt: &str) -> Option<String> {

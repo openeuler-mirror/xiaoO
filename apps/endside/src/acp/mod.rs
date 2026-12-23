@@ -12,7 +12,7 @@ use xiaoo_shared::gateway::controlled_limits::{
     ControlledLimits, ControlledModelProfile, ControlledRole, DelegationConfig,
 };
 use xiaoo_shared::gateway::controlled_mcp::ControlledMcpProfile;
-use xiaoo_shared::gateway::controlled_session::ControlledModel;
+use xiaoo_shared::gateway::controlled_session::{ControlledModel, SessionCredentials};
 use xiaoo_shared::gateway::llm_assembly::UserModelInput;
 
 use crate::build_identity;
@@ -80,12 +80,17 @@ impl Config {
         Ok(config)
     }
 
-    fn model<'a>(&'a self, profile: &'a ControlledModelProfile) -> ControlledModel<'a> {
+    fn model<'a>(
+        &'a self,
+        profile: &'a ControlledModelProfile,
+        credentials: &SessionCredentials,
+    ) -> ControlledModel<'a> {
         ControlledModel(
             profile,
             self.user_model
                 .as_ref()
                 .map(|(input, budget)| (input, budget)),
+            credentials.clone(),
         )
     }
 }

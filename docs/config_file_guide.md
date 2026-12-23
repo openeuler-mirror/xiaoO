@@ -494,10 +494,11 @@ export XIAOO_LLM_STREAM_MAX_RETRIES=0
   block — see [Shared Error Log](#shared-error-log).
 - Because there is no overall budget, the worst case before a stream is
   abandoned is `attempts × (first-chunk + idle)`. With the defaults that is
-  roughly 40 minutes; the CLI caps a turn at 600 s
-  (`apps/endside/src/cli/deadline.rs`) and cron jobs carry their own timeout,
-  but an interactive TUI/daemon turn has no such ceiling — use `Esc` to cancel,
-  or lower `XIAOO_LLM_STREAM_MAX_RETRIES`.
+  roughly 40 minutes; the CLI's own task deadline defaults to 43200 s (12 h,
+  `apps/endside/src/cli/deadline.rs`) and therefore does not cut a stalled
+  stream short — lower `--timeout` when a run must fail fast. Cron jobs carry
+  their own timeout, and an interactive TUI/daemon turn has no such ceiling —
+  use `Esc` to cancel, or lower `XIAOO_LLM_STREAM_MAX_RETRIES`.
 - Every built-in streaming provider goes through these deadlines — the
   OpenAI-compatible, Anthropic, Gemini, Ollama **and** Responses providers all
   read their body chunks through `next_stream_chunk` and send their request

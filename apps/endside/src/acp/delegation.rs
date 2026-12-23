@@ -20,6 +20,7 @@ use xiaoo_shared::gateway::controlled_delegation::{
 };
 
 use xiaoo_shared::gateway::controlled_limits::{DelegationConfig, Permission};
+use xiaoo_shared::gateway::controlled_session::SessionCredentials;
 
 use super::{elicitation::QuestionForm, server::TurnUpdates};
 
@@ -32,6 +33,7 @@ pub(crate) struct Delegation {
     connection: ConnectionTo<Client>,
     session: acp::SessionId,
     config: DelegationConfig,
+    credentials: SessionCredentials,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     uncertain: Arc<AtomicBool>,
 }
@@ -59,11 +61,13 @@ impl Delegation {
         connection: ConnectionTo<Client>,
         session: acp::SessionId,
         config: &DelegationConfig,
+        credentials: SessionCredentials,
     ) -> Self {
         Self {
             connection,
             session,
             config: *config,
+            credentials,
             active: Mutex::new(None),
             uncertain: Arc::default(),
         }
@@ -310,7 +314,7 @@ impl ControlledToolClient for Delegation {
         if !turn.interaction {
             return Err(unavailable());
         }
-        let form = QuestionForm::from_tool(input).ok_or_else(unavailable)?;
+        let form = QuestionForm::from_tool(input, &self.credentials).ok_or_else(unavailable)?;
         let id = self.start_tool("ask_user_question", input).await?;
         let scope = acp::ElicitationSessionScope::new(self.session.clone())
             .tool_call_id(acp::ToolCallId::new(id.clone()));
