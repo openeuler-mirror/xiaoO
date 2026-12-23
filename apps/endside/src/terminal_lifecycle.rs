@@ -7,7 +7,9 @@ use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-use xiaoo_shared::backend::ProcessGroupCleanupGuard;
+
+pub(crate) use crate::signal_watch::InterruptKind;
+use crate::signal_watch::{exit_after_reap, InterruptListeners};
 
 /// Whether the TUI escape-sequence modes (alternate screen, mouse
 /// tracking, bracketed paste) are active: gates the escape half of
@@ -96,66 +98,18 @@ impl TuiSignalPhase {
     }
 }
 
-/// The interrupt kinds the watchdog can observe and forward to the event
-/// loop while it runs.
-#[derive(Clone, Copy)]
-pub(crate) enum InterruptKind {
-    /// SIGINT (Ctrl+C); the only kind on non-unix platforms.
-    Interrupt,
-    /// SIGTERM (unix only).
-    Terminate,
-}
-
-impl InterruptKind {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Interrupt => "SIGINT",
-            Self::Terminate => "SIGTERM",
-        }
-    }
-
-    /// Force-exit status: `128 + signum`, the shell death-by-signal
-    /// convention (SIGINT/SIGTERM are 2/15 everywhere) — an exit code
-    /// instead of a re-raised signal keeps restore and reap in control.
-    fn exit_code(self) -> i32 {
-        match self {
-            Self::Interrupt => 130,
-            Self::Terminate => 143,
-        }
-    }
-}
-
-/// Spawn the interrupt watchdog that owns every SIGINT/SIGTERM delivery
-/// for the whole TUI run and return the channel end the event loop polls.
-/// `tokio::signal` installs process-wide handlers it never unregisters,
-/// so an interrupt no listener consumes is swallowed instead of dying:
-/// while the loop runs each delivery is forwarded (capacity 1 — extras
-/// are dropped, in-loop interrupts being idempotent quit requests);
-/// otherwise — startup, the shutdown tail, a stall, or a closed channel —
-/// restore the terminal, reap the process groups and exit 128+signal.
+/// Spawn the interrupt watchdog that owns every SIGINT/SIGTERM delivery for
+/// the whole TUI run and return the channel end the event loop polls. While
+/// the loop runs each delivery is forwarded (capacity 1 — extras are dropped,
+/// in-loop interrupts being idempotent quit requests); otherwise — startup,
+/// the shutdown tail, a stall, or a closed channel — restore the terminal,
+/// reap the process groups and die by that signal.
 pub(crate) fn spawn_interrupt_watchdog(phase: TuiSignalPhase) -> mpsc::Receiver<InterruptKind> {
     let (interrupt_tx, interrupt_rx) = mpsc::channel(1);
     tokio::spawn(async move {
-        #[cfg(unix)]
-        let mut sigint =
-            register_watchdog_signal(tokio::signal::unix::SignalKind::interrupt(), "SIGINT");
-        #[cfg(unix)]
-        let mut sigterm =
-            register_watchdog_signal(tokio::signal::unix::SignalKind::terminate(), "SIGTERM");
+        let mut listeners = InterruptListeners::install();
         loop {
-            #[cfg(unix)]
-            let which = tokio::select! {
-                _ = signal_recv(sigint.as_mut()) => InterruptKind::Interrupt,
-                _ = signal_recv(sigterm.as_mut()) => InterruptKind::Terminate,
-            };
-            #[cfg(not(unix))]
-            let which = match tokio::signal::ctrl_c().await {
-                Ok(()) => InterruptKind::Interrupt,
-                Err(error) => {
-                    tracing::warn!(%error, "failed to install the SIGINT watchdog handler");
-                    return;
-                }
-            };
+            let which = listeners.next().await;
 
             // Nobody can consume this interrupt — restore and die by it.
             if !phase.loop_running() {
@@ -169,9 +123,8 @@ pub(crate) fn spawn_interrupt_watchdog(phase: TuiSignalPhase) -> mpsc::Receiver<
     interrupt_rx
 }
 
-/// Force-exit on an interrupt the event loop can no longer handle:
-/// restore the terminal, reap the CLI/TUI-owned process groups and exit
-/// 128+signal.
+/// Restore the terminal, reap the CLI/TUI-owned process groups and die by
+/// that signal.
 fn force_interrupt_exit(which: InterruptKind) -> ! {
     tracing::info!(
         "{} arrived outside the event loop; forcing exit",
@@ -179,39 +132,7 @@ fn force_interrupt_exit(which: InterruptKind) -> ! {
     );
     restore_terminal();
     eprintln!("xiaoo: interrupt received outside the event loop, exiting now");
-    // `process::exit` skips `Drop`; same rationale as cli/entry.rs::exit_run_error.
-    drop(ProcessGroupCleanupGuard);
-    std::process::exit(which.exit_code());
-}
-
-/// Register one persistent signal listener for the watchdog; on failure
-/// the listener is `None` and [`signal_recv`] parks forever, so
-/// `kill -INT`/`kill -TERM` still take the OS default action.
-#[cfg(unix)]
-fn register_watchdog_signal(
-    kind: tokio::signal::unix::SignalKind,
-    name: &str,
-) -> Option<tokio::signal::unix::Signal> {
-    match tokio::signal::unix::signal(kind) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            tracing::warn!(%error, "failed to install the {name} watchdog handler");
-            None
-        }
-    }
-}
-
-/// Await the next delivery of one persistent signal listener; `None`
-/// (failed registration) parks forever. Cancel-safe: a delivery while
-/// the future is unpolled is buffered by the listener.
-#[cfg(unix)]
-async fn signal_recv(signal: Option<&mut tokio::signal::unix::Signal>) {
-    match signal {
-        Some(signal) => {
-            signal.recv().await;
-        }
-        None => std::future::pending::<()>().await,
-    }
+    exit_after_reap(which);
 }
 
 /// Await the next interrupt forwarded by the watchdog while the event

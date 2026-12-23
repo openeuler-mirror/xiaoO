@@ -18,7 +18,7 @@ pub(crate) const REQUEST_TOTAL_BUDGET: Duration = Duration::from_secs(180);
 
 /// Wall-clock budget across all attempts of one foreground non-streaming
 /// call: two full-length attempts. Kept well below the CLI task deadline
-/// (600s) so one hung call cannot consume the whole turn budget.
+/// (12h by default) so one hung call cannot consume the whole turn budget.
 pub(crate) const REQUEST_OVERALL_BUDGET: Duration = Duration::from_secs(360);
 
 /// Retry allowance for an off-path streaming call (context compaction): exactly
