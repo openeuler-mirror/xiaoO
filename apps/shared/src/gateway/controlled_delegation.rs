@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{controlled_mcp::ControlledMcpSet, controlled_session::ControlledSession};
+use super::{controlled_mcp::ControlledMcpSet, controlled_session::SessionCredentials};
 use agent_contracts::{
     runtime::runtime_view::RuntimeView,
     tool::{
@@ -76,7 +76,9 @@ pub(crate) fn registry(
         .filter(|tool| allows(capabilities, &tool.spec.name().0))
         .chain(mcp.tools())
         .map(|tool| {
-            let external = mcp.source(&tool.spec.name().0).is_some();
+            let external = mcp
+                .source(&tool.spec.name().0)
+                .map(|_| mcp.credentials.clone());
             DiscoveredTool {
                 spec: tool.spec,
                 executor: Arc::new(ControlledExecutor {
@@ -105,7 +107,7 @@ pub(crate) fn registry(
 struct ControlledExecutor {
     inner: Arc<dyn ToolExecutor>,
     client: Arc<dyn ControlledToolClient>,
-    external: bool,
+    external: Option<SessionCredentials>,
     admission: Option<Arc<Mutex<()>>>,
 }
 
@@ -153,7 +155,7 @@ impl ToolExecutor for ControlledExecutor {
             .start_tool(&call.tool_name, &call.input)
             .await
             .map_err(admission_error)?;
-        let mut result = if self.external {
+        let mut result = if let Some(credentials) = &self.external {
             if self.client.begin_mcp_call().is_err() {
                 self.client.finish_tool(&id, &call.tool_name, None);
                 return Err(ToolExecutionError::Cancelled {
@@ -163,7 +165,7 @@ impl ToolExecutor for ControlledExecutor {
             let result = self.inner.invoke(call, runtime).await;
             let confirmed = matches!(result, Ok(ToolExecutorOutput::Completed { .. }));
             self.client.finish_mcp_call(confirmed);
-            sanitize_mcp_result(result)
+            sanitize_mcp_result(credentials, result)
         } else {
             self.inner.invoke(call, runtime).await
         };
@@ -190,6 +192,7 @@ impl ToolExecutor for ControlledExecutor {
 }
 
 fn sanitize_mcp_result(
+    credentials: &SessionCredentials,
     result: Result<ToolExecutorOutput, ToolExecutionError>,
 ) -> Result<ToolExecutorOutput, ToolExecutionError> {
     match result {
@@ -198,8 +201,7 @@ fn sanitize_mcp_result(
                 RawToolOutcome::Success { output } => output,
                 RawToolOutcome::Error { message } => message,
             };
-            if ControlledSession::contains_configured_credential(&Value::String(text.clone()), &[])
-            {
+            if credentials.contains(&Value::String(text.clone())) {
                 raw_outcome = RawToolOutcome::Error {
                     message: "MCP output contained a configured credential".into(),
                 };

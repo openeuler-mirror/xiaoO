@@ -404,7 +404,7 @@ async fn controlled_stream_usage(responses: Vec<(&'static str, String)>) -> Cont
         reasoning_efforts: None,
     };
     let usage = Arc::new(Mutex::new(TurnUsage::default()));
-    let model = profile
+    let model = ControlledModel::from(&profile)
         .resolve(usage.clone(), ControlledLimits::default())
         .await
         .unwrap();
@@ -460,7 +460,7 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
         ..Default::default()
     };
     let usage = Arc::new(Mutex::new(TurnUsage::default()));
-    let user = ControlledModel(&profile, Some((&input, &budget)))
+    let user = ControlledModel(&profile, Some((&input, &budget)), Default::default())
         .resolve(usage.clone(), limits)
         .await
         .unwrap();
@@ -501,7 +501,10 @@ async fn user_model_keeps_output_limits_and_uses_default_request_transport() {
         stub.max_tokens.lock().unwrap().last(),
         Some(&Some(compact::DEFAULT_SUMMARY_LLM_MAX_TOKENS))
     );
-    let legacy = profile.resolve(usage, limits).await.unwrap();
+    let legacy = ControlledModel::from(&profile)
+        .resolve(usage, limits)
+        .await
+        .unwrap();
     assert_eq!(legacy.provider.repair_retries(), 0);
     let policy = legacy.provider.request_policy().unwrap();
     assert_eq!(policy.retry_count, 0);
@@ -528,7 +531,7 @@ async fn user_model_checks_provider_output_limits_before_opening() {
     assembly.api_key = Some("test-provider-key".into());
     let input = UserModelInput::prepare(assembly).unwrap();
     let budget = profile.token_budget();
-    let error = ControlledModel(&profile, Some((&input, &budget)))
+    let error = ControlledModel(&profile, Some((&input, &budget)), Default::default())
         .resolve(
             Arc::new(Mutex::new(TurnUsage::default())),
             ControlledLimits::default(),
@@ -771,4 +774,88 @@ async fn duplicate_controlled_binding_preserves_the_original_lease() {
     let current = manager.lease_bound_session(session_id).await.unwrap();
     assert_eq!(current.instance().backend_id.0, "original");
     assert!(Arc::ptr_eq(&lease.backend(), &current.backend()));
+}
+
+fn credential_profile(provider: &str, base: Option<&str>) -> ControlledModelProfile {
+    serde_json::from_value(serde_json::json!({
+        "provider": provider, "model": "fixture", "api_base": base
+    }))
+    .unwrap()
+}
+
+#[test]
+fn blank_credentials_do_not_match_or_redact_text() {
+    let keys = SessionCredentials::default();
+    for blank in ["", " ", "\t"] {
+        keys.protect(blank);
+        keys.model_key(blank, &credential_profile("ollama", None));
+    }
+    let mut text = "a b\tc".to_owned();
+    assert!(!keys.contains(&serde_json::json!(text)));
+    assert!(!keys.redact(&mut text));
+    assert_eq!(text, "a b\tc");
+}
+
+#[test]
+fn tool_input_redaction_reports_changes_and_visits_every_field() {
+    let keys = SessionCredentials::default();
+    keys.protect("12345");
+    let mut input = serde_json::json!([{"12345": "key=12345"}, 12345]);
+    assert!(keys.redact_input(&mut input).unwrap());
+    assert_eq!(input, serde_json::json!([{"*****": "key=*****"}, "*****"]));
+    assert!(!keys.redact_input(&mut input).unwrap());
+    let mut collision = serde_json::json!({"12345": 1, "*****": 2});
+    assert!(keys.redact_input(&mut collision).is_err());
+}
+
+#[test]
+fn model_placeholders_do_not_mask_code_or_exempt_short_secrets() {
+    let keys = SessionCredentials::default();
+    let mut code = "ollama local host=localhost test cargo test".to_owned();
+    for key in ["test", "local", "ollama"] {
+        keys.model_key(key, &credential_profile("ollama", None));
+    }
+    assert!(!keys.redact(&mut code));
+    keys.model_key("k9!", &credential_profile("ollama", None));
+    keys.protect("test");
+    let mut output = "test k9!".to_owned();
+    assert!(!SessionCredentials::default().redact(&mut output));
+    assert!(keys.redact(&mut output));
+    assert_eq!(output, "**** ***");
+}
+
+#[test]
+fn only_loopback_model_keys_allow_placeholders() {
+    let keys = SessionCredentials::default();
+    let mut text = "Run a local test".to_owned();
+    for base in [
+        "http://127.0.0.1:11434",
+        "http://[::1]",
+        "unix:///run/model.sock",
+    ] {
+        let local = credential_profile("openai", Some(base));
+        keys.model_key("test", &local);
+        keys.model_key("local", &local);
+        assert!(!keys.redact(&mut text));
+    }
+    let remote = credential_profile("ollama", Some("https://localhost.example"));
+    for key in ["test", "local"] {
+        keys.model_key(key, &remote);
+        keys.model_key(key, &credential_profile("ollama", None));
+    }
+    assert!(keys.contains(&Value::String(text.clone())));
+    assert!(keys.redact(&mut text));
+    assert_eq!(text, "Run a ***** ****");
+}
+
+#[test]
+fn credentials_in_json_tool_output_match_raw_and_escaped_text() {
+    let keys = SessionCredentials::default();
+    let secret = "key\"with\\slash\nend";
+    keys.protect(secret);
+    let encoded = serde_json::json!({"key": secret}).to_string();
+    assert!(keys.contains(&Value::String(encoded.clone())));
+    let mut output = format!("{secret} {encoded}");
+    assert!(keys.redact(&mut output));
+    assert!(!keys.contains(&Value::String(output)));
 }

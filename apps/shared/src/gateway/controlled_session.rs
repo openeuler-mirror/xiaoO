@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use agent_contracts::backend::capability::{
     exec::{ExecRequest, ExecResult, OperationExec},
@@ -29,6 +29,7 @@ use llm_client::{
 };
 use operation_backend::ClientBackend;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tool::{
@@ -48,7 +49,9 @@ use super::controlled_delegation::{
 use super::controlled_limits::{ControlledLimits, DelegationConfig, Permission};
 pub use super::controlled_limits::{ControlledModelProfile, ControlledRole};
 use super::controlled_mcp::ControlledMcpSet;
-use super::controlled_state::{decode_plan, encode_plan, PortableContext};
+use super::controlled_state::{
+    decode_plan, encode_plan, PortableBlock, PortableContext, PortableTodo,
+};
 use super::llm_assembly::{build_controlled_llm_provider, LlmAssemblyInput, UserModelInput};
 use super::{
     CoreBackedSessionService, GatewayEntryContext, InMemorySessionStore, ResolvedSessionRuntime,
@@ -57,16 +60,118 @@ use super::{
     SessionRuntimeResolver, SessionService, SessionStore, TurnOutcome,
 };
 
-static CONFIGURED_CREDENTIALS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+#[derive(Clone, Default)]
+pub struct SessionCredentials(Arc<Mutex<HashMap<String, bool>>>);
 
-pub(crate) fn remember_configured_credential(key: String) {
-    CONFIGURED_CREDENTIALS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(key);
+impl SessionCredentials {
+    pub(super) fn protect(&self, value: &str) {
+        if value.trim().is_empty() {
+            return;
+        }
+        let mut keys = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        keys.insert(value.to_owned(), true);
+        // Tool output may itself contain JSON encoded inside a string.
+        let json = serde_json::to_string(value).expect("string serialization");
+        let escaped = &json[1..json.len() - 1];
+        if escaped != value {
+            keys.insert(escaped.to_owned(), true);
+        }
+    }
+
+    fn model_key(&self, key: &str, profile: &ControlledModelProfile) {
+        if matches!(key, "ollama" | "local" | "test") && profile.is_local_endpoint() {
+            // A remote profile or protected header sharing this value takes precedence.
+            let mut keys = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            keys.entry(key.to_owned()).or_insert(false);
+        } else {
+            self.protect(key);
+        }
+    }
+
+    pub fn contains(&self, data: &Value) -> bool {
+        value_contains_credential(data, &self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn redact_plan(&self, entries: &mut [PortableTodo]) -> bool {
+        let mut changed = false;
+        for todo in entries {
+            changed |= self.redact(&mut todo.content);
+            if let Some(id) = &mut todo.id {
+                changed |= self.redact(id);
+            }
+        }
+        changed
+    }
+
+    // Preserve byte offsets so replay can split the sanitized text at the original chunk boundaries.
+    pub fn redact(&self, text: &mut String) -> bool {
+        let known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = (b'*'..=b'~')
+            .find(|b| known.keys().all(|key| !key.as_bytes().contains(b)))
+            .unwrap_or(b'*');
+        let mut masked = None;
+        for (key, strict) in known.iter() {
+            for start in credential_matches(text, key, *strict) {
+                let bytes = masked.get_or_insert_with(|| text.as_bytes().to_vec());
+                bytes[start..start + key.len()].fill(mask);
+            }
+        }
+        let Some(bytes) = masked else { return false };
+        *text = String::from_utf8(bytes).expect("only whole UTF-8 matches are masked");
+        true
+    }
+
+    fn redact_input(&self, input: &mut Value) -> anyhow::Result<bool> {
+        let mut changed = false;
+        match input {
+            Value::String(text) => changed = self.redact(text),
+            Value::Array(items) => {
+                for item in items {
+                    changed |= self.redact_input(item)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (mut key, mut value) in std::mem::take(fields) {
+                    changed |= self.redact(&mut key);
+                    changed |= self.redact_input(&mut value)?;
+                    anyhow::ensure!(
+                        fields.insert(key, value).is_none(),
+                        "duplicate tool input key after redaction"
+                    );
+                }
+            }
+            scalar if self.contains(scalar) => {
+                *scalar = Value::String("*".repeat(scalar.to_string().len()));
+                changed = true;
+            }
+            _ => (),
+        }
+        Ok(changed)
+    }
 }
 
 impl ControlledModelProfile {
+    fn is_local_endpoint(&self) -> bool {
+        let base = self
+            .api_base
+            .as_deref()
+            .or_else(|| llm_client::resolve_provider_profile(&self.provider)?.default_base_url);
+        let Some(url) = base.and_then(|base| reqwest::Url::parse(base.trim()).ok()) else {
+            return false;
+        };
+        match (url.scheme(), url.host_str()) {
+            ("unix", None) => url.path().starts_with('/'),
+            ("http" | "https", Some(host)) => {
+                host == "localhost"
+                    || host == "[::1]"
+                    || host
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }
+            _ => false,
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         match (&self.api_key_env, &self.api_key_file) {
             (Some(name), None) if !name.is_empty() && !name.contains(['=', '\0']) => (),
@@ -116,7 +221,6 @@ impl ControlledModelProfile {
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
         .ok_or_else(|| anyhow::anyhow!("model credential unavailable"))?;
-        remember_configured_credential(key.clone());
         Ok(key)
     }
 
@@ -124,19 +228,13 @@ impl ControlledModelProfile {
         &self,
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
+        credentials: &SessionCredentials,
     ) -> anyhow::Result<ResolvedModel> {
         self.validate_token_budget()?;
         let mut input = self.assembly_input(Default::default());
-        input.api_key = Some(self.read_credential().await?);
-        self.resolve_input(input, usage, limits).await
-    }
-
-    async fn resolve_input(
-        &self,
-        input: LlmAssemblyInput,
-        usage: Arc<Mutex<TurnUsage>>,
-        limits: ControlledLimits,
-    ) -> anyhow::Result<ResolvedModel> {
+        let key = self.read_credential().await?;
+        credentials.model_key(&key, self);
+        input.api_key = Some(key);
         let (provider, _) = build_controlled_llm_provider(input).await?;
         self.validate_provider_limits(&provider)?;
         Ok(self.wrap_provider(&provider, usage, limits, None))
@@ -199,11 +297,12 @@ impl ControlledModelProfile {
 pub struct ControlledModel<'a>(
     pub &'a ControlledModelProfile,
     pub Option<(&'a UserModelInput, &'a TokenBudgetConfig)>,
+    pub SessionCredentials,
 );
 
 impl<'a> From<&'a ControlledModelProfile> for ControlledModel<'a> {
     fn from(profile: &'a ControlledModelProfile) -> Self {
-        Self(profile, None)
+        Self(profile, None, SessionCredentials::default())
     }
 }
 
@@ -215,9 +314,16 @@ impl ControlledModel<'_> {
         Ok(())
     }
 
-    pub async fn remember_credential(self) {
-        if self.1.is_none() {
-            let _ = self.0.read_credential().await;
+    pub async fn remember_credential(&self) {
+        if let Some((input, _)) = self.1 {
+            if let Some(key) = input.0.api_key() {
+                self.2.model_key(key, self.0);
+            }
+            for value in input.0.protected_headers() {
+                self.2.protect(value);
+            }
+        } else if let Ok(key) = self.0.read_credential().await {
+            self.2.model_key(&key, self.0);
         }
     }
 
@@ -226,14 +332,15 @@ impl ControlledModel<'_> {
         usage: Arc<Mutex<TurnUsage>>,
         limits: ControlledLimits,
     ) -> anyhow::Result<ResolvedModel> {
-        let Self(profile, input) = self;
+        let Self(profile, input, ref credentials) = self;
         match input {
             Some((input, budget)) => {
+                self.remember_credential().await;
                 let provider = input.create(profile.model.clone())?;
                 profile.validate_provider_limits(&provider)?;
                 Ok(profile.wrap_provider(&provider, usage, limits, Some(budget)))
             }
-            None => profile.resolve(usage, limits).await,
+            None => profile.resolve(usage, limits, credentials).await,
         }
     }
 }
@@ -526,6 +633,7 @@ impl SessionRuntimeResolver for ControlledResolver {
 }
 
 pub struct ControlledSession {
+    pub credentials: SessionCredentials,
     entry: SessionOpenRequest,
     resolver: Arc<ControlledResolver>,
     service: Arc<CoreBackedSessionService>,
@@ -707,6 +815,7 @@ impl ControlledSession {
         initial.validate()?;
         role.validate()?;
         let usage = Arc::new(Mutex::new(TurnUsage::default()));
+        let credentials = profile.2.clone();
         let model = profile.resolve(usage.clone(), limits).await?;
         model.restore_responses(initial.responses)?;
         let resolver = Arc::new(ControlledResolver {
@@ -754,6 +863,7 @@ impl ControlledSession {
             restore_checkpoint_todos(&session_id, plan);
         }
         Ok(Self {
+            credentials,
             entry,
             resolver,
             service,
@@ -817,7 +927,7 @@ impl ControlledSession {
                 state.prune(&messages);
                 state.snapshot()
             });
-        let context = PortableContext {
+        let mut context = PortableContext {
             messages: messages
                 .into_iter()
                 .map(TryInto::try_into)
@@ -825,18 +935,50 @@ impl ControlledSession {
             plan: encode_plan(boundary.plan)?,
             responses,
         };
+        let secrets = &self.credentials;
+        let mut changed = false;
+        for message in &mut context.messages {
+            if let Some(reasoning) = &mut message.reasoning_content {
+                changed |= secrets.redact(reasoning);
+            }
+            for block in &mut message.blocks {
+                match block {
+                    PortableBlock::Text { text } => {
+                        changed |= secrets.redact(text);
+                    }
+                    PortableBlock::ToolUse {
+                        call_id,
+                        tool_name,
+                        input,
+                    } => {
+                        changed |= secrets.redact(call_id);
+                        changed |= secrets.redact(tool_name);
+                        changed |= secrets.redact_input(input)?;
+                    }
+                    PortableBlock::ToolResult {
+                        call_id,
+                        tool_name,
+                        output,
+                        ..
+                    } => {
+                        changed |= secrets.redact(call_id);
+                        changed |= secrets.redact(tool_name);
+                        changed |= secrets.redact(output);
+                    }
+                }
+            }
+        }
+        changed |= secrets.redact_plan(&mut context.plan);
+        // Signed reasoning must stay with the original, unmodified context.
+        if changed {
+            context.responses = None;
+        } else if let Some(snapshot) = &context.responses {
+            if secrets.contains(&serde_json::to_value(snapshot)?) || context.validate().is_err() {
+                context.responses = None;
+            }
+        }
         context.validate()?;
         Ok(context)
-    }
-
-    pub fn contains_configured_credential(data: &serde_json::Value, text: &[String]) -> bool {
-        let known = CONFIGURED_CREDENTIALS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        value_contains_credential(data, &known)
-            || text
-                .iter()
-                .any(|text| known.iter().any(|secret| text.contains(secret)))
     }
 
     pub fn tool_names(&self) -> Vec<String> {
@@ -875,7 +1017,8 @@ impl ControlledSession {
         self.resolver.role.max_turns
     }
 
-    pub async fn select_model(&self, profile: ControlledModel<'_>) -> anyhow::Result<()> {
+    pub async fn select_model(&self, mut profile: ControlledModel<'_>) -> anyhow::Result<()> {
+        profile.2 = self.credentials.clone();
         let model = profile.resolve(self.usage.clone(), self.limits).await?;
         let boundary = self.boundary().await?;
         if let (Some(state), Some(snapshot)) = (&model.responses, boundary.responses) {
@@ -946,8 +1089,27 @@ impl ControlledSession {
     }
 }
 
-fn value_contains_credential(value: &serde_json::Value, credentials: &HashSet<String>) -> bool {
-    let contains = |text: &str| credentials.iter().any(|secret| text.contains(secret));
+// Only model placeholders may occur in prose. Header and bearer values always match.
+fn credential_matches<'a>(
+    text: &'a str,
+    key: &'a str,
+    strict: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let whole = !strict && text.trim() == key;
+    text.match_indices(key).filter_map(move |(pos, _)| {
+        let prefix = text[..pos].trim_end_matches([' ', '\t', '"', '\'']);
+        let tail = &text[pos + key.len()..];
+        let assigned = prefix.ends_with(['=', ':']) || prefix.ends_with("Bearer");
+        (strict || whole || (assigned && !tail.starts_with(char::is_alphanumeric))).then_some(pos)
+    })
+}
+
+fn value_contains_credential(value: &Value, credentials: &HashMap<String, bool>) -> bool {
+    let contains = |text: &str| {
+        credentials
+            .iter()
+            .any(|(key, strict)| credential_matches(text, key, *strict).next().is_some())
+    };
     match value {
         serde_json::Value::String(text) => contains(text),
         serde_json::Value::Array(values) => values
