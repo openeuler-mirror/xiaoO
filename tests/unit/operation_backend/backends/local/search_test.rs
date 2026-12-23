@@ -84,6 +84,7 @@ fn collect_files_stops_flat_directory_at_budget_and_reports_truncated() {
     collect_files(
         state.as_ref(),
         flat.as_path(),
+        flat.as_path(),
         &mut budget,
         &mut entries,
         &mut truncated,
@@ -123,5 +124,125 @@ fn collect_paths_stops_recursion_at_budget_and_reports_truncated() {
     .unwrap();
 
     assert!(truncated, "recursive walk must stop at the entry budget");
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+#[cfg(unix)]
+#[test]
+fn glob_matches_symlink_by_its_visible_name() {
+    let root = std::env::temp_dir().join(format!(
+        "xiaoo-local-search-glob-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(root.as_path());
+    let logs = root.join("workspace").join("logs");
+    let archive = logs.join("archive");
+    std::fs::create_dir_all(archive.as_path()).unwrap();
+    std::fs::write(archive.join("app.gz").as_path(), b"archive").unwrap();
+    let link = logs.join("current.log");
+    std::os::unix::fs::symlink(archive.join("app.gz").as_path(), link.as_path()).unwrap();
+    let search = search(root.as_path());
+
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.glob(GlobRequest {
+            pattern: "current.log".to_string(),
+            base_dir: Some(BackendPath::from_raw(logs.display().to_string())),
+            limit: None,
+        }))
+        .unwrap();
+
+    assert!(!result.truncated);
+    assert_eq!(
+        result
+            .entries
+            .iter()
+            .map(|path| path.native().to_string())
+            .collect::<Vec<_>>(),
+        vec![link.display().to_string()],
+        "glob must report the symlink entry under its visible name"
+    );
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+#[cfg(unix)]
+#[test]
+fn grep_reports_and_filters_symlink_by_its_visible_name() {
+    let root = std::env::temp_dir().join(format!(
+        "xiaoo-local-search-grep-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(root.as_path());
+    let logs = root.join("workspace").join("logs");
+    let archive = logs.join("archive");
+    std::fs::create_dir_all(archive.as_path()).unwrap();
+    std::fs::write(archive.join("app.gz").as_path(), b"needle").unwrap();
+    let link = logs.join("current.log");
+    std::os::unix::fs::symlink(archive.join("app.gz").as_path(), link.as_path()).unwrap();
+    let search = search(root.as_path());
+
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.grep(GrepRequest {
+            base_dir: BackendPath::from_raw(logs.display().to_string()),
+            query: "needle".to_string(),
+            mode: GrepMode::FilesWithMatches,
+            include: Some("*.log".to_string()),
+            head_limit: None,
+        }))
+        .unwrap();
+
+    assert!(!result.truncated);
+    assert_eq!(result.entries, vec![link.display().to_string()]);
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_skips_unresolvable_entries_instead_of_aborting() {
+    let root = std::env::temp_dir().join(format!(
+        "xiaoo-local-search-loop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(root.as_path());
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("tmp")).unwrap();
+    let file = workspace.join("ok.txt");
+    std::fs::write(file.as_path(), b"needle").unwrap();
+    std::os::unix::fs::symlink("loop", workspace.join("loop").as_path()).unwrap();
+    let search = search(root.as_path());
+
+    let glob = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.glob(GlobRequest {
+            pattern: "*.txt".to_string(),
+            base_dir: Some(BackendPath::from_raw(workspace.display().to_string())),
+            limit: None,
+        }))
+        .unwrap();
+    assert_eq!(
+        glob.entries
+            .iter()
+            .map(|path| path.native().to_string())
+            .collect::<Vec<_>>(),
+        vec![file.display().to_string()],
+        "a symlink loop entry must be skipped, not abort the walk"
+    );
+
+    let grep = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.grep(GrepRequest {
+            base_dir: BackendPath::from_raw(workspace.display().to_string()),
+            query: "needle".to_string(),
+            mode: GrepMode::FilesWithMatches,
+            include: Some("*.txt".to_string()),
+            head_limit: None,
+        }))
+        .unwrap();
+    assert_eq!(grep.entries, vec![file.display().to_string()]);
     let _ = std::fs::remove_dir_all(root.as_path());
 }

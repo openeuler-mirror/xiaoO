@@ -211,6 +211,7 @@ fn granted_write_path_allows_read_write_and_atomic_temp() {
     let root = std::env::temp_dir().join(format!("xiaoo-local-policy-rw-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(root.as_path());
     std::fs::create_dir_all(root.as_path()).unwrap();
+    let root = root.canonicalize().unwrap();
     let file = root.join("runtime.txt");
     std::fs::write(file.as_path(), b"runtime").unwrap();
     let policy = policy();
@@ -667,7 +668,13 @@ fn grant_does_not_follow_a_symlink_swapped_after_denial() {
 
     std::fs::remove_dir_all(docs.as_path()).unwrap();
     std::os::unix::fs::symlink(outside.as_path(), docs.as_path()).unwrap();
-    policy.grant(request).unwrap();
+    assert!(
+        matches!(
+            policy.grant(request),
+            Err(OperationError::InvalidPath { .. })
+        ),
+        "a grant must reject a path that was replaced after the denial"
+    );
 
     let target = outside.join("secret.txt");
     assert!(
@@ -677,4 +684,79 @@ fn grant_does_not_follow_a_symlink_swapped_after_denial() {
     assert!(policy
         .check_read(docs.join("secret.txt").as_path(), "file_read")
         .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn grant_rejects_noncanonical_denial_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let real = root.join("real");
+    std::fs::create_dir_all(real.as_path()).unwrap();
+    let file = real.join("secret.txt");
+    std::fs::write(file.as_path(), b"secret").unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(real.as_path(), link.as_path()).unwrap();
+    let policy = policy();
+
+    let read_request = grant_request(
+        SandboxPermissionCapability::Read,
+        link.join("secret.txt").to_string_lossy().as_ref(),
+        SandboxPermissionScope::Once,
+    );
+    assert!(
+        matches!(
+            policy.grant(read_request),
+            Err(OperationError::InvalidPath { .. })
+        ),
+        "a grant must not store a lexical path that check_* can never match"
+    );
+
+    let write_request = grant_request(
+        SandboxPermissionCapability::Write,
+        link.join("new.txt").to_string_lossy().as_ref(),
+        SandboxPermissionScope::Once,
+    );
+    assert!(matches!(
+        policy.grant(write_request),
+        Err(OperationError::InvalidPath { .. })
+    ));
+    assert!(policy.check_read(file.as_path(), "file_read").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_args_drop_grants_after_approved_path_is_swapped() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let docs = workspace.join("docs");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(docs.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_bubblewrap",
+        vec![workspace.clone()],
+        vec![workspace.clone()],
+        false,
+    );
+    let id = policy
+        .grant(grant_request(
+            SandboxPermissionCapability::Read,
+            docs.to_string_lossy().as_ref(),
+            SandboxPermissionScope::Once,
+        ))
+        .unwrap();
+    let before = policy.bubblewrap_args(workspace.as_path()).unwrap();
+    assert!(before.iter().any(|arg| arg.contains("docs")));
+
+    std::fs::remove_dir_all(docs.as_path()).unwrap();
+    std::os::unix::fs::symlink(outside.as_path(), docs.as_path()).unwrap();
+    let after = policy.bubblewrap_args(workspace.as_path()).unwrap();
+    assert!(
+        !after.iter().any(|arg| arg.contains("docs")),
+        "sandbox args must not mount a grant whose path became a symlink: {after:?}"
+    );
+
+    policy.revoke(id).unwrap();
 }

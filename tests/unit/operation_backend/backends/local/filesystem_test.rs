@@ -80,6 +80,27 @@ fn write_outside_writable_root_is_denied() {
 }
 
 #[cfg(unix)]
+#[test]
+fn stat_keeps_symlink_entry_semantics() {
+    let root = test_root();
+    let workspace = root.join("workspace");
+    let target = workspace.join("target.txt");
+    std::fs::write(target.as_path(), b"target").unwrap();
+    let link = workspace.join("link.txt");
+    std::os::unix::fs::symlink(target.as_path(), link.as_path()).unwrap();
+    let fs = filesystem(root.as_path());
+
+    let stat = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.stat(&BackendPath::from_raw(link.display().to_string())))
+        .unwrap();
+
+    assert_eq!(stat.kind, Some(agent_contracts::backend::PathKind::Symlink));
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+#[cfg(unix)]
 fn spawn_concurrent_exec_loop(
     backend: &Arc<dyn agent_contracts::backend::OperationBackend>,
 ) -> (

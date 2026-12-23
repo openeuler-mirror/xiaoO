@@ -397,25 +397,47 @@ impl LocalBackendPolicy {
             });
         }
 
-        // Denial paths are already normalized by the check that emitted them.
-        // Resolving them again here would let a path swapped for a symlink
-        // while the operator was deciding redirect the grant to a path they
-        // never approved. Only apply lexical normalization; symlinks that
-        // appear later must fail the subsequent check instead of widening the
-        // grant.
+        // The grant is pinned to the path the operator was shown, but it must
+        // still be canonical: check_* compares canonical request paths against
+        // `grant.path`, so a lexical path containing a symlinked ancestor would
+        // produce a grant that can never match. Reject non-canonical denial
+        // paths explicitly instead of storing a silently useless grant; a path
+        // swapped for a symlink after the denial also fails this check.
         let path = match request.denial.capability {
-            SandboxPermissionCapability::Read | SandboxPermissionCapability::ExecCwd => {
-                normalize_absolute_host_path(Path::new(request.denial.path.as_str()))?
-            }
             SandboxPermissionCapability::ExecRuntime => PathBuf::new(),
-            SandboxPermissionCapability::Write => {
-                let path = normalize_absolute_host_path(Path::new(request.denial.path.as_str()))?;
-                if is_filesystem_root(path.as_path()) {
+            SandboxPermissionCapability::Read | SandboxPermissionCapability::ExecCwd => {
+                let requested = Path::new(request.denial.path.as_str());
+                let lexical = normalize_absolute_host_path(requested)?;
+                if normalize_for_write(lexical.as_path())? != lexical {
                     return Err(OperationError::InvalidPath {
-                        message: format!("refusing to grant filesystem root: {}", path.display()),
+                        message: format!(
+                            "refusing to grant non-canonical denial path: {}",
+                            lexical.display()
+                        ),
                     });
                 }
-                write_grant_root(path.as_path())
+                lexical
+            }
+            SandboxPermissionCapability::Write => {
+                let requested = Path::new(request.denial.path.as_str());
+                let lexical = normalize_absolute_host_path(requested)?;
+                if normalize_for_write(lexical.as_path())? != lexical {
+                    return Err(OperationError::InvalidPath {
+                        message: format!(
+                            "refusing to grant non-canonical denial path: {}",
+                            lexical.display()
+                        ),
+                    });
+                }
+                if is_filesystem_root(lexical.as_path()) {
+                    return Err(OperationError::InvalidPath {
+                        message: format!(
+                            "refusing to grant filesystem root: {}",
+                            lexical.display()
+                        ),
+                    });
+                }
+                write_grant_root(lexical.as_path())
             }
         };
         let mut store = self.lock_grants()?;
@@ -450,7 +472,14 @@ impl LocalBackendPolicy {
     fn active_grants(&self) -> Vec<SandboxPermissionGrant> {
         self.grants
             .lock()
-            .map(|store| store.grants.clone())
+            .map(|store| {
+                store
+                    .grants
+                    .iter()
+                    .filter(|grant| grant_path_still_pinned(grant))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -478,6 +507,35 @@ impl SandboxPermissionGrant {
             (SandboxPermissionCapability::Write, SandboxPermissionCapability::Read) => true,
             (SandboxPermissionCapability::ExecCwd, SandboxPermissionCapability::Read) => true,
             (granted, requested) => granted == requested,
+        }
+    }
+}
+
+/// Keep a grant only while its path still resolves to the location approved at
+/// grant time. Sandbox profiles and mount arguments consume the grant path
+/// directly, so a path replaced by a symlink after approval would otherwise let
+/// the sandbox mount a directory the operator never approved.
+fn grant_path_still_pinned(grant: &SandboxPermissionGrant) -> bool {
+    if grant.capability == SandboxPermissionCapability::ExecRuntime {
+        return true;
+    }
+    match normalize_for_write(grant.path.as_path()) {
+        Ok(current) if current == grant.path => true,
+        Ok(current) => {
+            tracing::warn!(
+                path = %grant.path.display(),
+                resolved = %current.display(),
+                "discarding sandbox grant whose path no longer resolves to the approved location"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %grant.path.display(),
+                %error,
+                "discarding sandbox grant whose path cannot be resolved"
+            );
+            false
         }
     }
 }
@@ -792,7 +850,10 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
     match std::fs::canonicalize(normalized.as_path()) {
         Ok(canonical) => normalize_absolute_host_path(canonical.as_path()),
-        Err(_) => Ok(normalized),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(normalized),
+        Err(error) => Err(OperationError::InvalidPath {
+            message: format!("cannot resolve path {}: {error}", normalized.display()),
+        }),
     }
 }
 
