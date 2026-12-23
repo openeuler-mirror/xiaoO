@@ -725,8 +725,10 @@ fn grant_rejects_noncanonical_denial_paths() {
 }
 
 #[cfg(unix)]
-#[test]
-fn sandbox_args_drop_grants_after_approved_path_is_swapped() {
+fn grant_then_swap_view(
+    isolation_name: &str,
+    render: impl Fn(&LocalBackendPolicy, &Path) -> String,
+) -> (String, String, String) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let workspace = root.join("workspace");
@@ -735,28 +737,56 @@ fn sandbox_args_drop_grants_after_approved_path_is_swapped() {
     std::fs::create_dir_all(docs.as_path()).unwrap();
     std::fs::create_dir_all(outside.as_path()).unwrap();
     let policy = LocalBackendPolicy::test_isolated(
-        "linux_bubblewrap",
+        isolation_name,
         vec![workspace.clone()],
         vec![workspace.clone()],
         false,
     );
-    let id = policy
+    policy
         .grant(grant_request(
             SandboxPermissionCapability::Read,
             docs.to_string_lossy().as_ref(),
             SandboxPermissionScope::Once,
         ))
         .unwrap();
-    let before = policy.bubblewrap_args(workspace.as_path()).unwrap();
-    assert!(before.iter().any(|arg| arg.contains("docs")));
+    let before = render(&policy, workspace.as_path());
 
     std::fs::remove_dir_all(docs.as_path()).unwrap();
     std::os::unix::fs::symlink(outside.as_path(), docs.as_path()).unwrap();
-    let after = policy.bubblewrap_args(workspace.as_path()).unwrap();
-    assert!(
-        !after.iter().any(|arg| arg.contains("docs")),
-        "sandbox args must not mount a grant whose path became a symlink: {after:?}"
-    );
+    let after = render(&policy, workspace.as_path());
+    (before, after, docs.display().to_string())
+}
 
-    policy.revoke(id).unwrap();
+#[cfg(unix)]
+#[test]
+fn sandbox_outputs_drop_grants_after_approved_path_is_swapped() {
+    for (label, (before, after, docs)) in [
+        (
+            "bubblewrap",
+            grant_then_swap_view("linux_bubblewrap", |policy, cwd| {
+                policy.bubblewrap_args(cwd).unwrap().join("\n")
+            }),
+        ),
+        (
+            "dynsandbox",
+            grant_then_swap_view("linux_dynsandbox", |policy, cwd| {
+                policy.linux_dynsandbox_args(cwd, None).unwrap().join("\n")
+            }),
+        ),
+        (
+            "seatbelt",
+            grant_then_swap_view("macos_seatbelt", |policy, _| {
+                policy.seatbelt_profile().unwrap().to_profile_text()
+            }),
+        ),
+    ] {
+        assert!(
+            before.contains(&docs),
+            "{label} should include the grant before the swap: {before}"
+        );
+        assert!(
+            !after.contains(&docs),
+            "{label} must drop the grant after the swap: {after}"
+        );
+    }
 }
