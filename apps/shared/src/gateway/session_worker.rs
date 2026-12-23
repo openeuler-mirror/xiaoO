@@ -31,9 +31,6 @@ pub(crate) struct SessionWorkerInput {
     pub loop_event_sink_override: Option<Arc<dyn LoopEventSink>>,
     pub interaction_handle_override: Option<Arc<dyn InteractionHandle>>,
     pub channel_file_sender_override: Option<Arc<dyn ChannelFileSender>>,
-    pub loop_state: Option<LoopStateSnapshot>,
-    pub memory_snapshot: Option<MemorySnapshot>,
-    pub tool_manifest: Option<Vec<ToolSpecSnapshot>>,
     pub cancellation_token: Option<CancellationToken>,
     pub command_context: Option<agent_types::chat::CommandContext>,
 }
@@ -42,14 +39,14 @@ pub(crate) struct SessionWorkerResult {
     pub loop_result: RuntimeOutput,
     pub loop_state: LoopStateSnapshot,
     pub memory_snapshot: MemorySnapshot,
-    pub tool_manifest: Vec<ToolSpecSnapshot>,
+    pub tool_manifest: Arc<[ToolSpecSnapshot]>,
 }
 
 pub(crate) struct SessionWorker;
 
 impl SessionWorker {
     pub async fn run(
-        input: SessionWorkerInput,
+        mut input: SessionWorkerInput,
     ) -> Result<SessionWorkerResult, SessionServiceError> {
         let is_root_lane = input.agent_id == input.session.runtime.agent_id;
         let mut resolved = input.resolved_runtime;
@@ -77,20 +74,30 @@ impl SessionWorker {
             );
         }
 
-        // Create LoopState first to get shared message storage.
-        // Derive the LoopState session_id from the session's actual id so the
-        // chat hooks (*.Chat.command.before / message.received /
-        // system.transform) report the same id as the TUI's session_id and the
-        // *.Session.lifecycle.state / *.Tool.*.pre hook payloads. A prior
-        // loop_state snapshot (subsequent turns) keeps carrying its id; the
-        // first turn falls back to the session's real id. Both UUID-shaped and
-        // non-UUID ids (e.g. `cont-...` created by session hooks, or channel
-        // sessions like `ops-feishu:conv-1`) are preserved as-is.
-        let loop_session_id = input
-            .loop_state
-            .as_ref()
-            .map(|snapshot| snapshot.session_id.clone())
-            .unwrap_or_else(|| input.session.session_id.clone());
+        // All lane inputs come from one consistent session snapshot. Move
+        // them out before constructing the runtime instead of cloning the
+        // session and reading each field again under separate locks.
+        let session_id = input.session.session_id.clone();
+        let (previous, memory, manifest) = if is_root_lane {
+            (
+                input.session.loop_state.take(),
+                input.session.memory_snapshot.take(),
+                input.session.runtime.tool_manifest.take(),
+            )
+        } else {
+            let lane = input
+                .session
+                .agents
+                .get_mut(&input.agent_id.0)
+                .ok_or_else(|| SessionServiceError::CoreRun {
+                    message: format!("missing lane state for agent '{}'", input.agent_id),
+                })?;
+            (
+                lane.loop_state.take(),
+                lane.memory_snapshot.take(),
+                lane.tool_manifest.take(),
+            )
+        };
         let cancel = input.cancellation_token.clone().unwrap_or_default();
         // Root lanes with an external cancel token wrap their interaction
         // handle so a parked `ask` (e.g. the bash tool blocked on a
@@ -110,11 +117,9 @@ impl SessionWorker {
                 ));
             }
         }
-        let mut loop_state = input
-            .loop_state
-            .clone()
+        let mut loop_state = previous
             .map(|snapshot| RuntimeState::from_snapshot(snapshot, cancel.clone()))
-            .unwrap_or_else(|| RuntimeState::new_with_cancel(loop_session_id, cancel));
+            .unwrap_or_else(|| RuntimeState::new_with_cancel(session_id.clone(), cancel));
 
         // Share message storage with runtime_view
         let messages = loop_state.messages_arc();
@@ -122,19 +127,20 @@ impl SessionWorker {
             &resolved,
             &input.session,
             messages,
-            input.tool_manifest.clone(),
+            manifest,
             input.operation_backend.clone(),
             input.cancellation_token.clone(),
             input.controlled,
         )
         .await?;
+        drop(input.session);
         let tool_manifest = assembly.tool_manifest.clone();
 
-        let mut memory_manager = match input.memory_snapshot.clone() {
+        let memory_manager = match memory {
             Some(snapshot) => MemoryManager::from_snapshot(snapshot),
             None => {
                 let memory_session_id = if is_root_lane {
-                    input.session.session_id.clone()
+                    session_id.clone()
                 } else {
                     input.agent_id.0.clone()
                 };
@@ -174,23 +180,26 @@ impl SessionWorker {
 
         let loop_result = assembly.runtime.run(&mut loop_state, loop_input).await;
         let shutdown_result = assembly.shutdown().await;
+        // Success, suspension and failure all publish exactly the same history
+        // in the loop and memory snapshots. Drop the mutable loop before returning.
+        let snapshot = loop_state.into_snapshot();
+        let memory_snapshot =
+            memory_manager.into_synced_snapshot(Arc::clone(&snapshot.messages), current_time_ms());
 
         let loop_result = match loop_result {
             Ok(loop_result) => loop_result,
             Err(error) => {
                 tracing::warn!(
-                    session_id = %input.session.session_id,
+                    session_id = %session_id,
                     agent_id = %input.agent_id,
                     error = %error,
-                    messages_count = loop_state.messages.read().len(),
+                    messages_count = snapshot.messages.len(),
                     "agent loop failed, preserving partial state for recovery"
                 );
 
-                memory_manager.sync_from_loop_state(&loop_state.messages.read(), current_time_ms());
-
                 if let Err(shutdown_error) = shutdown_result {
                     tracing::warn!(
-                        session_id = %input.session.session_id,
+                        session_id = %session_id,
                         agent_id = %input.agent_id,
                         shutdown_error = %shutdown_error,
                         "runtime shutdown failed after loop error"
@@ -199,8 +208,8 @@ impl SessionWorker {
 
                 return Err(SessionServiceError::CoreRunWithState {
                     message: error.to_string(),
-                    partial_loop_state: Box::new(loop_state.to_snapshot()),
-                    partial_memory_snapshot: Box::new(memory_manager.snapshot().clone()),
+                    partial_loop_state: Box::new(snapshot),
+                    partial_memory_snapshot: Box::new(memory_snapshot),
                     tool_manifest,
                 });
             }
@@ -208,10 +217,10 @@ impl SessionWorker {
 
         if let Err(error) = shutdown_result {
             tracing::warn!(
-                session_id = %input.session.session_id,
+                session_id = %session_id,
                 agent_id = %input.agent_id,
                 shutdown_error = %error,
-                messages_count = loop_state.messages.read().len(),
+                messages_count = snapshot.messages.len(),
                 "runtime shutdown failed after successful loop, preserving state for recovery"
             );
             // The agent loop already completed successfully, so the loop state
@@ -219,21 +228,18 @@ impl SessionWorker {
             // `CoreRunWithState` (instead of the stateless `RuntimeShutdown`)
             // so `run_root_turn`'s error handler persists it — otherwise the
             // next turn loses all context.
-            memory_manager.sync_from_loop_state(&loop_state.messages.read(), current_time_ms());
             return Err(SessionServiceError::CoreRunWithState {
                 message: format!("runtime shutdown failed: {error}"),
-                partial_loop_state: Box::new(loop_state.to_snapshot()),
-                partial_memory_snapshot: Box::new(memory_manager.snapshot().clone()),
+                partial_loop_state: Box::new(snapshot),
+                partial_memory_snapshot: Box::new(memory_snapshot),
                 tool_manifest,
             });
         }
 
-        memory_manager.sync_from_loop_state(&loop_state.messages.read(), current_time_ms());
-
         Ok(SessionWorkerResult {
             loop_result,
-            loop_state: loop_state.to_snapshot(),
-            memory_snapshot: memory_manager.snapshot().clone(),
+            loop_state: snapshot,
+            memory_snapshot,
             tool_manifest,
         })
     }

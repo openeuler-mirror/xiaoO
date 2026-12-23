@@ -1393,11 +1393,12 @@ impl CoreBackedSessionService {
         let lifecycle_workspace = session_workspace_for_hook(&seed_session.runtime.workspace_root);
         let lifecycle_chain_depth = request.chain_depth;
 
-        let prior_memory_context = seed_session
-            .loop_state
-            .as_ref()
-            .map(|loop_state| loop_state.messages.clone())
-            .unwrap_or_default();
+        let prior_memory_context = match (&self.memory_automation, &seed_session.loop_state) {
+            (Some(automation), Some(state)) => {
+                recent_memory_context_messages(&state.messages, automation.context_messages())
+            }
+            _ => Vec::new(),
+        };
         let handle = self.get_or_create_session_handle(seed_session).await;
 
         let mut turn_result = handle
@@ -1462,10 +1463,7 @@ impl CoreBackedSessionService {
                 timestamp_ms: current_time_ms(),
                 user_text: original_request.text.clone(),
                 assistant_text: turn.visible_reply.clone(),
-                recent_messages: recent_memory_context_messages(
-                    &prior_memory_context,
-                    automation.context_messages(),
-                ),
+                recent_messages: prior_memory_context,
                 retries: 0,
                 next_attempt_ms: 0,
                 failed: false,

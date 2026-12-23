@@ -1,5 +1,6 @@
 use agent_types::ChatMessage;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{ensure_valid_session_id, MemoryResult};
 
@@ -9,7 +10,7 @@ use crate::{ensure_valid_session_id, MemoryResult};
 pub struct MemorySnapshot {
     pub session_id: String,
     pub updated_at: u64,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Arc<Vec<ChatMessage>>,
 }
 
 impl MemorySnapshot {
@@ -24,12 +25,12 @@ impl MemorySnapshot {
         Ok(Self {
             session_id,
             updated_at,
-            messages,
+            messages: Arc::new(messages),
         })
     }
 
     pub fn sync_messages(&mut self, messages: &[ChatMessage], updated_at: u64) {
-        self.messages = messages.to_vec();
+        self.messages = Arc::new(messages.to_vec());
         self.updated_at = updated_at;
     }
 }

@@ -58,7 +58,7 @@ pub enum SessionServiceError {
         /// crate (`result_large_err`).
         partial_loop_state: Box<LoopStateSnapshot>,
         partial_memory_snapshot: Box<MemorySnapshot>,
-        tool_manifest: Vec<ToolSpecSnapshot>,
+        tool_manifest: Arc<[ToolSpecSnapshot]>,
     },
     #[error("memory handling failed: {message}")]
     Memory { message: String },

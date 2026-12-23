@@ -858,7 +858,7 @@ impl ControlledSession {
         };
         let plan = decode_plan(initial.plan)?;
         let mut loop_state = RuntimeState::new(session_id.clone()).to_snapshot();
-        loop_state.messages = initial.messages.into_iter().map(Into::into).collect();
+        loop_state.messages = Arc::new(initial.messages.into_iter().map(Into::into).collect());
 
         let hooks = no_hooks();
         let chain_depth = hooks.max_prompt_chain_depth;
@@ -931,7 +931,7 @@ impl ControlledSession {
         let boundary = self.boundary().await?;
         let messages = boundary
             .loop_state
-            .map(|state| state.messages)
+            .map(|state| Arc::unwrap_or_clone(state.messages))
             .unwrap_or_default();
         let responses = self
             .resolver

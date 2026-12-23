@@ -838,7 +838,10 @@ impl App {
                     .as_ref()
                     .map(xiaoo_api::runtime::checkpoint::RestoreTruncation::from)
                     .unwrap_or_default();
-                let loop_messages = record.loop_state.map(|ls| ls.messages).unwrap_or_default();
+                let loop_messages = record
+                    .loop_state
+                    .map(|ls| std::sync::Arc::unwrap_or_clone(ls.messages))
+                    .unwrap_or_default();
                 let mut display_messages =
                     crate::chat::messages_from_chat_messages(loop_messages.clone());
                 self.state.session_messages = loop_messages;

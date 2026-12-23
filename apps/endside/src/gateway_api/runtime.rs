@@ -304,8 +304,8 @@ impl GatewayRuntime {
             .as_ref()
             .and_then(|record| record.loop_state.as_ref())
         {
-            if !loop_state.messages.is_empty() && state.session_messages != loop_state.messages {
-                state.session_messages = loop_state.messages.clone();
+            if !loop_state.messages.is_empty() && state.session_messages != *loop_state.messages {
+                state.session_messages = loop_state.messages.as_ref().clone();
             }
         }
         record

@@ -23,6 +23,18 @@ impl MemoryManager {
         &self.snapshot
     }
 
+    /// Publish the same immutable history as the loop snapshot without
+    /// cloning the payloads of every message in the session.
+    pub fn into_synced_snapshot(
+        mut self,
+        messages: std::sync::Arc<Vec<ChatMessage>>,
+        updated_at: u64,
+    ) -> MemorySnapshot {
+        self.snapshot.messages = messages;
+        self.snapshot.updated_at = updated_at;
+        self.snapshot
+    }
+
     pub fn sync_from_loop_state(
         &mut self,
         messages: &[ChatMessage],

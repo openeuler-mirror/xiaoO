@@ -68,7 +68,9 @@ fn anchor_renders(messages: &[ChatMessage], timestamp_ms: u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoopStateSnapshot {
     pub session_id: String,
-    pub messages: Vec<ChatMessage>,
+    /// Immutable history shared by session records, checkpoints and working
+    /// memory. A resumed loop owns its mutable copy, isolated from readers.
+    pub messages: Arc<Vec<ChatMessage>>,
     pub turn_count: u32,
     /// Cumulative successful LLM requests in the current agent task.
     pub token_usage: TokenUsage,
@@ -120,9 +122,25 @@ impl LoopState {
     }
 
     pub fn to_snapshot(&self) -> LoopStateSnapshot {
+        self.snapshot_with_messages(self.messages.read().clone())
+    }
+
+    /// Reuse the finished loop's allocation unless a runtime view still
+    /// owns the live history. Such views must keep their original contents.
+    pub fn into_snapshot(mut self) -> LoopStateSnapshot {
+        match Arc::get_mut(&mut self.messages) {
+            Some(storage) => {
+                let messages = std::mem::take(storage.get_mut());
+                self.snapshot_with_messages(messages)
+            }
+            None => self.to_snapshot(),
+        }
+    }
+
+    fn snapshot_with_messages(&self, messages: Vec<ChatMessage>) -> LoopStateSnapshot {
         LoopStateSnapshot {
             session_id: self.session_id.clone(),
-            messages: self.messages.read().clone(),
+            messages: Arc::new(messages),
             turn_count: self.turn_count,
             token_usage: self.token_usage.clone(),
             last_token_usage: self.last_token_usage.clone(),
@@ -140,7 +158,7 @@ impl LoopState {
     pub fn from_snapshot(snapshot: LoopStateSnapshot, cancel: CancellationToken) -> Self {
         Self {
             session_id: snapshot.session_id,
-            messages: Arc::new(RwLock::new(snapshot.messages)),
+            messages: Arc::new(RwLock::new(Arc::unwrap_or_clone(snapshot.messages))),
             turn_count: snapshot.turn_count,
             token_usage: snapshot.token_usage,
             last_token_usage: snapshot.last_token_usage,
