@@ -18,36 +18,84 @@ pub fn substitute_arguments(
     };
 
     let positional: Vec<&str> = split_args(args_str);
-    let mut result = prompt.to_string();
+    // Match longer names first so `$arg` is preferred over `$a`. Replacement
+    // is a single pass over the template: values are copied verbatim and must
+    // never be rescanned as placeholders.
+    let mut named: Vec<(usize, &str, &str)> = arg_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(index, name)| {
+            (
+                index,
+                name.as_str(),
+                positional.get(index).copied().unwrap_or(""),
+            )
+        })
+        .collect();
+    named.sort_by(|left, right| right.1.len().cmp(&left.1.len()));
+
+    let mut result = String::with_capacity(prompt.len());
     let mut any_replaced = false;
-
-    // Named arguments: $arg_name
-    for (i, name) in arg_names.iter().enumerate() {
-        let placeholder = format!("${}", name);
-        if result.contains(&placeholder) {
-            let value = positional.get(i).unwrap_or(&"");
-            result = result.replace(&placeholder, value);
-            any_replaced = true;
+    let mut index = 0;
+    while index < prompt.len() {
+        if !prompt[index..].starts_with('$') {
+            let ch = prompt[index..]
+                .chars()
+                .next()
+                .expect("index is on a char boundary");
+            result.push(ch);
+            index += ch.len_utf8();
+            continue;
         }
-    }
 
-    // Positional: $0, $1, ...
-    for (i, value) in positional.iter().enumerate() {
-        let placeholder = format!("${}", i);
-        if result.contains(&placeholder) {
-            result = result.replace(&placeholder, value);
+        let after = &prompt[index + 1..];
+        let matched = named.iter().find_map(|&(_, name, value)| {
+            (after.starts_with(name) && has_placeholder_boundary(after, name.len()))
+                .then_some((name, value))
+        });
+        if let Some((name, value)) = matched {
+            result.push_str(value);
             any_replaced = true;
+            index += 1 + name.len();
+            continue;
         }
-    }
 
-    // Full arguments: $ARGUMENTS / ${ARGUMENTS}
-    if result.contains("$ARGUMENTS") {
-        result = result.replace("$ARGUMENTS", args_str);
-        any_replaced = true;
-    }
-    if result.contains("${ARGUMENTS}") {
-        result = result.replace("${ARGUMENTS}", args_str);
-        any_replaced = true;
+        let digit_len = after
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digit_len > 0 {
+            if let Some(value) = after[..digit_len]
+                .parse::<usize>()
+                .ok()
+                .and_then(|position| positional.get(position))
+            {
+                result.push_str(value);
+                any_replaced = true;
+                index += 1 + digit_len;
+                continue;
+            }
+            result.push('$');
+            index += 1;
+            continue;
+        }
+
+        if after.starts_with("{ARGUMENTS}") {
+            result.push_str(args_str);
+            any_replaced = true;
+            index += 1 + "{ARGUMENTS}".len();
+            continue;
+        }
+        if after.starts_with("ARGUMENTS") && has_placeholder_boundary(after, "ARGUMENTS".len()) {
+            result.push_str(args_str);
+            any_replaced = true;
+            index += 1 + "ARGUMENTS".len();
+            continue;
+        }
+
+        result.push('$');
+        index += 1;
     }
 
     // Fallback: append if no placeholders were found
@@ -57,6 +105,13 @@ pub fn substitute_arguments(
     }
 
     result
+}
+
+fn has_placeholder_boundary(after_dollar: &str, name_len: usize) -> bool {
+    after_dollar[name_len..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
 }
 
 /// Simple argument splitting: respects double-quoted strings.
