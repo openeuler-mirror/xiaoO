@@ -91,6 +91,7 @@ async fn producer_panic_drains_updates_and_preserves_the_confirmed_write() {
         connection.recv().await.unwrap(),
         acp::SessionId::new("test-session"),
         &Default::default(),
+        Default::default(),
     ));
     let (sender, receiver) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();

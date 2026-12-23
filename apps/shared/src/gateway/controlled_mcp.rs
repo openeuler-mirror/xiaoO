@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio::{task::JoinSet, time::timeout};
 use tool::McpToolSource;
 
-use super::controlled_session::{remember_configured_credential, ControlledSession};
+use super::controlled_session::SessionCredentials;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(8);
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
@@ -89,6 +89,7 @@ struct RegisteredMcpTool {
 
 #[derive(Default)]
 pub struct ControlledMcpSet {
+    pub(super) credentials: SessionCredentials,
     clients: Vec<Arc<McpClient>>,
     tools: BTreeMap<String, RegisteredMcpTool>,
 }
@@ -97,6 +98,7 @@ impl ControlledMcpSet {
     pub async fn connect(
         profiles: &BTreeMap<String, ControlledMcpProfile>,
         names: &BTreeSet<String>,
+        credentials: SessionCredentials,
         retry_count: u32,
     ) -> anyhow::Result<Self> {
         let configs = names
@@ -105,10 +107,13 @@ impl ControlledMcpSet {
                 let profile = profiles
                     .get(name)
                     .ok_or_else(|| anyhow::anyhow!("MCP profile unavailable"))?;
-                Ok((server_config(name, profile)?, &profile.tools))
+                Ok((server_config(name, profile, &credentials)?, &profile.tools))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut connected = Self::default();
+        let mut connected = Self {
+            credentials,
+            ..Self::default()
+        };
         for (config, approved_tools) in configs {
             if let Err(error) = connected
                 .register(config, approved_tools, retry_count)
@@ -146,12 +151,12 @@ impl ControlledMcpSet {
             "approved MCP tools are missing or duplicated"
         );
         anyhow::ensure!(
-            !tools
-                .iter()
-                .any(|tool| ControlledSession::contains_configured_credential(
-                    &tool.input_schema,
-                    std::slice::from_ref(&tool.description),
-                )),
+            !tools.iter().any(|tool| {
+                self.credentials.contains(&tool.input_schema)
+                    || self
+                        .credentials
+                        .contains(&serde_json::json!(tool.description))
+            }),
             "MCP tool specification contained a configured credential"
         );
         let source = McpToolSource::new(vec![McpServerWithTools {
@@ -204,7 +209,11 @@ impl ControlledMcpSet {
     }
 }
 
-fn server_config(name: &str, profile: &ControlledMcpProfile) -> anyhow::Result<McpServerConfig> {
+fn server_config(
+    name: &str,
+    profile: &ControlledMcpProfile,
+    credentials: &SessionCredentials,
+) -> anyhow::Result<McpServerConfig> {
     let url =
         canonical_url(&profile.url).ok_or_else(|| anyhow::anyhow!("invalid MCP profile URL"))?;
     if let Some(name) = &profile.bearer_token_env {
@@ -212,7 +221,7 @@ fn server_config(name: &str, profile: &ControlledMcpProfile) -> anyhow::Result<M
             .ok()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP authorization unavailable"))?;
-        remember_configured_credential(key);
+        credentials.protect(&key);
     }
     Ok(McpServerConfig {
         name: name.to_owned(),

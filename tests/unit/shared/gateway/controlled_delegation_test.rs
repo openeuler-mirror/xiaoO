@@ -73,7 +73,7 @@ async fn cancelled_mcp_start_finishes_announced_tool() {
     let executor = ControlledExecutor {
         inner: Arc::new(UncalledMcpTool),
         client: client.clone(),
-        external: true,
+        external: Some(Default::default()),
         admission: None,
     };
     let call = FinalToolCall {

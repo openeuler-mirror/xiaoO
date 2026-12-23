@@ -5,7 +5,7 @@ use xiaoo_shared::gateway::{
         parse_tool_input, validate_question_input, AnswerItem, AskUserQuestionInput,
         AskUserQuestionOutput, ConfirmAnswer, QuestionItem,
     },
-    controlled_session::ControlledSession,
+    controlled_session::SessionCredentials,
 };
 
 const ANSWER_CHARS: u32 = 4096;
@@ -13,13 +13,14 @@ const ANSWER_CHARS: u32 = 4096;
 const FORM_OUTPUT_BYTES: usize = 32 * 1024;
 
 pub(crate) struct QuestionForm {
+    credentials: SessionCredentials,
     questions: Vec<QuestionItem>,
     pub schema: acp::ElicitationSchema,
 }
 
 impl QuestionForm {
-    pub fn from_tool(input: &Value) -> Option<Self> {
-        if ControlledSession::contains_configured_credential(input, &[]) {
+    pub fn from_tool(input: &Value, credentials: &SessionCredentials) -> Option<Self> {
+        if credentials.contains(input) {
             return None;
         }
         let input = parse_tool_input::<AskUserQuestionInput>(input).ok()?;
@@ -56,6 +57,7 @@ impl QuestionForm {
         Some(Self {
             schema,
             questions: input.questions,
+            credentials: credentials.clone(),
         })
     }
 
@@ -104,7 +106,7 @@ impl QuestionForm {
             answers.push(answer);
         }
         let output = serde_json::to_value(AskUserQuestionOutput { answers }).ok()?;
-        if ControlledSession::contains_configured_credential(&output, &[]) {
+        if self.credentials.contains(&output) {
             return None;
         }
         let encoded = output.to_string();

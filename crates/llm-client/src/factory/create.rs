@@ -100,22 +100,26 @@ impl PreparedProvider {
     }
 
     pub fn credentials(&self) -> impl Iterator<Item = &str> {
+        self.api_key().into_iter().chain(self.protected_headers())
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.config.api_key.as_deref()
+    }
+
+    pub fn protected_headers(&self) -> impl Iterator<Item = &str> {
         let protected_headers = self
             .headers
             .iter()
             .filter(|(name, _)| name.as_str() != "x-engine-task-type")
             .filter_map(|(_, value)| std::str::from_utf8(value.as_bytes()).ok());
-        self.config
-            .api_key
-            .as_deref()
-            .into_iter()
-            .chain(protected_headers.flat_map(|value| {
-                let trimmed = value.trim_matches([' ', '\t']);
-                [Some(value), Some(trimmed), trimmed.strip_prefix("Bearer ")]
-                    .into_iter()
-                    .flatten()
-                    .filter(|value| !value.is_empty())
-            }))
+        protected_headers.flat_map(|value| {
+            let trimmed = value.trim_matches([' ', '\t']);
+            [Some(value), Some(trimmed), trimmed.strip_prefix("Bearer ")]
+                .into_iter()
+                .flatten()
+                .filter(|value| !value.is_empty())
+        })
     }
 
     pub fn create(&self, model: String) -> Result<LlmProviderWrapper, LlmError> {

@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::{io, path::PathBuf};
 
 use agent_client_protocol::schema::v1 as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xiaoo_shared::gateway::controlled_limits::ControlledLimits;
+use xiaoo_shared::gateway::controlled_session::SessionCredentials;
 use xiaoo_shared::gateway::controlled_state::{
     PortableContext, PortableMessage, PortableTodo, PortableTodoStatus, ResponsesContinuation,
 };
@@ -48,11 +49,20 @@ pub struct Conversation {
 #[derive(Debug)]
 pub enum EncodeError {
     IncompleteHistory,
+    Credential,
     Serialization,
     SizeLimit,
 }
 
 impl Conversation {
+    // History is handled separately because a credential may span several chunks.
+    pub fn context_contains_credential(raw: &Value, credentials: &SessionCredentials) -> bool {
+        ["messages", "plan", "responses"]
+            .into_iter()
+            .filter_map(|field| raw.get(field))
+            .any(|value| credentials.contains(value))
+    }
+
     pub fn decode(raw: &Value) -> anyhow::Result<Self> {
         check_size(raw)?;
         let state = Self::deserialize(raw)?;
@@ -72,6 +82,7 @@ impl Conversation {
         profile: &str,
         context: PortableContext,
         history: &History,
+        credentials: &SessionCredentials,
     ) -> Result<Value, EncodeError> {
         history
             .ensure_complete()
@@ -96,9 +107,17 @@ impl Conversation {
         } else {
             0
         };
-        raw["history"] = history
-            .json_from(first)
-            .map_err(|_| EncodeError::Serialization)?;
+        if Self::context_contains_credential(&raw, credentials) {
+            return Err(EncodeError::Credential);
+        }
+        let mut history = history.clone();
+        history.redact(credentials)?;
+        if first > 0 {
+            // Mask matches spanning the cut, then apply the same boundaries import will see.
+            history.events.drain(..first);
+            history.redact(credentials)?;
+        }
+        raw["history"] = history.as_json().map_err(|_| EncodeError::Serialization)?;
         check_size(&raw).map_err(|_| EncodeError::SizeLimit)?;
         Ok(raw)
     }
@@ -404,47 +423,66 @@ impl History {
         (self.events.len(), 0)
     }
 
-    fn json_from(&self, first: usize) -> serde_json::Result<Value> {
+    fn as_json(&self) -> serde_json::Result<Value> {
         serde_json::to_value(
             self.events
                 .iter()
-                .skip(first)
                 .map(|entry| &entry.event)
                 .collect::<Vec<_>>(),
         )
     }
 
-    pub fn as_json(&self) -> anyhow::Result<Value> {
-        Ok(self.json_from(0)?)
+    pub fn contains_credential(&self, credentials: &SessionCredentials) -> bool {
+        self.clone().redact(credentials).unwrap_or(true)
     }
 
-    pub fn logical_messages(&self) -> Vec<String> {
+    pub fn redact(&mut self, credentials: &SessionCredentials) -> Result<bool, EncodeError> {
+        let mut changed = false;
+        let mut active = HashSet::new();
         // Adjacent user chunks have no message boundary in replay.
         // Assistant text and reasoning append independently between user runs and tool calls.
-        self.events
-            .iter()
-            .map(|entry| &entry.event)
-            .collect::<Vec<_>>()
-            .chunk_by(|left, right| {
-                let left_is_user = matches!(left, HistoryEvent::User { .. });
-                let right_is_user = matches!(right, HistoryEvent::User { .. });
-                left_is_user == right_is_user && !matches!(right, HistoryEvent::ToolCall { .. })
-            })
-            .flat_map(|events| {
-                let mut text = String::new();
-                let mut thought = String::new();
-                for event in events {
-                    match event {
-                        HistoryEvent::User { text: delta }
-                        | HistoryEvent::Assistant { text: delta } => text.push_str(delta),
-                        HistoryEvent::Thought { text: delta } => thought.push_str(delta),
-                        _ => (),
+        for events in self.events.make_contiguous().chunk_by_mut(|left, right| {
+            matches!(left.event, HistoryEvent::User { .. })
+                == matches!(right.event, HistoryEvent::User { .. })
+                && !matches!(right.event, HistoryEvent::ToolCall { .. })
+        }) {
+            let mut text = Vec::new();
+            let mut thought = Vec::new();
+            for entry in events {
+                match &mut entry.event {
+                    HistoryEvent::User { text: delta }
+                    | HistoryEvent::Assistant { text: delta } => text.push(delta),
+                    HistoryEvent::Thought { text: delta } => thought.push(delta),
+                    HistoryEvent::ToolCall { id, title, .. } => {
+                        changed |= credentials.redact(id);
+                        changed |= credentials.redact(title);
+                        if !active.insert(id.clone()) {
+                            return Err(EncodeError::Credential);
+                        }
+                    }
+                    HistoryEvent::ToolStatus { id, status } => {
+                        changed |= credentials.redact(id);
+                        if !matches!(status, ToolStatus::InProgress) {
+                            active.remove(id);
+                        }
+                    }
+                    HistoryEvent::Plan { entries } => changed |= credentials.redact_plan(entries),
+                }
+            }
+            for chunks in [text, thought] {
+                let mut joined = chunks.iter().map(|s| s.as_str()).collect::<String>();
+                if credentials.redact(&mut joined) {
+                    changed = true;
+                    let mut rest = joined.as_str();
+                    for chunk in chunks {
+                        let (part, tail) = rest.split_at(chunk.len());
+                        chunk.replace_range(.., part);
+                        rest = tail;
                     }
                 }
-                [text, thought]
-            })
-            .filter(|text| !text.is_empty())
-            .collect()
+            }
+        }
+        Ok(changed)
     }
 
     pub fn updates(&self) -> impl Iterator<Item = acp::SessionUpdate> + '_ {

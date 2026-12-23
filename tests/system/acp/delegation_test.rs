@@ -337,7 +337,9 @@ async fn policy_only_config_delegates_tools_with_the_user_model() {
                 json!({"terminalId":"client-terminal"})
             }
             Some("terminal/wait_for_exit") => json!({"exitCode":0}),
-            Some("terminal/output") => json!({"output":"delegated-marker","truncated":false}),
+            Some("terminal/output") => {
+                json!({"output":"delegated-marker isolated-test-token","truncated":false})
+            }
             Some("terminal/release") => json!({}),
             method => panic!("unexpected callback {method:?}"),
         };
@@ -348,7 +350,8 @@ async fn policy_only_config_delegates_tools_with_the_user_model() {
     assert_eq!(state["result"]["state"]["modelProfile"], "default");
     assert!(state["result"]["state"]["messages"]
         .to_string()
-        .contains("delegated-marker"));
+        .contains("delegated-marker *******************"));
+    assert!(!state.to_string().contains("isolated-test-token"));
     fixture.close().await;
     model.await.unwrap();
 }
@@ -1000,6 +1003,45 @@ async fn failed_search_turn_preserves_the_export_boundary() {
 }
 
 #[tokio::test]
+async fn placeholder_profile_and_chunked_prose_round_trip() {
+    let mut fixture = Fixture::with_config(json!({}), |home| {
+        let mut config = "default_model = 'ollama'\n[delegation]\npermission = 'ask'\n".to_owned();
+        for name in ["ollama", "test", "local"] {
+            let key = home.join(name);
+            fs::write(&key, name).unwrap();
+            config.push_str(&format!(
+                "[models.{name}]\nprovider = 'openai'\nmodel = 'scripted'\napi_base = 'http://127.0.0.1:1/v1'\napi_key_file = {key:?}\n"
+            ));
+        }
+        config
+    })
+    .await;
+    let mut state = portable_export(&mut fixture, 4).await["result"]["state"].clone();
+    assert_eq!(state["modelProfile"], "ollama");
+    state["history"] = json!([
+        {"type":"assistant", "text":"Run cargo"},
+        {"type":"assistant", "text":" test"},
+        {"type":"thought", "text":"host=local"},
+        {"type":"thought", "text":"host"}
+    ]);
+    let imported = fixture
+        .agent
+        .request(
+            5,
+            "_org.openeuler.xiaoo/session/import",
+            json!({"cwd":fixture.host, "state":state, "mcpServers":[]}),
+        )
+        .await;
+    fixture.session = imported["result"]["sessionId"].clone();
+    assert!(fixture.session.is_string(), "{imported}");
+    assert_eq!(
+        portable_export(&mut fixture, 6).await["result"]["state"],
+        state
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn portable_state_restores_tool_history_in_independent_processes() {
     const FIRST_FRAGMENT: &str = "A reply long enough to stream separately. separate-";
     let (endpoint, original_model) = scripted_model(
@@ -1065,7 +1107,7 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
     );
     let model = tokio::spawn(async move {
         let mut histories = Vec::new();
-        for user in ["branch-a-only", "branch-b-only", "Check replay."] {
+        for user in ["branch-a-only", "branch-b-only", "Check replay.", "next"] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
             let mut messages = request["messages"].as_array().unwrap().clone();
@@ -1249,18 +1291,18 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
             .collect::<Vec<_>>(),
         [FIRST_FRAGMENT, "fixture-credential"]
     );
-    let replay = first
-        .agent
-        .request(
-            16,
-            "session/load",
-            json!({"sessionId": first.session, "cwd": cwd, "mcpServers": []}),
-        )
-        .await;
+    let replay = state_updates(
+        &mut first.agent,
+        16,
+        "session/load",
+        json!({"sessionId": first.session, "cwd": cwd, "mcpServers": []}),
+    )
+    .await;
     assert_eq!(
-        replay["error"]["message"], "history contains a configured credential",
-        "{replay}"
+        replay.last().unwrap()["content"]["text"],
+        "*".repeat("fixture-credential".len())
     );
+    assert!(!json!(replay).to_string().contains("separate-"));
     for (id, history) in [
         (
             17,
@@ -1278,6 +1320,10 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
                 {"type":"user", "text":"fixture-credential"}
             ]),
         ),
+        (
+            21,
+            json!([{"type":"plan","entries":[{"content":"isolated-test-token","status":"pending"}]}]),
+        ),
     ] {
         let mut history_only = saved.clone();
         history_only["history"] = history;
@@ -1294,11 +1340,25 @@ async fn portable_state_restores_tool_history_in_independent_processes() {
             "{imported}"
         );
     }
-    let rejected = portable_export(&mut first, 11).await;
-    assert_eq!(
-        rejected["error"]["message"],
-        "conversation contains a configured credential"
-    );
+    let redacted = portable_export(&mut first, 11).await["result"]["state"].clone();
+    assert!(!redacted.to_string().contains("fixture-credential"));
+    let restored = first
+        .agent
+        .request(
+            19,
+            "_org.openeuler.xiaoo/session/import",
+            json!({"state": redacted, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    let session = &restored["result"]["sessionId"];
+    assert!(session.is_string(), "{restored}");
+    state_updates(
+        &mut first.agent,
+        20,
+        "session/prompt",
+        json!({"sessionId":session,"prompt":[{"type":"text","text":"next"}]}),
+    )
+    .await;
     first.close().await;
     second.close().await;
 
@@ -1336,7 +1396,9 @@ async fn responses_restores_stateless_tool_continuation() {
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let (pending, started) = oneshot::channel();
     let model = tokio::spawn(async move {
-        for phase in 0..4 {
+        let sensitive = (0..2).map(|phase| (phase, "isolated-test-token"));
+        let normal = (0..4).map(|phase| (phase, "fixture-encrypted-reasoning"));
+        for (phase, encrypted) in sensitive.chain(normal) {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (path, request) = read_request_with_path(&mut socket).await;
             assert_eq!(path, "/v1/responses");
@@ -1346,7 +1408,7 @@ async fn responses_restores_stateless_tool_continuation() {
             if phase > 0 {
                 assert!(
                     input.windows(3).any(|group| {
-                        group[0]["encrypted_content"] == "fixture-encrypted-reasoning"
+                        group[0]["encrypted_content"] == encrypted
                             && group[1]["type"] == "function_call"
                             && group[1]["call_id"] == "fixture-call"
                             && group[2]["type"] == "function_call_output"
@@ -1362,12 +1424,17 @@ async fn responses_restores_stateless_tool_continuation() {
             }
             let output = if phase == 0 {
                 json!([
-                    {"type":"reasoning", "id":"rs_fixture", "encrypted_content":"fixture-encrypted-reasoning", "summary":[]},
+                    {"type":"reasoning", "id":"rs_fixture", "encrypted_content":encrypted, "summary":[]},
                     {"type":"function_call", "call_id":"fixture-call", "name":"todo_write",
                         "arguments":"{\"todos\":[{\"content\":\"finish\",\"status\":\"completed\"}]}"}
                 ])
             } else {
-                json!([{"type":"message","content":[{"type":"output_text","text":"done"}]}])
+                let text = if phase == 2 {
+                    format!("done {NUMERIC_TEST_BEARER}")
+                } else {
+                    "done".to_owned()
+                };
+                json!([{"type":"message","content":[{"type":"output_text","text":text}]}])
             };
             let usage = if phase == 0 {
                 json!({"input_tokens":10,"output_tokens":5,"total_tokens":15})
@@ -1382,12 +1449,23 @@ async fn responses_restores_stateless_tool_continuation() {
     });
     let configure = |config: String| {
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             config.replace("provider = \"openai\"", "provider = \"openai-responses\""),
             profile("chat", "scripted", &endpoint, "ACP_TEST_KEY"),
+            profile("numeric", "scripted", &endpoint, "ACP_TEST_NUMERIC_KEY"),
             profile("unavailable", "scripted", &endpoint, "ACP_MISSING_KEY"),
         )
     };
+    let mut sensitive = Fixture::configured(&endpoint, "ask", json!({}), configure).await;
+    sensitive.prompt(4).await;
+    let reply = finish_fixture_prompt(&mut sensitive, 4).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let clean = portable_export(&mut sensitive, 5).await["result"]["state"].clone();
+    assert_eq!(clean["version"], 1);
+    assert!(clean.get("responses").is_none());
+    assert!(clean["messages"].to_string().contains("fixture-call"));
+    sensitive.close().await;
+
     let mut original = Fixture::configured(&endpoint, "ask", json!({}), configure).await;
     original.prompt(4).await;
     let boundary = finish_fixture_prompt(&mut original, 4).await;
@@ -1491,6 +1569,13 @@ async fn responses_restores_stateless_tool_continuation() {
     assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
     assert_eq!(reply["result"]["_meta"][USAGE]["status"], "unavailable");
     let stable = portable_export(&mut restored, 13).await;
+    let redacted = &stable["result"]["state"];
+    assert_eq!(redacted["version"], 1, "{stable}");
+    assert!(redacted.get("responses").is_none());
+    let key = NUMERIC_TEST_BEARER.to_string();
+    let masked = format!("done {}", "*".repeat(key.len()));
+    assert!(redacted["messages"].to_string().contains(&masked));
+    assert!(!redacted.to_string().contains(&key));
     restored.prompt(14).await;
     tokio::time::timeout(DEADLINE, started)
         .await

@@ -144,7 +144,7 @@ pub(crate) async fn build_controlled_llm_provider(
     assemble_provider(input, true).await
 }
 
-pub struct UserModelInput(PreparedProvider);
+pub struct UserModelInput(pub(super) PreparedProvider);
 
 impl UserModelInput {
     pub(super) fn prepare(input: LlmAssemblyInput) -> Result<Self, String> {
@@ -157,9 +157,6 @@ impl UserModelInput {
             LlmError::ConfigError(reason) => reason,
             _ => "invalid user model request headers".into(),
         })?;
-        for credential in prepared.credentials() {
-            super::controlled_session::remember_configured_credential(credential.to_owned());
-        }
         Ok(Self(prepared))
     }
 
