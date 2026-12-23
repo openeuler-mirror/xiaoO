@@ -189,7 +189,7 @@ pub fn is_endpoint_path_error(error: &LlmError) -> bool {
             // candidates failed" summary — see `is_http_unauthorized_error` and
             // `OpenAiFamilyProvider::complete`.
             is_http_unauthorized_error(error)
-                || matches!(http_status_code(msg), Some(404) | Some(405))
+                || matches!(http_status_code(msg), Some(404) | Some(405) | Some(418))
                 || msg.contains("Not Found")
                 || msg.contains("endpoint not found")
                 || msg.contains("route not found")
