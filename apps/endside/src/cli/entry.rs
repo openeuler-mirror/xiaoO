@@ -26,6 +26,7 @@ use xiaoo_shared::gateway::{
     HostedSessionRuntimeConfig, HostedSessionRuntimeResolver, InMemorySessionStore,
     LlmRuntimeConfig, McpMemoryAutomation, ReaperPolicy, SessionRuntimeBindings,
     SessionRuntimeDescriptor, SessionRuntimeResolver, SessionStore, TurnMemoryAutomation,
+    TurnOutcome,
 };
 
 use xiaoo_api::chat::AgentId;
@@ -690,25 +691,28 @@ async fn run_once(
     let duration_ms = turn_started.elapsed().as_millis() as u64;
     close_memory_automation(memory_automation_for_shutdown).await;
 
-    match turn_result {
-        Ok(result) => {
-            if format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json_response(
-                        &result,
-                        &session_id,
-                        &config.model,
-                        duration_ms
-                    ))
-                    .unwrap()
-                );
-                let _ = std::io::stdout().flush();
-            } else if !result.raw_reply.is_empty() {
-                println!("{}", result.raw_reply);
-            }
+    let is_json = format == OutputFormat::Json;
+    let result = turn_result.unwrap_or_else(|abort| exit_abort(abort, is_json));
+    let stop_reason = (result.outcome == TurnOutcome::BudgetExhausted).then_some("max_tokens");
+    if is_json {
+        let mut response = json_response(&result, &session_id, &config.model, duration_ms);
+        if let Some(reason) = stop_reason {
+            response["data"]["outcome"] = result.outcome.as_tag().into();
+            response["data"]["stop_reason"] = reason.into();
         }
-        Err(abort) => exit_abort(abort, format == OutputFormat::Json),
+        println!("{response}");
+    } else if !result.raw_reply.is_empty() {
+        println!("{}", result.raw_reply);
+    }
+    let _ = std::io::stdout().flush();
+    if let Some(reason) = stop_reason {
+        if !is_json {
+            eprintln!(
+                "[error] {}: reply truncated ({reason})",
+                result.outcome.as_tag()
+            );
+        }
+        exit_failed_run();
     }
 }
 
@@ -780,6 +784,11 @@ fn json_response(
     })
 }
 
+fn exit_failed_run() -> ! {
+    reap_process_groups_within(PROCESS_GROUP_REAP_BUDGET);
+    std::process::exit(1)
+}
+
 /// Report the abort, reap CLI-owned process groups (`process::exit` and a
 /// signal death both skip `Drop`), then terminate: exit 1, or die by the
 /// interrupt's own signal so a parent shell sees a signal death.
@@ -789,10 +798,9 @@ pub(super) fn exit_abort(abort: RunAbort, is_json: bool) -> ! {
     } else {
         eprintln!("[error] {}", abort.message());
     }
-    reap_process_groups_within(PROCESS_GROUP_REAP_BUDGET);
     match abort.interrupt_kind() {
-        Some(kind) => kind.die_by_signal(),
-        None => std::process::exit(1),
+        Some(kind) => crate::signal_watch::exit_after_reap(kind),
+        None => exit_failed_run(),
     }
 }
 

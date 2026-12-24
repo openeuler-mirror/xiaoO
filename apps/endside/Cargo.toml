@@ -63,3 +63,7 @@ xiaoo-shared = { path = "../shared", features = ["test-support"] }
 [[test]]
 name = "acp_stdio"
 path = "../../tests/system/acp/stdio_test.rs"
+
+[[test]]
+name = "cli_run"
+path = "../../tests/system/cli/run_test.rs"
