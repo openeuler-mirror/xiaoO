@@ -5,6 +5,8 @@ use xiaoo_api::runtime::PendingUserMessageSource;
 
 #[derive(Clone, Default)]
 pub struct SessionRuntimeBindings {
+    /// Overrides for pipelines built after the provider is bound to turn cancellation.
+    pub compact: Option<compact::CompactOverrides>,
     pub checkpoint_driver: Option<Arc<xiaoo_api::runtime::checkpoint::CheckpointDriver>>,
     pub loop_event_sink: Option<Arc<dyn LoopEventSink>>,
     pub tool_event_sink: Option<Arc<dyn ToolEventSink>>,

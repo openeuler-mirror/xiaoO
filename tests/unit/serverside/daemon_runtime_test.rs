@@ -1,8 +1,8 @@
 use super::{
-    build_system_prompt, build_token_budget, force_e2b_remote_roots, resolve_agent_role,
-    resolve_allowed_tool_names, resolve_local_workspace, resolve_profile_agent_role,
-    resolve_profile_allowed_tool_names, validate_existing_e2b_binding, ConfiguredRuntimeResolver,
-    RuntimeCapabilityProfile, MCP_CHATBOT_TOOLS,
+    build_system_prompt, force_e2b_remote_roots, resolve_agent_role, resolve_allowed_tool_names,
+    resolve_local_workspace, resolve_profile_agent_role, resolve_profile_allowed_tool_names,
+    validate_existing_e2b_binding, ConfiguredRuntimeResolver, RuntimeCapabilityProfile,
+    MCP_CHATBOT_TOOLS,
 };
 use crate::daemon_config::{AgentRoleConfig, DaemonConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,19 +37,17 @@ fn build_input(entry: GatewayEntryContext) -> SessionRuntimeBuildInput {
     }
 }
 
-#[test]
-fn token_budget_caps_output_to_preserve_prompt_budget() {
-    let budget = build_token_budget(128_000, 150_000);
-    assert_eq!(budget.total_budget, 128_000);
-    assert_eq!(budget.reserved_for_system, 2_048);
-}
-
-#[test]
-fn token_budget_with_explicit_window() {
-    let budget = build_token_budget(65536, 8192);
-    assert_eq!(budget.total_budget, 65536);
-    assert_eq!(budget.reserved_for_output, 8192);
-    assert_eq!(budget.reserved_for_system, 2048);
+#[tokio::test]
+async fn explicit_output_must_leave_room_for_system_and_input() {
+    let root = tempdir().unwrap();
+    for (limit, valid) in [(8192, true), (63_488, false), (150_000, false)] {
+        let model = cases::VALID
+            .replace("49152", "65536")
+            .replace("3072", &limit.to_string());
+        let config = write_model_config(&root, &model).unwrap();
+        let result = ConfiguredRuntimeResolver::from_config(&config).await;
+        assert_eq!(result.is_ok(), valid);
+    }
 }
 
 #[test]
@@ -685,4 +683,26 @@ workspace = "{}"
     let request = build_input(GatewayEntryContext::default());
     let runtime = resolver.resolve_llm_runtime(&request, None).await.unwrap();
     assert_eq!(runtime.token_budget.reserved_for_output, 2048);
+}
+
+#[tokio::test]
+async fn daemon_uses_the_shared_large_window_budget() {
+    let root = tempdir().unwrap();
+    let config = write_model_config(&root, cases::LARGE_WINDOW).unwrap();
+    let resolver = ConfiguredRuntimeResolver::from_config(&config)
+        .await
+        .unwrap();
+    let request = build_input(GatewayEntryContext::default());
+    let runtime = resolver.resolve_llm_runtime(&request, None).await.unwrap();
+    let model = resolver.effective_llm_config(&request, None).unwrap();
+    let budget = model
+        .budget(runtime.token_budget.total_budget, config.config_path())
+        .await
+        .unwrap();
+    assert_eq!(budget.max_tokens, 104_857);
+    cases::assert_turn_budget(&runtime.token_budget, 1_048_576, budget.max_tokens);
+    assert!(runtime.feature_flags.kvcache_enabled && runtime.feature_flags.kvcache_debug_enabled);
+    let compact = resolver.compact.unwrap();
+    assert_eq!(compact.auto_compact_ratio, Some(0.6));
+    assert_eq!(compact.summary_llm_max_tokens, Some(8192));
 }

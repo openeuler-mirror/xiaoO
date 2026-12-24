@@ -27,7 +27,10 @@ use llm_client::{
 };
 use llm_client::{LlmError, ResolveError, ResolvedConfig};
 use serde::Serialize;
-use xiaoo_api::chat::AgentId;
+use xiaoo_api::chat::{
+    system_reserve, validate_max_tokens_against_window, AgentId, TokenBudgetConfig,
+    MAX_REASONABLE_OUTPUT_RATIO,
+};
 use xiaoo_api::llm::{
     resolve_config, resolve_model_context_length, ModelContextResolution, ResolveInput,
 };
@@ -46,6 +49,80 @@ pub struct LlmAssemblyInput {
     /// probing + static capabilities.
     pub context_window_override: Option<u32>,
     pub agent_id: Option<AgentId>,
+}
+
+/// History planning reserves the full generation limit sent on an agent turn.
+#[derive(Debug)]
+pub struct ModelBudget {
+    pub max_tokens: u32,
+    pub token_budget: TokenBudgetConfig,
+}
+
+/// Resolve a user model after window detection and entry-specific overrides.
+/// Fully specified file budgets do not require a network lookup.
+pub async fn resolve_model_budget(
+    input: &LlmAssemblyInput,
+    window: usize,
+    configured: Option<u32>,
+    path: &std::path::Path,
+) -> Result<ModelBudget, String> {
+    let maximum = if input.context_window_override.is_some() && configured.is_some() {
+        None
+    } else {
+        let key = resolve_api_key(input).map_err(|error| error.to_string())?;
+        let resolved = resolve_provider_config(input, key).map_err(|error| error.to_string())?;
+        llm_client::models::model_output_limit(&resolved, &input.model).await
+    };
+    model_budget(window, configured, maximum, &input.model, path)
+}
+
+fn model_budget(
+    window: usize,
+    configured: Option<u32>,
+    maximum: Option<u64>,
+    model: &str,
+    path: &std::path::Path,
+) -> Result<ModelBudget, String> {
+    const FALLBACK_OUTPUT_DIVISOR: usize = 10;
+    let window = window.min(u32::MAX as usize);
+    let reserved_for_system = system_reserve(window);
+    let available = window.saturating_sub(reserved_for_system).saturating_sub(1);
+    let maximum = maximum.filter(|limit| *limit > 0);
+    if let (Some(limit), Some(maximum)) = (configured, maximum) {
+        if u64::from(limit) > maximum {
+            return Err(format!(
+                "max_tokens {limit} exceeds the model output limit of {maximum}"
+            ));
+        }
+    }
+    let fallback = (window / FALLBACK_OUTPUT_DIVISOR).max(1);
+    let inferred = maximum
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n <= available)
+        .unwrap_or(fallback)
+        .min(available)
+        .max(1);
+    let max_tokens = configured.unwrap_or(inferred as u32);
+    validate_max_tokens_against_window(
+        max_tokens as usize,
+        window,
+        reserved_for_system,
+        model,
+        path,
+        "[llm]",
+    )?;
+    if f64::from(max_tokens) > window as f64 * MAX_REASONABLE_OUTPUT_RATIO {
+        tracing::warn!(%model, max_tokens, window, "reply limit may restrict input space");
+    }
+    Ok(ModelBudget {
+        max_tokens,
+        token_budget: TokenBudgetConfig {
+            total_budget: window,
+            reserved_for_output: max_tokens as usize,
+            reserved_for_system,
+            hard_limit_ratio: 1.0,
+        },
+    })
 }
 
 /// Errors from the LLM provider assembly chain.
@@ -372,6 +449,12 @@ pub mod config {
     pub struct UserRateLimit {
         pub settings: RateLimitSection,
         pub table: toml::Value,
+    }
+
+    impl Serialize for UserRateLimit {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.table.serialize(serializer)
+        }
     }
 
     impl TryFrom<toml::Value> for UserRateLimit {

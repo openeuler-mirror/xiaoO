@@ -7,16 +7,17 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use xiaoo_api::chat::TokenBudgetConfig;
 use xiaoo_shared::gateway::controlled_limits::{
     ControlledLimits, ControlledModelProfile, ControlledRole, DelegationConfig,
 };
 use xiaoo_shared::gateway::controlled_mcp::ControlledMcpProfile;
-use xiaoo_shared::gateway::controlled_session::{ControlledModel, SessionCredentials};
-use xiaoo_shared::gateway::llm_assembly::UserModelInput;
+use xiaoo_shared::gateway::controlled_session::{
+    ControlledModel, SessionCredentials, UserModelSettings,
+};
+use xiaoo_shared::gateway::llm_assembly::{ModelBudget, UserModelInput};
 
 use crate::build_identity;
-use crate::gateway_api::runtime_request::{resolve_model_token_budget, DEFAULT_REPLY_TOKENS};
+use crate::gateway_api::runtime_request::resolve_model_token_budget;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,7 +27,7 @@ struct Config {
     delegation: DelegationConfig,
     models: BTreeMap<String, ControlledModelProfile>,
     #[serde(skip)]
-    user_model: Option<(UserModelInput, TokenBudgetConfig)>,
+    user_model: Option<(UserModelInput, UserModelSettings)>,
     #[serde(skip)]
     model_error: Option<String>,
     roles: BTreeMap<String, ControlledRole>,
@@ -89,13 +90,13 @@ impl Config {
             profile,
             self.user_model
                 .as_ref()
-                .map(|(input, budget)| (input, budget)),
+                .map(|(input, settings)| (input, settings)),
             credentials.clone(),
         )
     }
 }
 
-async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBudgetConfig), String>
+async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, UserModelSettings), String>
 {
     let path = crate::parse_config_path_from(std::iter::empty::<OsString>())
         .map_err(|_| "user model config not found")?
@@ -105,7 +106,7 @@ async fn user_model() -> Result<(ControlledModelProfile, UserModelInput, TokenBu
 
 pub(crate) async fn user_model_from_path(
     path: &std::path::Path,
-) -> Result<(ControlledModelProfile, UserModelInput, TokenBudgetConfig), String> {
+) -> Result<(ControlledModelProfile, UserModelInput, UserModelSettings), String> {
     let (config, _) = crate::config::Config::load_from_with_content(path).map_err(|error| {
         let io_error = error.downcast_ref::<std::io::Error>();
         if io_error.is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
@@ -117,6 +118,10 @@ pub(crate) async fn user_model_from_path(
     let llm = &config.llm;
     xiaoo_shared::gateway::llm_assembly::config::require_model(&llm.provider, &llm.model)
         .map_err(|_| "user model is not configured")?;
+    let compact = xiaoo_api::llm::CompactOverrides::from(&config.compact);
+    compact
+        .validate()
+        .map_err(|error| format!("invalid [compact] section: {error}"))?;
     let profile = ControlledModelProfile {
         provider: llm.provider.clone(),
         model: llm.model.clone(),
@@ -124,20 +129,31 @@ pub(crate) async fn user_model_from_path(
         api_key_env: llm.api_key_env.clone(),
         api_key_file: None,
         context_window: None,
-        max_tokens: Some(llm.max_tokens.unwrap_or(DEFAULT_REPLY_TOKENS)),
+        max_tokens: llm.max_tokens,
         reserved_for_output: None,
         default_reasoning: llm.reasoning_effort,
         reasoning_efforts: Some(vec![llm.reasoning_effort]),
     };
     crate::config::init_llm_secrets(path).map_err(|_| "cannot load user model credentials")?;
     let input = profile.user_input(llm.request_headers.clone())?;
-    let budget = resolve_model_token_budget(&config, path).await?;
+    let ModelBudget {
+        max_tokens,
+        token_budget: budget,
+    } = resolve_model_token_budget(&config, path).await?;
     let profile = ControlledModelProfile {
+        max_tokens: Some(max_tokens),
         context_window: u32::try_from(budget.total_budget).ok(),
         reserved_for_output: u32::try_from(budget.reserved_for_output).ok(),
         ..profile
     };
-    Ok((profile, input, budget))
+    llm.apply_rate_limit();
+    let settings = UserModelSettings {
+        token_budget: budget,
+        compact,
+        kvcache_enabled: llm.kvcache_enabled.unwrap_or_default(),
+        kvcache_debug_enabled: llm.kvcache_debug_enabled.unwrap_or_default(),
+    };
+    Ok((profile, input, settings))
 }
 
 pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -163,10 +179,10 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
 async fn start(mut config: Config) -> Result<()> {
     if config.models.is_empty() {
         match user_model().await {
-            Ok((model, input, budget)) => {
+            Ok((model, input, settings)) => {
                 config.default_model = "default".into();
                 config.models.insert(config.default_model.clone(), model);
-                config.user_model = Some((input, budget));
+                config.user_model = Some((input, settings));
             }
             Err(reason) => config.model_error = Some(reason),
         }

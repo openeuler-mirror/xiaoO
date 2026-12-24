@@ -1,13 +1,11 @@
-use super::{
-    build_llm_provider, resolve_effective_context_window, validate_model_output_limit, CliConfig,
-};
+use super::{build_llm_provider, resolve_cli_budget, resolve_effective_context_window, CliConfig};
 use serde_json::Value;
 use std::sync::Arc;
 use xiaoo_api::llm::LlmProviderWrapper;
 use xiaoo_shared::skills_support::SkillsConfig;
 use xiaoo_shared::testing::stub_llm_provider;
 
-fn test_config() -> CliConfig {
+pub(super) fn test_config() -> CliConfig {
     CliConfig {
         skills_config: SkillsConfig::default(),
         kvcache_debug_enabled: false,
@@ -21,6 +19,7 @@ fn test_config() -> CliConfig {
         system_prompt: "test".to_string(),
         max_turns: 1,
         context_limit_tokens: None,
+        file_context_window: None,
         max_output_tokens: None,
         turn_max_tokens: None,
         enable_tools: false,
@@ -85,14 +84,19 @@ async fn cli_token_limits_validate_against_catalog() {
         .await
         .unwrap_err()
         .contains("32768"));
+    config.context_limit_tokens = None;
+    let path = std::path::Path::new("config.toml");
+    let budget = resolve_cli_budget(&config, &provider, path).await.unwrap();
+    assert_eq!(budget.max_tokens, 4096);
+    assert_eq!(budget.token_budget.reserved_for_output, 4096);
     config.max_output_tokens = Some(4097);
-    assert!(validate_model_output_limit(&config)
+    assert!(resolve_cli_budget(&config, &provider, path)
         .await
         .unwrap_err()
         .contains("4096"));
 
     config.max_output_tokens = Some(512);
-    validate_model_output_limit(&config).await.unwrap();
+    resolve_cli_budget(&config, &provider, path).await.unwrap();
     catalog.assert_async().await;
 }
 

@@ -17,7 +17,7 @@ use xiaoo_api::llm::{
     build_context_manager, create_llm_provider, CompactOverrides, LlmProviderConfig,
     LlmProviderWrapper,
 };
-use xiaoo_shared::gateway::llm_assembly::{list_llm_models, LlmAssemblyInput};
+use xiaoo_shared::gateway::llm_assembly::{resolve_model_budget, LlmAssemblyInput, ModelBudget};
 // ---------------------------------------------------------------------------
 // CliEventSink
 // ---------------------------------------------------------------------------
@@ -122,6 +122,7 @@ pub struct CliConfig {
     pub system_prompt: String,
     pub max_turns: u32,
     pub context_limit_tokens: Option<u32>,
+    pub file_context_window: Option<u32>,
     /// Strict per-completion ceiling from --max-tokens.
     pub max_output_tokens: Option<u32>,
     /// Default generation budget for runtime turns from [llm].max_tokens.
@@ -168,8 +169,6 @@ pub fn build_llm_provider(
     let mut provider = create_llm_provider(&llm_config, agent_id, None)?;
     if let Some(limit) = config.max_output_tokens {
         provider = provider.with_max_output_tokens(limit, config.reasoning_effort)?;
-    } else if let Some(limit) = config.turn_max_tokens {
-        provider = provider.with_turn_max_tokens(limit);
     }
     Ok(Arc::new(provider))
 }
@@ -197,6 +196,9 @@ pub async fn resolve_effective_context_window(
     config: &CliConfig,
     llm_provider: &Arc<LlmProviderWrapper>,
 ) -> Result<usize, String> {
+    if let (None, Some(window)) = (config.context_limit_tokens, config.file_context_window) {
+        return Ok(window as usize);
+    }
     let static_window = llm_provider.capabilities().max_context_window.max(1);
     let llm = crate::config::LlmConfig {
         provider: config.provider.clone(),
@@ -226,10 +228,12 @@ pub async fn resolve_effective_context_window(
     Ok(window.unwrap_or(static_window))
 }
 
-pub async fn validate_model_output_limit(config: &CliConfig) -> Result<(), String> {
-    let Some(limit) = config.output_budget() else {
-        return Ok(());
-    };
+pub async fn resolve_cli_budget(
+    config: &CliConfig,
+    provider: &Arc<LlmProviderWrapper>,
+    path: &std::path::Path,
+) -> Result<ModelBudget, String> {
+    let window = resolve_effective_context_window(config, provider).await?;
     let input = LlmAssemblyInput {
         provider: config.provider.clone(),
         model: config.model.clone(),
@@ -237,28 +241,12 @@ pub async fn validate_model_output_limit(config: &CliConfig) -> Result<(), Strin
         api_key: config.api_key.clone(),
         api_key_env: config.api_key_env.clone(),
         request_headers: config.request_headers.clone(),
-        context_window_override: None,
+        context_window_override: config.file_context_window.filter(|_| {
+            config.max_output_tokens.is_none() && config.context_limit_tokens.is_none()
+        }),
         agent_id: None,
     };
-    // Catalog metadata is optional. Bound this lookup independently so
-    // custom endpoints without a catalog can still run.
-    let models =
-        tokio::time::timeout(std::time::Duration::from_secs(2), list_llm_models(input)).await;
-    if let Ok(Ok(models)) = models {
-        let model_id = config.model.trim();
-        let model_id = model_id.strip_prefix("models/").unwrap_or(model_id);
-        let maximum = models
-            .iter()
-            .find(|model| model.id.eq_ignore_ascii_case(model_id))
-            .and_then(|model| model.max_output_tokens)
-            .filter(|maximum| *maximum > 0 && u64::from(limit) > *maximum);
-        if let Some(maximum) = maximum {
-            return Err(format!(
-                "--max-tokens {limit} exceeds the model output limit of {maximum}"
-            ));
-        }
-    }
-    Ok(())
+    resolve_model_budget(&input, window, config.output_budget(), path).await
 }
 
 #[cfg(test)]

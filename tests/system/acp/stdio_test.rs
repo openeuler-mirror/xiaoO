@@ -1526,3 +1526,76 @@ async fn portable_history_uses_the_state_budget_unless_explicitly_configured() {
         }
     }
 }
+
+#[tokio::test]
+async fn user_model_sends_catalog_limit_and_separate_summary_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"[llm]
+provider = "local"
+model = "test-model"
+api_base = "http://{}/v1"
+api_key_env = "ACP_TEST_KEY"
+context_window = 32768
+
+[compact]
+auto_compact_ratio = 0.07
+summary_llm_max_tokens = 320
+"#,
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let provider = tokio::spawn(async move {
+        let (mut catalog, _) = listener.accept().await.unwrap();
+        reply_model_catalog(
+            &mut catalog,
+            json!([{"id":"test-model","max_output_tokens":24576}]),
+        )
+        .await;
+        drop(catalog);
+        let mut turns = 0;
+        let mut summarized = false;
+        while turns < 5 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = receive_request(&mut socket).await;
+            assert_eq!(request["stream"], true);
+            if !request["messages"]
+                .to_string()
+                .contains("covered_message_count")
+            {
+                assert_eq!(request["max_tokens"], 24576);
+                reply(&mut socket, "test-model", "reply", None).await;
+                turns += 1;
+            } else {
+                assert_eq!(request["max_tokens"], 320);
+                let summary = json!({"previous_context":[],"new_context":["summary"]});
+                reply_summary(&mut socket, "stop", &summary.to_string()).await;
+                summarized = true;
+            }
+        }
+        assert!(summarized);
+    });
+    let mut command = agent_command(root.path(), root.path());
+    command.env("XIAOO_CONFIG", path);
+    let (mut agent, session) = open_text_fixture(spawn(command)).await;
+    for id in 3..8 {
+        let prompt = json!([{"type":"text","text":"private input ".repeat(65)}]);
+        let response = agent
+            .request(
+                id,
+                "session/prompt",
+                json!({"sessionId":session,"prompt":prompt}),
+            )
+            .await;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    }
+    tokio::time::timeout(DEADLINE, provider)
+        .await
+        .unwrap()
+        .unwrap();
+}

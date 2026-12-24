@@ -42,7 +42,7 @@ reasoning_effort = "high"
     assert_eq!(config.app.llm.provider, "openai-compatible");
     assert_eq!(config.app.llm.model, "qwen3.7-plus");
     assert_eq!(config.app.llm.api_key_env.as_deref(), Some("QWEN_API_KEY"));
-    assert_eq!(config.max_output_tokens(), 8192);
+    assert_eq!(config.app.llm.max_tokens, Some(8192));
     assert_eq!(
         config.app.llm.profiles["qwen"].reasoning_effort,
         xiaoo_api::chat::ReasoningEffort::High
@@ -841,7 +841,7 @@ api_key_env = "DEEPSEEK_API_KEY"
     assert_eq!(config.app.llm.active_profile, None);
     assert_eq!(config.app.llm.models.len(), 2);
     // Section-level globals keep their defaults.
-    assert_eq!(config.max_output_tokens(), 16384);
+    assert_eq!(config.app.llm.max_tokens, None);
 }
 
 #[test]

@@ -96,6 +96,82 @@ pub enum ModelContextResolution {
     Degraded,
 }
 
+#[derive(Clone, Copy)]
+struct CatalogLimits {
+    context: Option<u64>,
+    output: Option<u64>,
+}
+
+/// Cache only numeric limits so window resolution and generation use
+/// the same catalog response without retaining credentials or raw metadata.
+async fn catalog_limits(config: &ResolvedConfig, model: &str) -> Option<CatalogLimits> {
+    use std::collections::HashMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    const TTL: Duration = Duration::from_secs(5 * 60);
+    type Cache = HashMap<u64, (Instant, CatalogLimits)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+    let mut fingerprint = DefaultHasher::new();
+    (
+        config.protocol.as_str(),
+        &config.base_url,
+        &config.api_key,
+        model,
+    )
+        .hash(&mut fingerprint);
+    let key = fingerprint.finish();
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.retain(|_, (at, _)| at.elapsed() < TTL);
+        if let Some((_, limits)) = cache.get(&key) {
+            return Some(*limits);
+        }
+    }
+
+    let catalog = match create_model_catalog(config) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            tracing::warn!(%model, %error, "failed to create model catalog; using fallback limits");
+            return None;
+        }
+    };
+    let limits = match tokio::time::timeout(CATALOG_STAGE_BUDGET, catalog.list_models()).await {
+        Ok(Ok(models)) => {
+            let summary = find_model_summary(&models, model);
+            CatalogLimits {
+                context: summary.and_then(|entry| {
+                    entry
+                        .context_length
+                        .or_else(|| entry.raw.as_ref().and_then(extract_context_length_from_raw))
+                }),
+                output: summary
+                    .and_then(|entry| entry.max_output_tokens)
+                    .filter(|n| *n > 0),
+            }
+        }
+        _ => {
+            tracing::warn!(%model, "model catalog unavailable; using fallback limits");
+            return None;
+        }
+    };
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, (Instant::now(), limits));
+    }
+    Some(limits)
+}
+
+/// A missing limit is distinct from a model that supports a small reply.
+pub async fn model_output_limit(config: &ResolvedConfig, model: &str) -> Option<u64> {
+    // A direct completions URL cannot be used as a base for /models.
+    if !config.supports_model_catalog
+        || crate::url_fallback::is_chat_completions_endpoint(&config.base_url)
+    {
+        return None;
+    }
+    catalog_limits(config, model).await?.output
+}
+
 /// 解析模型上下文窗口，优先级：provider 动态 catalog > OpenRouter 公共模型库
 /// > Ollama `/api/show`。
 ///
@@ -111,49 +187,13 @@ pub async fn resolve_model_context_length(
     let mut degraded = false;
 
     if config.supports_model_catalog {
-        match create_model_catalog(config) {
-            Ok(catalog) => {
-                match tokio::time::timeout(CATALOG_STAGE_BUDGET, catalog.list_models()).await {
-                    Ok(Ok(models)) => {
-                        if let Some(context) =
-                            find_model_summary(&models, model).and_then(|summary| {
-                                summary.context_length.or_else(|| {
-                                    summary
-                                        .raw
-                                        .as_ref()
-                                        .and_then(extract_context_length_from_raw)
-                                })
-                            })
-                        {
-                            return ModelContextResolution::Found(context);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            model = %model,
-                            error = %error,
-                            "provider model catalog request failed; continuing resolution chain"
-                        );
-                        degraded = true;
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            model = %model,
-                            "provider model catalog timed out after {}ms; continuing resolution chain",
-                            CATALOG_STAGE_BUDGET.as_millis()
-                        );
-                        degraded = true;
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    model = %model,
-                    error = %error,
-                    "provider model catalog unavailable; continuing resolution chain"
-                );
-                degraded = true;
-            }
+        match catalog_limits(config, model).await {
+            Some(CatalogLimits {
+                context: Some(context),
+                ..
+            }) => return ModelContextResolution::Found(context),
+            Some(_) => {}
+            None => degraded = true,
         }
     }
 

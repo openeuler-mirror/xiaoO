@@ -26,7 +26,6 @@ use xiaoo_shared::skills_support::SkillsConfig;
 pub use xiaoo_shared::skills_support::SkillsSection;
 use xiaoo_shared::toml_errors::locate_toml_error;
 
-const DEFAULT_OUTPUT_TOKENS: usize = 16384;
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/default_system_prompt.txt");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -960,10 +959,6 @@ impl DaemonConfig {
             ),
             ..SkillsConfig::default()
         }
-    }
-
-    pub fn max_output_tokens(&self) -> usize {
-        self.app.llm.max_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS)
     }
 
     pub fn resolve_trace_config(&self) -> serde_json::Value {

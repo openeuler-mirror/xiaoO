@@ -153,9 +153,9 @@ configuration format.
 | `provider`, `model`, `api_key_env`, `api_base` | ✅ | ✅ | ✅ | ✅ |
 | `max_tokens`, `context_window`, `reasoning_effort` | ✅ | ✅ | ✅ | ✅ |
 | `models` (`[[llm.models]]` array) | ✅ | ✅ | ✅ | ✅ |
-| `kvcache_enabled`, `kvcache_debug_enabled` | ✅ | ✅ | ❌ | ✅ |
+| `kvcache_enabled`, `kvcache_debug_enabled` | ✅ | ✅ | ✅ | ✅ |
 | `profiles`, `active_profile` | ❌ | ❌ | ❌ | ✅ |
-| `rate_limit` | ✅ | ❌ | ❌ | ✅ |
+| `rate_limit` | ✅ | ✅ | ✅ | ✅ |
 
 Both `provider` and `model` are required after model selection and CLI
 overrides. Blank `api_base` values use the provider default. A configured
@@ -352,11 +352,29 @@ override their respective file settings. Changing provider discards all
 three file settings and the previous API base. The file's `max_tokens`
 sets a generation budget for runtime turns. The `--max-tokens` flag enforces
 a per-completion ceiling and requires adapter support. For Ollama, use the
-file setting. The CLI checks an explicit window
-against the detected model limit when available. With no explicit reply
-limit, the CLI uses one tenth of the window. TUI, user ACP and daemon use
-16,384 tokens by default. The daemon can reduce its output reserve to leave
-room for input.
+file setting. The CLI checks `--context-window` against the detected model
+limit when available.
+
+The local CLI, TUI, user ACP and daemon share the following budget rules.
+
+- `context_window` sets the total window. A value in the file takes
+  precedence over discovery.
+- `max_tokens` controls one agent reply. If omitted, xiaoO uses the model
+  catalog's positive output limit when it fits. If the limit is unavailable
+  or too large, xiaoO uses one tenth of the window, rounded down and bounded
+  to leave space for system and input tokens. For a 1,048,576-token window
+  this fallback allows 104,857 tokens. Set `max_tokens` for endpoints with
+  a smaller limit that the catalog does not advertise.
+- Setting both fields in the file skips budget discovery. An explicit
+  reply limit must leave space for input after the system reserve.
+- History planning reserves 2,048 tokens for the system prompt and the full
+  effective `max_tokens` for the reply, whether configured or inferred.
+  The remaining window is available for history (`hard_limit_ratio = 1.0`).
+  For example, a 200,000-token window with a 65,536-token reply limit leaves
+  132,416 tokens for history. Lower `max_tokens` to keep more history before
+  compression.
+- `[compact].summary_llm_max_tokens` controls the separate summary request.
+  Launcher-supplied ACP profiles and limits retain their own settings.
 
 When `context_window` is omitted, resolution uses the following order.
 
@@ -531,10 +549,10 @@ export XIAOO_ERROR_LOG=/var/log/xiaoo/error.log   # default: ~/.xiaoo/log/error.
 - Created and kept at mode `0600`: blocks carry endpoints and request ids.
 - Implementation: `crates/agent-types/src/common/error_log.rs`.
 
-### Request Admission Gate for CLI and Daemon
+### Request Admission Gate
 
-The local CLI and daemon apply `[llm.rate_limit]`. TUI and user ACP keep
-the built-in defaults.
+The local CLI, TUI, user ACP and daemon apply `[llm.rate_limit]` before
+creating the model provider.
 
 An in-process admission gate wraps every remote LLM endpoint, capping two
 dimensions per `(api_base, api_key)` pair — requests to different keys never
@@ -764,9 +782,9 @@ For detailed skills usage instructions, please refer to [skill_usage.md](./skill
 
 ## [compact] - Context Compression Strategy
 
-**Applicable to**: CLI ✅ | TUI ✅ | Daemon ✅
+**Applicable to**: CLI ✅ | TUI ✅ | User ACP ✅ | Daemon ✅
 
-> **Note**: the `[compact]` section is **optional** in all three modes: when
+> **Note**: the `[compact]` section is **optional** in all four modes. When
 > it is missing, a real `ContextManager` is constructed using built-in default
 > thresholds (0.75 / 0.9). Compression is never silently disabled —
 > omit the section to accept the defaults. In remote (daemon) mode the daemon
