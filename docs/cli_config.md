@@ -182,7 +182,7 @@ limits without an additional flag.
 | `--system` | Override default system prompt | built-in `cli_default_system_prompt.txt` |
 | `--max-turns` | Maximum number of turns | 10 |
 | `--context-window` | Effective context window for a local run | Dynamically resolved model window, with a static provider fallback |
-| `--max-tokens` | Output ceiling per model completion for a local run | One tenth of the effective context window for agent turns |
+| `--max-tokens` | Output ceiling per model completion for a local run | `[llm].max_tokens`, then a usable model catalog limit, then [one tenth of the window](config_file_guide.md#configuration-priority) subject to input and system reserves |
 | `--timeout` | Overall task deadline in seconds, covering startup, tool execution and all turns; never resets | `43200` (12 hours) |
 | `--no-tools` | Disable tool execution | false |
 | `--tools` | Comma-separated allowlist of tool names; empty/unset = all tools | - |
@@ -568,6 +568,15 @@ started is not covered by that sweep.
 
 Tool commands run in their own process groups, so a terminal Ctrl+C does not
 reach them directly — the explicit reap above is what stops them.
+
+## Truncated replies
+
+When the model reaches its output limit, local `run` exits with status 1.
+Text mode writes any partial reply to stdout and a `budget_exhausted`
+diagnostic to stderr. In JSON mode the final `response` keeps the partial
+`data.raw_reply` and usage, and adds `data.outcome = "budget_exhausted"`
+and `data.stop_reason = "max_tokens"`. Use the final response to distinguish
+a truncated root reply from a subagent's `loop_end` event.
 
 ## JSON response usage
 
