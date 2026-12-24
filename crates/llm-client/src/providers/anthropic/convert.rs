@@ -56,10 +56,37 @@ pub(crate) fn anthropic_system_blocks(messages: &[ChatMessage]) -> Vec<String> {
 }
 
 pub(crate) fn anthropic_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
-    messages
-        .iter()
-        .filter_map(anthropic_message)
-        .collect::<Vec<_>>()
+    // A dropped contentless assistant can leave two same-role neighbours the
+    // Messages API rejects, so merge only the pairs the filter created.
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    let mut repair_adjacency = false;
+    for kept in crate::convert::kept_messages(messages) {
+        repair_adjacency |= kept.dropped_before;
+        let Some(message) = anthropic_message(kept.message) else {
+            continue;
+        };
+        match merged.last_mut() {
+            Some(last) if repair_adjacency && last["role"] == message["role"] => {
+                merge_same_role_content(last, &message);
+            }
+            _ => merged.push(message),
+        }
+        repair_adjacency = false;
+    }
+    merged
+}
+
+/// Appends `message`'s content blocks to `target`, keeping `tool_result` blocks
+/// first — the ordering Anthropic requires for a turn that answers tool calls.
+fn merge_same_role_content(target: &mut serde_json::Value, message: &serde_json::Value) {
+    let Some(incoming) = message["content"].as_array() else {
+        return;
+    };
+    let Some(existing) = target["content"].as_array_mut() else {
+        return;
+    };
+    existing.extend(incoming.iter().cloned());
+    existing.sort_by_key(|block| block["type"].as_str() != Some("tool_result"));
 }
 
 fn anthropic_message(message: &ChatMessage) -> Option<serde_json::Value> {

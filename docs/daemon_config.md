@@ -1166,7 +1166,7 @@ All events are tagged with `type` and emit a matching SSE `event:` name. `agent_
 | `subagent_spawn` | `agent_id`, `parent_agent_id`, `title`, `description`, `task_goal` | Subagent swimlane metadata parsed from `spawn_subagent` arguments |
 | `loop_end` | `agent_id`, `turn_count`, `total_tokens`, `stop_reason` | Per-agent loop finished |
 | `interaction_requested` | `request` | Emitted when the daemon needs a user confirmation/input/choice |
-| `done` | `reply`, `raw_reply`, `conversation_id`, `runtime_id`, `turn_count`, `total_tokens`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `estimated_input_tokens`, `messages`, `stop_reason` | Emitted when the agent loop finishes |
+| `done` | `reply`, `raw_reply`, `conversation_id`, `runtime_id`, `turn_count`, `total_tokens`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `estimated_input_tokens`, `messages`, `stop_reason`, `turn_outcome` | Emitted when the agent loop finishes. `turn_outcome` is the root turn's terminal kind (`complete` / `max_turns_reached` / `budget_exhausted` / `cancelled`), absent on daemons that predate it; `stop_reason` is the legacy per-lane tag that any lane can overwrite |
 | `error` | `error` | Emitted on failure |
 | `cancelled` | `runtime_id` | Emitted as cancellation acknowledgement |
 

@@ -24,7 +24,7 @@ mod storage;
 mod types;
 
 pub use config::{CheckpointConfig, CheckpointTransport, SaveMode, UnixSocketConfig};
-pub use contract::{CheckpointBackend, CheckpointUpdateSink};
+pub use contract::{CheckpointBackend, CheckpointUpdateSink, RestoreTruncation};
 pub use driver::CheckpointDriver;
 pub use factory::create;
 #[cfg(unix)]

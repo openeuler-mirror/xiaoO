@@ -1762,6 +1762,7 @@ async fn restore_notification_contains_the_saved_todos() {
             _: &str,
             _: &[agent_types::ChatMessage],
             todos: &[CheckpointTodoItem],
+            _: RestoreTruncation,
         ) {
             *self.0.lock().unwrap() = todos.to_vec();
         }

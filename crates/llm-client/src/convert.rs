@@ -8,8 +8,50 @@ use agent_types::{ChatMessage, ContentBlock};
 use agent_types::{LlmRequest, ResponseFormat, Tool, ToolChoice};
 use serde_json::{Map, Value};
 
+/// An assistant message whose blocks all project to nothing carries only a
+/// reasoning trace; its bare `{"role": "assistant"}` wire form pollutes the
+/// context and can be rejected, so it is dropped at the wire boundary.
+fn is_contentless_assistant(msg: &ChatMessage) -> bool {
+    msg.role == agent_types::MessageRole::Assistant
+        && msg
+            .blocks
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text { text } if text.trim().is_empty()))
+}
+
+pub(crate) struct KeptMessage<'a> {
+    pub message: &'a ChatMessage,
+    /// `true` when a contentless assistant was dropped right before this
+    /// message — the only adjacency a converter may repair by merging.
+    pub dropped_before: bool,
+}
+
+/// Filters contentless assistants, reporting per kept message whether one was
+/// dropped right before it.
+pub(crate) fn kept_messages(messages: &[ChatMessage]) -> Vec<KeptMessage<'_>> {
+    let mut kept = Vec::with_capacity(messages.len());
+    let mut dropped_before = false;
+    for message in messages {
+        if is_contentless_assistant(message) {
+            dropped_before = true;
+            continue;
+        }
+        kept.push(KeptMessage {
+            message,
+            dropped_before,
+        });
+        dropped_before = false;
+    }
+    kept
+}
+
+/// Wire messages for the OpenAI-compatible chat format: contentless assistants
+/// dropped, the same-role neighbours that leaves kept as they are.
 pub(crate) fn chat_messages_to_wire(messages: &[ChatMessage]) -> Vec<WireMessage> {
-    messages.iter().map(chat_message_to_wire).collect()
+    kept_messages(messages)
+        .into_iter()
+        .map(|kept| chat_message_to_wire(kept.message))
+        .collect()
 }
 
 pub(crate) fn chat_message_to_wire(msg: &ChatMessage) -> WireMessage {

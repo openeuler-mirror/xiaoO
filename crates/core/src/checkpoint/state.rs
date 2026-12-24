@@ -64,6 +64,8 @@ impl ContextState {
                 messages.pop();
             }
         }
+        // 截断标记随回滚后的历史裁剪（放在尾部改写之后，pop 掉的锚点也算）
+        state.prune_cutoff_markers();
     }
 
     pub(super) fn todos(&self) -> &[tool::CheckpointTodoItem] {
@@ -84,6 +86,12 @@ impl ContextState {
         // write pivot 待补偿信号同理随快照回滚（checkpoint 捕获于挂起前，
         // 回滚后通常为空；非空时语义仍成立——信号晚于回滚点消费）
         state.pending_write_pivot = self.loop_state.pending_write_pivot.clone();
+        // 截断标记同理随快照回滚
+        state.output_budget_truncations = self.loop_state.output_budget_truncations.clone();
+        state.max_turns_reached_message_timestamps_ms = self
+            .loop_state
+            .max_turns_reached_message_timestamps_ms
+            .clone();
         state.plan_nudged = self.plan_nudged;
         state.last_failure_sig = self.last_failure_sig;
         state.repeated_failure_count = self.repeated_failure_count;

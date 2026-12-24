@@ -40,6 +40,24 @@ pub trait CheckpointBackend: Send + Sync {
     fn release(&self, context: SnapshotContext);
 }
 
+/// Cutoff markers of a lane, so a UI can rebuild the notices a rollback drops.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreTruncation {
+    pub output_budget_truncations: Vec<crate::OutputBudgetTruncation>,
+    pub max_turns_reached_message_timestamps_ms: Vec<u64>,
+}
+
+impl From<&crate::LoopStateSnapshot> for RestoreTruncation {
+    fn from(loop_state: &crate::LoopStateSnapshot) -> Self {
+        Self {
+            output_budget_truncations: loop_state.output_budget_truncations.clone(),
+            max_turns_reached_message_timestamps_ms: loop_state
+                .max_turns_reached_message_timestamps_ms
+                .clone(),
+        }
+    }
+}
+
 /// Receives successful restores. Implementations should enqueue UI/application
 /// updates without blocking; checkpoint itself does not depend on a UI.
 pub trait CheckpointUpdateSink: Send + Sync {
@@ -48,5 +66,6 @@ pub trait CheckpointUpdateSink: Send + Sync {
         session_id: &str,
         messages: &[agent_types::ChatMessage],
         todos: &[super::CheckpointTodoItem],
+        truncation: RestoreTruncation,
     );
 }

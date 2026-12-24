@@ -305,6 +305,7 @@ impl SessionGateway {
                         cached_tokens: 0,
                         estimated_input_tokens: result.estimated_input_tokens,
                         messages: result.messages,
+                        turn_outcome: Some(result.outcome),
                     });
                 }
                 Err(error) => {

@@ -274,7 +274,7 @@ SSE event types:
 | `subagent_spawn` | Subagent lane metadata parsed by the daemon from the `spawn_subagent` tool's args + output; lets the TUI create the subagent lane without re-parsing the daemon-only `args_preview` |
 | `loop_end` | Per-agent loop-end marker. The daemon emits one per `agent_id` (root or subagent) so the TUI can clear `is_running` on the matching subagent lane as its loop terminates, matching local-mode `ChannelLoopEventSink::on_loop_end` semantics. Carries the per-agent `LoopEndSummary` fields (`turn_count`, `total_tokens`, `stop_reason`) so the TUI can render per-agent token usage / stop reason with parity to local mode; older daemons that omit them default to zero / empty via `#[serde(default)]` |
 | `interaction_requested` | Daemon asks the TUI to show an interaction prompt |
-| `done` | Turn completed; includes token usage and runtime messages |
+| `done` | Turn completed; includes token usage and runtime messages. `turn_outcome` carries the root turn's terminal kind (`complete` / `max_turns_reached` / `budget_exhausted` / `cancelled`) so the TUI can surface a soft termination; it is absent on daemons that predate it and must not be inferred from the legacy per-lane `stop_reason` |
 | `error` | Turn failed |
 | `cancelled` | Cancellation acknowledgement |
 

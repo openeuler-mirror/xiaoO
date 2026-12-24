@@ -10,6 +10,7 @@ use super::remote::RemoteRuntimeConfig;
 use crate::gateway_api::http_timeouts::resolve_http_connect_timeout;
 use crate::interaction_prompt::UserPromptResult;
 use crate::session_gateway::{SessionGateway, SessionTurnUpdate};
+use xiaoo_shared::gateway::TurnOutcome;
 
 pub(super) const STREAM_REVEAL_CHARS_PER_TICK: usize = 1;
 
@@ -36,6 +37,8 @@ pub(super) struct PendingStreamDone {
     pub(super) total_tokens: u64,
     pub(super) estimated_input_tokens: u64,
     pub(super) messages: Vec<xiaoo_api::chat::ChatMessage>,
+    /// Root turn's terminal kind; `None` when unreported.
+    pub(super) turn_outcome: Option<TurnOutcome>,
 }
 
 /// First-token latency clock shared with the turn's spawned task. The

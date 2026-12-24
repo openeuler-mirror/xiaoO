@@ -42,6 +42,11 @@ impl TurnOutcome {
             Self::Cancelled => "cancelled",
         }
     }
+
+    /// Inverse of [`Self::as_tag`]; `None` for an empty or unknown tag.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(tag.to_owned())).ok()
+    }
 }
 
 #[derive(Debug, Clone)]

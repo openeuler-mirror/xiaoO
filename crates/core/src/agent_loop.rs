@@ -23,7 +23,7 @@ use llm_client::factory::complete_stream_scoped_with_retry_guard;
 use serde_json::{json, Value};
 
 use crate::input::AgentLoopInput;
-use crate::loop_state::LoopState;
+use crate::loop_state::{CutoffMarker, LoopState, OutputBudgetTruncation};
 use crate::runtime::AgentRuntime;
 use crate::skill_discovery::{
     compensate_pending_write_pivot, inject_user_signal_skill_hints, settle_initial_user_message_l2,
@@ -437,7 +437,11 @@ pub async fn run_agent_loop(
             }
             Some(LoopDecision::ReturnMaxTurns) => {
                 ctx.state.turn_count += 1;
-                ctx.flush_checkpoint().await;
+                let marker = ctx
+                    .state
+                    .with_messages(ChatMessage::newest_transcript_anchor)
+                    .map(CutoffMarker::MaxTurns);
+                record_cutoff_marker(&mut ctx, marker).await;
                 let outcome = build_outcome_max_turns(&ctx);
                 end_turn_span(
                     &mut ctx,
@@ -457,7 +461,8 @@ pub async fn run_agent_loop(
             }
             Some(LoopDecision::ReturnBudgetExhausted) => {
                 ctx.state.turn_count += 1;
-                ctx.flush_checkpoint().await;
+                let marker = budget_truncation_marker(&ctx).map(CutoffMarker::OutputBudget);
+                record_cutoff_marker(&mut ctx, marker).await;
                 let outcome = build_outcome_budget(&ctx);
                 end_turn_span(
                     &mut ctx,
@@ -962,6 +967,7 @@ async fn compress(
             // 压缩已 wholesale 重写历史，L2 提示消息已被吃掉——账本清空，
             // 仍相关的 skill 可再次发现（语义见 `skill_hint_sent` 字段注释）
             ctx.state.skill_hint_sent.clear();
+            ctx.state.prune_cutoff_markers();
 
             Ok(())
         }
@@ -2243,17 +2249,52 @@ fn append_assistant_to_history(ctx: &mut LoopContext<'_>) {
         });
     }
 
+    // Cutoff markers resolve by `timestamp_ms`: keep appended timestamps strictly increasing.
+    let timestamp_ms = ctx.state.with_messages(|messages| {
+        let newest = messages
+            .iter()
+            .map(|message| message.timestamp_ms)
+            .max()
+            .unwrap_or(0);
+        now_ms().max(newest.saturating_add(1))
+    });
+
     let mut msg = ChatMessage {
         role: MessageRole::Assistant,
         blocks,
         message_id: None,
-        timestamp_ms: now_ms(),
+        timestamp_ms,
         api_usage_tokens: Some(msg.usage.total_tokens),
         reasoning_content: msg.reasoning_content.clone(),
         estimated_tokens: None,
     };
     ctx.estimator.update_message_cache(&mut msg);
     ctx.state.messages.write().push(msg);
+}
+
+/// Records a cutoff marker around the checkpoint flush: before it so a `Save`
+/// captures the marker, after it because a `Restore` in the batch rolls markers
+/// back with its snapshot; pruning last drops whatever no longer renders.
+async fn record_cutoff_marker(ctx: &mut LoopContext<'_>, marker: Option<CutoffMarker>) {
+    if let Some(marker) = marker {
+        ctx.state.record_cutoff_marker(marker);
+    }
+    ctx.flush_checkpoint().await;
+    if let Some(marker) = marker {
+        ctx.state.record_cutoff_marker(marker);
+    }
+    ctx.state.prune_cutoff_markers();
+}
+
+/// Marker for a round the provider cut off at its output cap.
+fn budget_truncation_marker(ctx: &LoopContext<'_>) -> Option<OutputBudgetTruncation> {
+    Some(OutputBudgetTruncation {
+        message_timestamp_ms: ctx
+            .state
+            .with_messages(ChatMessage::newest_transcript_anchor)?,
+        reasoning_tokens: ctx.state.last_token_usage.reasoning_tokens as u64,
+        visible_tokens: ctx.state.last_token_usage.visible_completion_tokens() as u64,
+    })
 }
 
 fn emit_loop_end(ctx: &LoopContext<'_>, stop_reason: &str) {

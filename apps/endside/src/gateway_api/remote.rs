@@ -17,7 +17,8 @@ use xiaoo_shared::config_identity::ConfigFileIdentity;
 use xiaoo_shared::daemon_protocol::response::GatewayHealthResponse;
 use xiaoo_shared::gateway::{
     RuntimeCancelRequest, RuntimeCloseRequest, RuntimeDetachRequest, RuntimeHeartbeatRequest,
-    RuntimeInteractionRequest, RuntimeOpenRequest, RuntimeTurnRequest, RUNTIME_CONFLICT_KIND,
+    RuntimeInteractionRequest, RuntimeOpenRequest, RuntimeTurnRequest, TurnOutcome,
+    RUNTIME_CONFLICT_KIND,
 };
 
 // TUI-side HTTP timeouts live in `crate::gateway_api::http_timeouts` so the
@@ -160,8 +161,9 @@ enum RemoteSseEvent {
         cached_tokens: u64,
         estimated_input_tokens: u64,
         messages: Vec<xiaoo_api::chat::ChatMessage>,
-        #[allow(dead_code)]
-        stop_reason: String,
+        /// Root turn's terminal kind; empty on old daemons.
+        #[serde(default)]
+        turn_outcome: String,
         #[serde(default)]
         actions: Vec<xiaoo_api::chat::HookAction>,
     },
@@ -1169,6 +1171,7 @@ async fn handle_remote_event(
             cached_tokens,
             estimated_input_tokens,
             messages,
+            turn_outcome,
             actions,
             ..
         } => {
@@ -1179,6 +1182,14 @@ async fn handle_remote_event(
             if !actions.is_empty() {
                 let _ = updates_tx.send(SessionTurnUpdate::HookActions(actions));
             }
+            // An empty tag means a daemon predating the field.
+            let parsed_turn_outcome = TurnOutcome::from_tag(&turn_outcome);
+            if parsed_turn_outcome.is_none() && !turn_outcome.is_empty() {
+                tracing::warn!(
+                    turn_outcome = %turn_outcome,
+                    "TUI: daemon reported an unknown turn_outcome tag; treating it as unreported"
+                );
+            }
             let _ = updates_tx.send(SessionTurnUpdate::Done {
                 prompt_tokens,
                 completion_tokens,
@@ -1187,6 +1198,7 @@ async fn handle_remote_event(
                 cached_tokens,
                 estimated_input_tokens,
                 messages,
+                turn_outcome: parsed_turn_outcome,
             });
         }
         RemoteSseEvent::Error { error } => {

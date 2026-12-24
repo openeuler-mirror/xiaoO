@@ -318,7 +318,8 @@ impl ResponsesProvider {
 
     fn body(&self, request: &LlmRequest, stream: bool) -> Result<Value, LlmError> {
         let mut input = Vec::new();
-        for message in &request.messages {
+        for kept in crate::convert::kept_messages(&request.messages) {
+            let message = kept.message;
             let mut reasoning = self.state.items(message)?.into_iter().peekable();
             let mut tool_index = 0;
             let role = match message.role {

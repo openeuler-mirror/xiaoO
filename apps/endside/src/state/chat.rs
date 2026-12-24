@@ -1,6 +1,6 @@
 use crate::input::Input;
 use ratatui::widgets::ScrollbarState;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use xiaoo_shared::session_diff::FileChangeDelta as SharedFileChangeDelta;
 
@@ -120,6 +120,11 @@ pub struct Message {
     /// All wide tables of one message share this one window (v1); each table
     /// re-clamps it against its own natural width at render time.
     pub table_horiz_offset: usize,
+    /// Display-only cutoff notice, regenerated on every transcript rebuild.
+    pub notice_kind: Option<CutoffKind>,
+    /// `ChatMessage::timestamp_ms` this entry was rebuilt from (for a notice:
+    /// the message it explains); `None` for TUI-created entries.
+    pub source_message_timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,6 +134,53 @@ pub enum MessageRole {
     System,
     Error,
     Tool,
+}
+
+/// Which soft termination a notice explains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutoffKind {
+    /// The provider cut the round off at its output cap.
+    OutputBudget,
+    /// The loop stopped at its turn-count cap.
+    MaxTurns,
+}
+
+/// Which config file runs the turn a cutoff notice points the user at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnConfigOrigin {
+    Local,
+    Daemon,
+}
+
+impl TurnConfigOrigin {
+    pub fn from_remote(remote: bool) -> Self {
+        if remote {
+            Self::Daemon
+        } else {
+            Self::Local
+        }
+    }
+
+    fn config_label(self) -> &'static str {
+        match self {
+            Self::Local => "this TUI's config",
+            Self::Daemon => "the daemon's config",
+        }
+    }
+}
+
+/// Notice copy; `{config}` and the token placeholders are filled per cutoff.
+const OUTPUT_BUDGET_NOTICE: &str = "This turn was cut off by the output token limit, so the task \
+     is incomplete (reasoning {reasoning_tokens} tokens, visible output {visible_tokens} tokens). \
+     Raise the output limit — `[llm].max_tokens` in {config} — and retry.";
+
+const MAX_TURNS_NOTICE: &str =
+    "This turn stopped because the maximum number of turns was reached, \
+     so the task is incomplete. Raise the turn limit — `[agent.<role>].max_turns` for the active \
+     agent role in {config} — and retry.";
+
+fn fill_notice(template: &str, origin: TurnConfigOrigin) -> String {
+    template.replace("{config}", origin.config_label())
 }
 
 impl Message {
@@ -143,6 +195,8 @@ impl Message {
             completion_check_state: None,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: None,
         }
     }
 
@@ -157,6 +211,8 @@ impl Message {
             completion_check_state: None,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: None,
         }
     }
 
@@ -171,6 +227,8 @@ impl Message {
             completion_check_state: None,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: None,
         }
     }
 
@@ -185,6 +243,49 @@ impl Message {
             completion_check_state: None,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: None,
+        }
+    }
+
+    /// Notice for a turn the provider cut off at its output cap.
+    pub fn budget_exhausted_notice(
+        anchor_timestamp_ms: Option<u64>,
+        reasoning_tokens: u64,
+        visible_tokens: u64,
+        origin: TurnConfigOrigin,
+    ) -> Self {
+        Self::notice(
+            CutoffKind::OutputBudget,
+            fill_notice(OUTPUT_BUDGET_NOTICE, origin)
+                .replace("{reasoning_tokens}", &reasoning_tokens.to_string())
+                .replace("{visible_tokens}", &visible_tokens.to_string()),
+            anchor_timestamp_ms,
+        )
+    }
+
+    /// Notice for a turn the loop stopped at its turn-count cap.
+    pub fn max_turns_reached_notice(
+        anchor_timestamp_ms: Option<u64>,
+        origin: TurnConfigOrigin,
+    ) -> Self {
+        Self::notice(
+            CutoffKind::MaxTurns,
+            fill_notice(MAX_TURNS_NOTICE, origin),
+            anchor_timestamp_ms,
+        )
+    }
+
+    /// Display-only `Error`-styled entry; unanchored it trails the transcript.
+    fn notice(
+        kind: CutoffKind,
+        content: impl Into<String>,
+        anchor_timestamp_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            notice_kind: Some(kind),
+            source_message_timestamp_ms: anchor_timestamp_ms,
+            ..Self::error(content)
         }
     }
 
@@ -211,6 +312,8 @@ impl Message {
             completion_check_state: None,
             render_revision: 0,
             table_horiz_offset: 0,
+            notice_kind: None,
+            source_message_timestamp_ms: None,
         }
     }
 
@@ -241,6 +344,94 @@ impl Message {
     }
 }
 
+/// Re-inserts a rebuilt transcript's cutoff notices right after the entries they
+/// are anchored to. A notice whose anchor left `history` is dropped; one whose
+/// anchor rendered nothing trails the transcript, in history order.
+pub fn insert_cutoff_notices(
+    messages: &mut Vec<Message>,
+    notices: xiaoo_api::runtime::checkpoint::RestoreTruncation,
+    origin: TurnConfigOrigin,
+    history: &[xiaoo_api::chat::ChatMessage],
+) {
+    if notices.output_budget_truncations.is_empty()
+        && notices.max_turns_reached_message_timestamps_ms.is_empty()
+    {
+        return;
+    }
+
+    let mut pending: Vec<(u64, Message)> = Vec::with_capacity(
+        notices.output_budget_truncations.len()
+            + notices.max_turns_reached_message_timestamps_ms.len(),
+    );
+    for truncation in &notices.output_budget_truncations {
+        let anchor = truncation.message_timestamp_ms;
+        pending.push((
+            anchor,
+            Message::budget_exhausted_notice(
+                Some(anchor),
+                truncation.reasoning_tokens,
+                truncation.visible_tokens,
+                origin,
+            ),
+        ));
+    }
+    for anchor in &notices.max_turns_reached_message_timestamps_ms {
+        pending.push((
+            *anchor,
+            Message::max_turns_reached_notice(Some(*anchor), origin),
+        ));
+    }
+
+    // Last entry per anchor: two entries can share a millisecond.
+    let mut last_entry_by_anchor: HashMap<u64, usize> = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(anchor) = message.source_message_timestamp_ms {
+            last_entry_by_anchor.insert(anchor, index);
+        }
+    }
+    // Last history position per anchor: orders the notices that trail.
+    let mut last_history_by_anchor: HashMap<u64, usize> = HashMap::new();
+    for (index, message) in history.iter().enumerate() {
+        last_history_by_anchor.insert(message.timestamp_ms, index);
+    }
+
+    let mut after_entry: Vec<(usize, Message)> = Vec::with_capacity(pending.len());
+    let mut trailing: Vec<(usize, Message)> = Vec::new();
+    for (anchor, notice) in pending {
+        if let Some(index) = last_entry_by_anchor.get(&anchor) {
+            after_entry.push((*index, notice));
+        } else if let Some(index) = last_history_by_anchor.get(&anchor) {
+            trailing.push((*index, notice));
+        }
+    }
+    // Stable, so notices sharing an entry (or an anchor) keep marker order.
+    after_entry.sort_by_key(|(index, _)| *index);
+    trailing.sort_by_key(|(index, _)| *index);
+
+    // Back to front, so the earlier indices stay valid.
+    for (index, notice) in after_entry.into_iter().rev() {
+        messages.insert(index + 1, notice);
+    }
+    messages.extend(trailing.into_iter().map(|(_, notice)| notice));
+}
+
+/// Appends a live turn's notice unless the same kind is already anchored to the
+/// same message (copy is not compared: two cutoffs of one kind share their text).
+pub fn push_live_cutoff_notice(messages: &mut Vec<Message>, notice: Message) {
+    let duplicate = notice
+        .notice_kind
+        .zip(notice.source_message_timestamp_ms)
+        .is_some_and(|(kind, anchor)| {
+            messages.iter().any(|message| {
+                message.notice_kind == Some(kind)
+                    && message.source_message_timestamp_ms == Some(anchor)
+            })
+        });
+    if !duplicate {
+        messages.push(notice);
+    }
+}
+
 /// Reconstruct TUI display `Message`s from the daemon-side LLM conversation
 /// context (`LoopStateSnapshot.messages`). Used when switching to a remote
 /// session that already has history so the user sees the prior turns
@@ -260,7 +451,6 @@ impl Message {
 /// prompt, tool descriptions) and not part of the user-visible chat
 /// transcript the TUI maintains.
 pub fn messages_from_chat_messages(messages: Vec<xiaoo_api::chat::ChatMessage>) -> Vec<Message> {
-    use std::collections::HashMap;
     use xiaoo_api::chat::{ContentBlock, MessageRole};
 
     // First pass: collect ToolUse (tool_name, args) keyed by call_id so the
@@ -289,11 +479,12 @@ pub fn messages_from_chat_messages(messages: Vec<xiaoo_api::chat::ChatMessage>) 
 
     let mut result: Vec<Message> = Vec::new();
     for msg in messages {
+        let source_message_timestamp_ms = Some(msg.timestamp_ms);
+        if !msg.projects_to_transcript_entry() {
+            continue;
+        }
         match msg.role {
-            MessageRole::System => {
-                // Skip — see doc comment above.
-                continue;
-            }
+            MessageRole::System => continue,
             MessageRole::User => {
                 let text: String = msg
                     .blocks
@@ -304,9 +495,9 @@ pub fn messages_from_chat_messages(messages: Vec<xiaoo_api::chat::ChatMessage>) 
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !text.trim().is_empty() {
-                    result.push(Message::user(text));
-                }
+                let mut message = Message::user(text);
+                message.source_message_timestamp_ms = source_message_timestamp_ms;
+                result.push(message);
             }
             MessageRole::Assistant => {
                 let text: String = msg
@@ -318,20 +509,14 @@ pub fn messages_from_chat_messages(messages: Vec<xiaoo_api::chat::ChatMessage>) 
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                let has_reasoning = msg
-                    .reasoning_content
-                    .as_deref()
-                    .map(|rc| !rc.trim().is_empty())
-                    .unwrap_or(false);
-                if !text.trim().is_empty() || has_reasoning {
-                    let mut message = Message::assistant_streaming();
-                    message.set_content(text);
-                    message.set_streaming(false);
-                    if let Some(reasoning) = msg.reasoning_content {
-                        message.set_thinking_content(reasoning);
-                    }
-                    result.push(message);
+                let mut message = Message::assistant_streaming();
+                message.set_content(text);
+                message.set_streaming(false);
+                if let Some(reasoning) = msg.reasoning_content {
+                    message.set_thinking_content(reasoning);
                 }
+                message.source_message_timestamp_ms = source_message_timestamp_ms;
+                result.push(message);
             }
             MessageRole::Tool => {
                 for block in msg.blocks {
@@ -366,7 +551,9 @@ pub fn messages_from_chat_messages(messages: Vec<xiaoo_api::chat::ChatMessage>) 
                             duration_ms: None,
                             file_change: None,
                         };
-                        result.push(Message::tool_event(update));
+                        let mut message = Message::tool_event(update);
+                        message.source_message_timestamp_ms = source_message_timestamp_ms;
+                        result.push(message);
                     }
                 }
             }

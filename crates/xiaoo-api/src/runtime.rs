@@ -34,7 +34,10 @@ pub use agent_types::outcome::AgentError;
 #[doc(inline)]
 pub use prompt::PromptBuilderImpl;
 #[doc(inline)]
-pub use xiaoo_core::{spawn_prefetch, LoopStateSnapshot, LoopStopRule, PendingUserMessageSource};
+pub use xiaoo_core::{
+    spawn_prefetch, LoopStateSnapshot, LoopStopRule, OutputBudgetTruncation,
+    PendingUserMessageSource,
+};
 
 // ---- Suspend/resume (signature-reachable vocabulary of RuntimeOutput::Suspended) ----
 

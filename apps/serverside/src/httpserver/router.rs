@@ -1343,7 +1343,9 @@ async fn stream_session_input(
                     cached_tokens: result.cached_tokens,
                     estimated_input_tokens: result.estimated_input_tokens,
                     messages: filtered_messages,
+                    // Legacy per-lane tag, kept for wire compatibility.
                     stop_reason: summary.map(|s| s.stop_reason).unwrap_or_default(),
+                    turn_outcome: result.outcome.as_tag().to_string(),
                     actions,
                 });
             }

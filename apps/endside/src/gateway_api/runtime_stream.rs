@@ -3,6 +3,7 @@ use crate::chat::{Message, TodoSnapshotUpdate, ToolExecutionStatus, ToolExecutio
 use crate::debug_log;
 use crate::session_gateway::SessionTurnUpdate;
 use xiaoo_api::chat::AgentId;
+use xiaoo_shared::gateway::TurnOutcome;
 use xiaoo_shared::plan::todo_snapshot_from_tool_args;
 
 use super::runtime::{GatewayRuntime, PendingStreamDone, STREAM_REVEAL_CHARS_PER_TICK};
@@ -71,6 +72,7 @@ impl GatewayRuntime {
                     session_id,
                     messages,
                     plan,
+                    truncation,
                 } => {
                     if session_id != state.session_id {
                         continue;
@@ -81,6 +83,13 @@ impl GatewayRuntime {
                     state.chat_state.messages =
                         crate::chat::messages_from_chat_messages(messages.clone());
                     state.session_messages = messages;
+                    // Rebuilt messages carry no notices: re-add them from the rollback's markers.
+                    crate::chat::insert_cutoff_notices(
+                        &mut state.chat_state.messages,
+                        truncation,
+                        crate::chat::TurnConfigOrigin::from_remote(self.remote.is_some()),
+                        &state.session_messages,
+                    );
                     self.apply_todo_snapshot(state, plan);
                     state.plan_panel.reset_scroll();
                     state.chat_state.scroll_offset = 0;
@@ -267,6 +276,7 @@ impl GatewayRuntime {
                     cached_tokens: _,
                     estimated_input_tokens,
                     messages,
+                    turn_outcome,
                 } => {
                     self.pending_stream_done = Some(PendingStreamDone {
                         prompt_tokens,
@@ -275,6 +285,7 @@ impl GatewayRuntime {
                         total_tokens,
                         estimated_input_tokens,
                         messages,
+                        turn_outcome,
                     });
                     self.stream_rx = None;
                 }
@@ -965,6 +976,41 @@ impl GatewayRuntime {
             debug_log::debug_llm_log_block("TUI LLM RESPONSE", &response_content);
         }
         state.session_messages = done.messages;
+        // A soft termination ends as a normal `Ok` turn, so the notice is its
+        // only explanation; a drained (cancelled) turn gets none.
+        if !self.draining_after_cancel {
+            let origin = crate::chat::TurnConfigOrigin::from_remote(self.remote.is_some());
+            let anchor =
+                xiaoo_api::chat::ChatMessage::newest_transcript_anchor(&state.session_messages);
+            let notice = match &done.turn_outcome {
+                Some(TurnOutcome::BudgetExhausted) => {
+                    tracing::warn!(
+                        reasoning_tokens = done.reasoning_tokens,
+                        completion_tokens = done.completion_tokens,
+                        "TUI: turn ended because the output budget was exhausted"
+                    );
+                    Some(Message::budget_exhausted_notice(
+                        anchor,
+                        done.reasoning_tokens,
+                        done.completion_tokens,
+                        origin,
+                    ))
+                }
+                Some(TurnOutcome::MaxTurnsReached) => {
+                    tracing::warn!(
+                        total_tokens = done.total_tokens,
+                        "TUI: turn ended because the maximum turn count was reached"
+                    );
+                    Some(Message::max_turns_reached_notice(anchor, origin))
+                }
+                // `Cancelled` already shows; `None` is unreported.
+                Some(TurnOutcome::Complete | TurnOutcome::Cancelled) | None => None,
+            };
+            if let Some(notice) = notice {
+                crate::chat::push_live_cutoff_notice(&mut state.chat_state.messages, notice);
+                state.chat_state.stick_to_bottom = true;
+            }
+        }
         state.chat_state.is_loading = false;
         self.stream_rx = None;
         // The terminal `Done` of a drained (cancelled) turn has been

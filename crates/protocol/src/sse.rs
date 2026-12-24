@@ -161,7 +161,12 @@ pub enum RuntimeSseEvent {
         cached_tokens: u64,
         estimated_input_tokens: u64,
         messages: Vec<ChatMessage>,
+        /// Legacy per-lane loop-end tag; any lane can overwrite it.
+        #[serde(default)]
         stop_reason: String,
+        /// Terminal kind of the ROOT turn (`TurnOutcome::as_tag`); absent on old daemons.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        turn_outcome: String,
         #[serde(default)]
         actions: Vec<HookAction>,
     },
