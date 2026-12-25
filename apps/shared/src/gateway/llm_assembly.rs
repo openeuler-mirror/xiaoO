@@ -35,6 +35,8 @@ use xiaoo_api::llm::{
     resolve_config, resolve_model_context_length, ModelContextResolution, ResolveInput,
 };
 
+use super::token_budget::resolve_token_budget;
+
 /// LLM provider assembly input. Fields are plain types plus already-exported
 /// shared handles.
 #[derive(Clone, Debug)]
@@ -116,12 +118,7 @@ fn model_budget(
     }
     Ok(ModelBudget {
         max_tokens,
-        token_budget: TokenBudgetConfig {
-            total_budget: window,
-            reserved_for_output: max_tokens as usize,
-            reserved_for_system,
-            hard_limit_ratio: 1.0,
-        },
+        token_budget: resolve_token_budget(window, max_tokens as usize),
     })
 }
 

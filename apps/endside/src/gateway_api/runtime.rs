@@ -30,6 +30,7 @@ const TURN_SETTLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from
 
 pub(super) struct PendingStreamDone {
     pub(super) prompt_tokens: u64,
+    pub(super) prompt_tokens_stale: bool,
     /// Visible output tokens (provider completion minus reasoning).
     pub(super) completion_tokens: u64,
     /// Reasoning/thinking tokens (zero when unreported).

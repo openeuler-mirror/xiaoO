@@ -1661,6 +1661,7 @@ fn terminal_from_outcome(outcome: AgentOutcome, loop_state: &LoopStateSnapshot) 
         result: AppTurnResult {
             total_token_usage: token_usage.clone(),
             last_token_usage: loop_state.last_token_usage.clone(),
+            last_token_usage_stale: loop_state.last_token_usage_stale,
             cache_write_tokens: loop_state.last_token_usage.cache_write_tokens as u64,
             raw_reply: reply.clone(),
             visible_reply: reply.clone(),

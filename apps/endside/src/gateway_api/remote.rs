@@ -154,6 +154,9 @@ enum RemoteSseEvent {
         turn_count: u32,
         total_tokens: usize,
         prompt_tokens: u64,
+        /// Absent on older daemons — treated as fresh.
+        #[serde(default)]
+        prompt_tokens_stale: bool,
         completion_tokens: u64,
         #[serde(default)]
         reasoning_tokens: u64,
@@ -1166,6 +1169,7 @@ async fn handle_remote_event(
         RemoteSseEvent::Done {
             total_tokens,
             prompt_tokens,
+            prompt_tokens_stale,
             completion_tokens,
             reasoning_tokens,
             cached_tokens,
@@ -1192,6 +1196,7 @@ async fn handle_remote_event(
             }
             let _ = updates_tx.send(SessionTurnUpdate::Done {
                 prompt_tokens,
+                prompt_tokens_stale,
                 completion_tokens,
                 reasoning_tokens,
                 total_tokens: total_tokens as u64,

@@ -9,11 +9,11 @@ use crate::input::LoopStopRule;
 use agent_types::tool::RawToolOutcome;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use agent_contracts::context::budget::TokenBudgetPolicy;
+use agent_contracts::context::budget::{RequestEstimate, TokenBudgetPolicy, TokenEstimator};
 use agent_contracts::tool::{ToolExecutor, ToolFilter, ToolRegistry, ToolSpecView};
 use agent_contracts::{
-    CompressionPipeline, LlmProvider, PromptBuilder, ProviderCapabilities, RuntimeView,
-    SkillRegistry,
+    CompressionPipeline, LlmProvider, PromptBuilder, ProviderCapabilities, RequestTokenCaliber,
+    RuntimeView, SkillRegistry,
 };
 use agent_llm::LlmRequestExt;
 use agent_types::common::ids::{ToolId, ToolName};

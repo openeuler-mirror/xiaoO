@@ -270,6 +270,7 @@ impl GatewayRuntime {
                 }
                 SessionTurnUpdate::Done {
                     prompt_tokens,
+                    prompt_tokens_stale,
                     completion_tokens,
                     reasoning_tokens,
                     total_tokens,
@@ -280,6 +281,7 @@ impl GatewayRuntime {
                 } => {
                     self.pending_stream_done = Some(PendingStreamDone {
                         prompt_tokens,
+                        prompt_tokens_stale,
                         completion_tokens,
                         reasoning_tokens,
                         total_tokens,
@@ -1028,13 +1030,14 @@ impl GatewayRuntime {
             .ok()
             .is_some_and(|mut turn_clock| turn_clock.take_dispatched())
         {
-            let (input_context_tokens, input_context_tokens_estimated) = if done.prompt_tokens > 0 {
-                (done.prompt_tokens, false)
-            } else if done.estimated_input_tokens > 0 {
-                (done.estimated_input_tokens, true)
-            } else {
-                (0, false)
-            };
+            let (input_context_tokens, input_context_tokens_estimated) =
+                if !done.prompt_tokens_stale && done.prompt_tokens > 0 {
+                    (done.prompt_tokens, false)
+                } else if done.estimated_input_tokens > 0 {
+                    (done.estimated_input_tokens, true)
+                } else {
+                    (0, false)
+                };
             state.status_panel.update_metrics(
                 done.prompt_tokens,
                 done.completion_tokens,

@@ -19,6 +19,7 @@ impl OperationExec for MockExec {
             exit_code: Some(0),
             timed_out: false,
             stopped_early: false,
+            stream_truncated: false,
         })
     }
 }

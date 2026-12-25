@@ -861,6 +861,7 @@ async fn open_session_preserves_imported_loop_state() {
             .await;
     seeded.loop_state = Some(LoopStateSnapshot {
         last_token_usage: Default::default(),
+        last_token_usage_stale: false,
         session_id: "s-import".to_string(),
         messages: Arc::new(imported_messages.clone()),
         turn_count: 1,

@@ -1348,7 +1348,7 @@ async fn checkpoint_classifies_boundary_once_before_restoring_turn_and_history()
         } else {
             vec![saved[0].clone()]
         };
-        assert_eq!(*state.messages.read(), expected);
+        assert_eq!(without_token_cache(state.messages.read().clone()), expected);
         assert_eq!(turn, 7);
     }
 }
@@ -1840,5 +1840,17 @@ async fn checkpoint_defers_save_and_restore_until_all_tool_results_arrive() {
         .await
         .unwrap();
     assert!(driver.flush(&mut state, &mut 2).await);
-    assert_eq!(*state.messages.read(), completed);
+    assert_eq!(
+        without_token_cache(state.messages.read().clone()),
+        completed
+    );
+}
+
+/// A restore re-prices every message with the current estimator, so history
+/// comparisons must ignore the derived per-message token cache.
+fn without_token_cache(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    for message in messages.iter_mut() {
+        message.estimated_tokens = None;
+    }
+    messages
 }

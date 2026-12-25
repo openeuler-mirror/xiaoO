@@ -80,6 +80,7 @@ impl ContextState {
         state.last_token_usage = self.loop_state.last_token_usage.clone();
         state.compression_meta = self.loop_state.compression_meta.clone();
         state.kv_cache_map = self.loop_state.kv_cache_map.clone();
+        state.reset_token_calibration();
         // L2 发现账本随 LoopStateSnapshot 携带：restore 是历史回滚点，账本
         // 必须与回滚后的消息历史一致（提示消息与账本记录同源于快照）
         state.skill_hint_sent = self.loop_state.skill_hint_sent.clone();

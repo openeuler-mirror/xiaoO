@@ -13,13 +13,13 @@
 
 use std::sync::Arc;
 
-use agent_contracts::CompressionPipeline;
+use agent_contracts::{CompressionPipeline, UnifiedTokenEstimator};
 use agent_types::CompletionConfig;
 use llm_client::{BackgroundStreamBudget, LlmProviderWrapper};
 
 use crate::{
-    CompactResult, ContextManager, ContextManagerConfig, ContextThresholds, RoughTokenEstimator,
-    RoughTokenEstimatorConfig, SummaryCompressionBudget,
+    CompactResult, ContextManager, ContextManagerConfig, ContextThresholds,
+    SummaryCompressionBudget,
 };
 
 /// Optional overrides for every field the user may set under `[compact]`.
@@ -55,33 +55,6 @@ pub fn default_summary_llm_attempt_timeout_secs() -> u64 {
 pub const MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS: u64 =
     BackgroundStreamBudget::max_attempt_timeout().as_secs();
 
-// --- Estimator tuning (mirrors the original local-CLI values) --------------
-
-const ESTIMATOR_CHARS_PER_TOKEN: usize = 4;
-const ESTIMATOR_MESSAGE_OVERHEAD: usize = 4;
-const ESTIMATOR_TOOL_USE_OVERHEAD: usize = 8;
-const ESTIMATOR_TOOL_RESULT_OVERHEAD: usize = 8;
-const ESTIMATOR_IMAGE_BLOCK_OVERHEAD: usize = 256;
-const ESTIMATOR_DOCUMENT_BLOCK_OVERHEAD: usize = 256;
-
-/// Build a [`RoughTokenEstimator`] with the same tuning the default
-/// compression pipeline uses.
-///
-/// Off-path callers that only need a token *estimate* (for example the TUI's
-/// `/btw` budget pre-check) must not duplicate the constants above — that is
-/// exactly how the estimator tuning would silently drift apart between the
-/// compression pipeline and the caller.
-pub fn default_token_estimator() -> CompactResult<RoughTokenEstimator> {
-    RoughTokenEstimator::try_new(RoughTokenEstimatorConfig {
-        chars_per_token: ESTIMATOR_CHARS_PER_TOKEN,
-        message_overhead_tokens: ESTIMATOR_MESSAGE_OVERHEAD,
-        tool_use_overhead_tokens: ESTIMATOR_TOOL_USE_OVERHEAD,
-        tool_result_overhead_tokens: ESTIMATOR_TOOL_RESULT_OVERHEAD,
-        image_block_overhead_tokens: ESTIMATOR_IMAGE_BLOCK_OVERHEAD,
-        document_block_overhead_tokens: ESTIMATOR_DOCUMENT_BLOCK_OVERHEAD,
-    })
-}
-
 /// Build a real [`ContextManager`] compression pipeline from `overrides`
 /// (user-supplied) layered on top of the defaults above.
 ///
@@ -94,7 +67,7 @@ pub fn build_context_manager(
 ) -> CompactResult<Arc<dyn CompressionPipeline>> {
     let ov = overrides.cloned().unwrap_or_default();
 
-    let estimator = Arc::new(default_token_estimator()?);
+    let estimator = Arc::new(UnifiedTokenEstimator::new());
 
     let (config, completion) = resolve_settings(&ov);
     let cm = ContextManager::new(estimator, config, llm_provider, completion)?;

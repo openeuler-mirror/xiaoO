@@ -58,6 +58,9 @@ pub struct AppTurnResult {
     pub total_token_usage: agent_types::outcome::TokenUsage,
     /// Latest request; legacy flat fields below retain their context-window semantics.
     pub last_token_usage: agent_types::outcome::TokenUsage,
+    /// Real usage of a history that no longer exists; occupancy is
+    /// `estimated_input_tokens`.
+    pub last_token_usage_stale: bool,
     pub prompt_tokens: u64,
     /// Provider completion tokens for the latest request — INCLUDES
     /// reasoning tokens (OpenAI `completion_tokens` semantics). External

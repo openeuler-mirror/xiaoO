@@ -1,10 +1,9 @@
-use agent_contracts::{PromptBuildInput, PromptBuilder, ToolSpecView};
+use agent_contracts::{
+    PromptBuildInput, PromptBuilder, TokenEstimator, ToolSpecView, UnifiedTokenEstimator,
+};
 use agent_llm::ChatMessageExt;
 use agent_types::context::prompt::{PromptBuildError, PromptBuildResult};
-use agent_types::{
-    ChatMessage, ContentBlock, LlmRequest, MessageRole, ReasoningEffort, ResponseFormat, Tool,
-    ToolChoice,
-};
+use agent_types::{ChatMessage, LlmRequest, MessageRole, ReasoningEffort, Tool};
 use async_trait::async_trait;
 
 use crate::compose::compose_system_sections;
@@ -87,8 +86,11 @@ impl PromptBuilderImpl {
             reasoning_effort: ReasoningEffort::Default,
         };
 
+        let request_estimate = UnifiedTokenEstimator::new().estimate_request(&request);
+
         Ok(PromptBuildResult {
-            estimated_input_tokens: estimate_request_size(&request),
+            estimated_input_tokens: request_estimate.total_tokens(),
+            request_estimate,
             request,
             system_parts,
         })
@@ -148,65 +150,6 @@ fn project_tools(visible_tools: &[std::sync::Arc<dyn ToolSpecView>]) -> Vec<Tool
         .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     tools
-}
-
-fn estimate_request_size(request: &LlmRequest) -> usize {
-    let message_size = request
-        .messages
-        .iter()
-        .map(|message| {
-            message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => text.len(),
-                    ContentBlock::ToolUse {
-                        call_id,
-                        tool_name,
-                        input,
-                    } => {
-                        call_id.len()
-                            + tool_name.len()
-                            + serde_json::to_string(input).unwrap_or_default().len()
-                    }
-                    ContentBlock::ToolResult {
-                        call_id,
-                        tool_name,
-                        output,
-                        ..
-                    } => call_id.len() + tool_name.len() + output.len(),
-                    ContentBlock::Image { description }
-                    | ContentBlock::Document { description } => description.len(),
-                })
-                .sum::<usize>()
-        })
-        .sum::<usize>();
-
-    let tool_size = request
-        .tools
-        .iter()
-        .map(|tool| {
-            tool.name.len()
-                + tool.description.len()
-                + serde_json::to_string(&tool.parameters)
-                    .unwrap_or_default()
-                    .len()
-        })
-        .sum::<usize>();
-
-    let response_format_size = match &request.response_format {
-        ResponseFormat::Text | ResponseFormat::JsonObject => 0,
-        ResponseFormat::JsonSchema { schema, .. } => {
-            serde_json::to_string(schema).unwrap_or_default().len()
-        }
-    };
-
-    let tool_choice_size = match &request.tool_choice {
-        ToolChoice::Auto | ToolChoice::Required | ToolChoice::None => 0,
-        ToolChoice::Specific(name) => name.len(),
-    };
-
-    message_size + tool_size + response_format_size + tool_choice_size
 }
 
 #[cfg(test)]

@@ -182,6 +182,8 @@ struct McpUsage {
     /// Input tokens reported for this turn.
     #[schemars(schema_with = "nonnegative_integer_schema")]
     prompt_tokens: u64,
+    /// `prompt_tokens` describes a history that no longer exists.
+    prompt_tokens_stale: bool,
     /// Visible output tokens: provider completion tokens minus reasoning
     /// tokens (zero reasoning reported means all completion is visible).
     #[schemars(schema_with = "nonnegative_integer_schema")]
@@ -203,6 +205,7 @@ impl McpUsage {
     fn from_turn_result(result: &AppTurnResult) -> Self {
         Self {
             prompt_tokens: result.prompt_tokens,
+            prompt_tokens_stale: result.last_token_usage_stale,
             completion_tokens: result.visible_completion_tokens(),
             reasoning_tokens: result.reasoning_tokens,
             total_tokens: result.total_tokens,

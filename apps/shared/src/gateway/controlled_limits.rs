@@ -8,13 +8,13 @@ use compact::CompactionPolicy;
 use llm_client::{LlmProviderWrapper, RequestPolicy};
 use serde::Deserialize;
 
+use super::token_budget::resolve_token_budget;
+
 const DEFAULT_OUTPUT_RESERVE: usize = 2048;
 const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 const MIN_CONTEXT_WINDOW: u32 = 4096;
 const UNLIMITED_TURNS: u32 = 0;
 const DEFAULT_RETRY_COUNT: u32 = 3;
-const DEFAULT_RESERVED_FOR_SYSTEM: usize = 512;
-const DEFAULT_HARD_LIMIT_RATIO: f64 = 0.9;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -176,24 +176,20 @@ impl ControlledModelProfile {
     }
 
     pub(crate) fn token_budget(&self) -> TokenBudgetConfig {
-        TokenBudgetConfig {
-            total_budget: self.context_window() as usize,
-            reserved_for_output: self
-                .reserved_for_output
+        resolve_token_budget(
+            self.context_window() as usize,
+            self.reserved_for_output
                 .map_or(DEFAULT_OUTPUT_RESERVE, |tokens| tokens as usize),
-            reserved_for_system: DEFAULT_RESERVED_FOR_SYSTEM,
-            hard_limit_ratio: DEFAULT_HARD_LIMIT_RATIO,
-        }
+        )
     }
 
     pub fn validate_token_budget(&self) -> Result<()> {
         let budget = self.token_budget();
         ensure!(
-            CompactionPolicy::from_budget(&budget).history_limit()? > 0,
-            "context_window {} leaves no input history budget with reserved_for_output {} and system reserve {}",
+            CompactionPolicy::from_budget(&budget).input_budget()? > 0,
+            "context_window {} leaves no input budget with reserved_for_output {}",
             budget.total_budget,
             budget.reserved_for_output,
-            budget.reserved_for_system,
         );
         Ok(())
     }

@@ -166,8 +166,9 @@ struct FixedPromptBuilder;
 impl PromptBuilder for FixedPromptBuilder {
     async fn build(&self, input: PromptBuildInput) -> Result<PromptBuildResult, PromptBuildError> {
         Ok(PromptBuildResult {
-            estimated_input_tokens: input.messages.len(),
             request: LlmRequest::new(input.messages),
+            estimated_input_tokens: 0,
+            request_estimate: RequestEstimate::default(),
             system_parts: Vec::new(),
         })
     }
@@ -448,7 +449,7 @@ fn loop_stop_rule_matches_only_configured_successful_tool() {
     let input = AgentLoopInput::new("plan").with_stop_rules([LoopStopRule::AfterSuccessfulTool {
         tool_name: "todo_write".to_string(),
     }]);
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
     let ctx = loop_context(
         runtime.snapshot(),
         &mut loop_state,
@@ -709,7 +710,7 @@ async fn retry_exhaustion_ends_turn_until_new_user_input() {
     assert_eq!(raw.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
-fn long_tool_history(estimator: &TokenEstimator) -> Vec<ChatMessage> {
+fn long_tool_history(estimator: &UnifiedTokenEstimator) -> Vec<ChatMessage> {
     (0..6)
         .map(|i| {
             let mut message = ChatMessage::new(
@@ -737,7 +738,7 @@ fn loop_context<'a>(
     snapshot: RuntimeSnapshot,
     state: &'a mut LoopState,
     input: AgentLoopInput,
-    estimator: &'a TokenEstimator,
+    estimator: &'a UnifiedTokenEstimator,
 ) -> LoopContext<'a> {
     LoopContext {
         snapshot,
@@ -758,7 +759,7 @@ fn loop_context<'a>(
 #[tokio::test]
 async fn completed_request_releases_prompt_but_keeps_input_estimate() {
     let runtime = test_runtime(wrapped(Arc::new(StreamingTestProvider::new())));
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
     let mut state = LoopState::new("request-release".into());
     state.messages.write().push(ChatMessage::user("task"));
     let mut snapshot = runtime.snapshot();
@@ -807,70 +808,89 @@ fn compression_trigger_is_forced() {
     assert!(CompressionTrigger::PreCheckExceeded.is_forced());
 }
 
-#[tokio::test]
-async fn repeated_forced_precheck_preserves_history_when_pipeline_is_noop() {
+#[test]
+fn request_level_analysis_counts_system_and_tools() {
     let provider = wrapped(Arc::new(StreamingTestProvider::new()));
-    let runtime = test_runtime(provider.clone());
-    let mut snapshot = runtime.snapshot();
+    let mut snapshot = test_runtime(provider.clone()).snapshot();
     snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
-    let estimator = TokenEstimator::new();
-    let mut state = LoopState::new("precheck-session".into());
-    let mut original = long_tool_history(&estimator);
-    *state.messages.write() = original.clone();
-    // The pre-check accounts for system/tools; the pipeline deliberately
-    // analyzes history only. Keep the latter below its summary threshold.
     let budget = TokenBudgetConfig {
-        total_budget: 50_000,
+        total_budget: 8_000,
         reserved_for_output: 512,
         reserved_for_system: 256,
         hard_limit_ratio: 1.0,
     };
-    snapshot.system_prompt = Arc::from("s".repeat(100_000));
-    snapshot.token_budget_config = budget.clone();
     snapshot.token_budget_policy = Arc::new(FixedBudgetPolicy::new(budget));
-    assert!(!snapshot
+    let history = vec![ChatMessage::user("hello")];
+
+    let history_only = snapshot
         .compression_pipeline
-        .analyze(&original, &*snapshot.token_budget_policy)
-        .needs_compression());
-    let mut ctx = loop_context(
-        snapshot,
-        &mut state,
-        AgentLoopInput::new("task"),
-        &estimator,
+        .analyze(&history, &*snapshot.token_budget_policy);
+    let with_fixed = snapshot.compression_pipeline.analyze_request(
+        &RequestEstimate {
+            system_tokens: 6_000,
+            tools_tokens: 500,
+            history_tokens: history_only.history_tokens,
+        },
+        &*snapshot.token_budget_policy,
     );
-    for turn in 1..=3 {
-        ctx.turn = TurnState::new(turn);
-        assert!(
-            estimator.estimate_input_tokens(
-                &ctx.snapshot.system_prompt,
-                0,
-                &ctx.state.messages.read()
-            ) > ctx.snapshot.token_budget_config.total_budget
-                - ctx.snapshot.token_budget_config.reserved_for_output
-                - ctx.snapshot.token_budget_config.reserved_for_system
-        );
-        pre_check_token_budget(&mut ctx, &estimator).await.unwrap();
-        assert!(
-            *ctx.state.messages.read() == original,
-            "no-op compression must preserve the provider prefix"
-        );
-        let mut next = ChatMessage::user(format!("next turn {turn}"));
-        estimator.update_message_cache(&mut next);
-        original.push(next.clone());
-        ctx.state.messages.write().push(next);
+
+    assert!(
+        !history_only.needs_compression(),
+        "the history alone must stay below the threshold"
+    );
+    assert!(
+        with_fixed.needs_compression(),
+        "system + tools must count against the same budget the pre-check uses"
+    );
+    assert_eq!(with_fixed.fixed_tokens, 6_500);
+    assert_eq!(
+        with_fixed.estimated_tokens,
+        with_fixed.history_tokens + 6_500
+    );
+}
+
+#[test]
+fn calibration_anchor_only_scales_estimates_up() {
+    let estimate = RequestEstimate {
+        system_tokens: 100,
+        tools_tokens: 50,
+        history_tokens: 1_000,
+    };
+    let anchor = |real_prompt_tokens| {
+        Some(TokenCalibration {
+            real_prompt_tokens,
+            estimated_input_tokens: 1_150,
+        })
+    };
+
+    assert_eq!(
+        calibrated_estimate(None, estimate),
+        (estimate, EstimateSource::Estimate, 1.0)
+    );
+    assert_eq!(
+        calibrated_estimate(anchor(2_300), estimate),
+        (estimate.scaled(2.0), EstimateSource::Mixed, 2.0)
+    );
+    assert_eq!(
+        calibrated_estimate(anchor(500), estimate),
+        (estimate, EstimateSource::Real, 1.0),
+        "a real usage below the estimate is not a discount"
+    );
+    for factor in [1.0, 0.5, f64::NAN] {
+        assert_eq!(estimate.scaled(factor), estimate);
     }
 }
 
 #[test]
 fn pruning_invalidates_cached_message_estimates_and_is_idempotent() {
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
     let mut messages = long_tool_history(&estimator);
-    let before = estimator.estimate_history_messages(&messages);
+    let before = estimator.estimate_messages_tokens(&messages);
     prune_stale_tool_output(&mut messages);
     for message in &mut messages {
         estimator.update_message_cache(message);
     }
-    let after = estimator.estimate_history_messages(&messages);
+    let after = estimator.estimate_messages_tokens(&messages);
     assert!(
         after < before,
         "pruned messages must not retain their old token counts"
@@ -881,7 +901,7 @@ fn pruning_invalidates_cached_message_estimates_and_is_idempotent() {
         estimator.update_message_cache(message);
     }
     assert_eq!(messages, pruned);
-    assert_eq!(estimator.estimate_history_messages(&messages), after);
+    assert_eq!(estimator.estimate_messages_tokens(&messages), after);
 }
 
 struct CompactSummaryProvider {
@@ -947,7 +967,7 @@ impl LlmProvider for CompactSummaryProvider {
 
 #[tokio::test]
 async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
-    let warning = 1300;
+    let warning = 1400;
     for (trigger, size, cancelled, changed) in [
         (CompressionTrigger::Automatic, warning, false, false),
         (CompressionTrigger::Automatic, warning, false, true),
@@ -960,7 +980,7 @@ async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
         let provider = wrapped(model.clone());
         let mut snapshot = test_runtime(provider.clone()).snapshot();
         snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
-        let estimator = TokenEstimator::new();
+        let estimator = UnifiedTokenEstimator::new();
         let mut state = LoopState::new("history".into());
         let mut original = vec![ChatMessage::user("x".repeat(size)); 8];
         *state.messages.write() = original.clone();
@@ -979,7 +999,12 @@ async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
                 ctx.state.messages.write()[1] = original[1].clone();
             }
             ctx.snapshot.system_prompt = Arc::from("s".repeat(4096));
-            pre_check_token_budget(&mut ctx, &estimator)
+            ctx.turn.request_estimate = Some(RequestEstimate {
+                system_tokens: estimator.estimate_text_tokens(&ctx.snapshot.system_prompt),
+                history_tokens: estimator.estimate_messages_tokens(&ctx.state.messages.read()),
+                ..RequestEstimate::default()
+            });
+            pre_check_token_budget(&mut ctx)
                 .await
                 .unwrap_err()
         } else {
@@ -1008,7 +1033,7 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
     };
     snapshot.token_budget_config = budget.clone();
     snapshot.token_budget_policy = Arc::new(FixedBudgetPolicy::new(budget));
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
     let mut state = LoopState::new("summary-session".into());
     let mut messages = vec![ChatMessage::user("original task")];
     for i in 0..4 {
@@ -1070,12 +1095,28 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
         uncached.estimated_tokens = None;
         assert_eq!(
             message.estimated_tokens,
-            Some(estimator.estimate_message(&uncached))
+            Some(estimator.estimate_message_tokens(&uncached))
         );
     }
 }
 
 struct BookkeepingOnlyPipeline;
+
+fn bookkeeping_analysis(estimate: RequestEstimate) -> agent_types::compression::ContextAnalysis {
+    let estimated = estimate.total_tokens();
+    agent_types::compression::ContextAnalysis {
+        severity: agent_types::compression::ContextSeverity::Normal,
+        estimated_tokens: estimated,
+        should_compact: false,
+        available_tokens: 100_000,
+        usage_ratio: estimated as f64 / 100_000.0,
+        history_tokens: estimate.history_tokens,
+        fixed_tokens: estimate.fixed_tokens(),
+        input_budget: 100_000,
+        estimate_source: EstimateSource::Estimate,
+        calibration_factor: 1.0,
+    }
+}
 
 #[async_trait]
 impl CompressionPipeline for BookkeepingOnlyPipeline {
@@ -1084,15 +1125,18 @@ impl CompressionPipeline for BookkeepingOnlyPipeline {
         messages: &[ChatMessage],
         _: &dyn TokenBudgetPolicy,
     ) -> agent_types::compression::ContextAnalysis {
-        let estimated = TokenEstimator::new().estimate_history_messages(messages);
-        agent_types::compression::ContextAnalysis {
-            severity: agent_types::compression::ContextSeverity::Normal,
-            estimated_tokens: estimated,
-            should_compact: false,
-            total_tokens: estimated,
-            available_tokens: 100_000,
-            usage_ratio: estimated as f64 / 100_000.0,
-        }
+        bookkeeping_analysis(RequestEstimate {
+            history_tokens: UnifiedTokenEstimator::new().estimate_messages_tokens(messages),
+            ..RequestEstimate::default()
+        })
+    }
+
+    fn analyze_request(
+        &self,
+        estimate: &RequestEstimate,
+        _: &dyn TokenBudgetPolicy,
+    ) -> agent_types::compression::ContextAnalysis {
+        bookkeeping_analysis(*estimate)
     }
 
     async fn compress(
@@ -1100,6 +1144,8 @@ impl CompressionPipeline for BookkeepingOnlyPipeline {
         messages: &[ChatMessage],
         _: &dyn TokenBudgetPolicy,
         meta: &agent_types::compression::CompressionMeta,
+        _force: bool,
+        _request: Option<&RequestTokenCaliber>,
     ) -> Result<CompressedView, agent_contracts::CompressionError> {
         let mut messages = messages.to_vec();
         for message in &mut messages {
@@ -1124,7 +1170,7 @@ async fn forced_compression_preserves_tool_output_after_bookkeeping_changes() {
     let runtime = test_runtime(provider);
     let mut snapshot = runtime.snapshot();
     snapshot.compression_pipeline = Arc::new(BookkeepingOnlyPipeline);
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
     let original = long_tool_history(&estimator);
     let mut state = LoopState::new("bookkeeping-session".into());
     *state.messages.write() = original.clone();

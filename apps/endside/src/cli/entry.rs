@@ -779,6 +779,7 @@ fn json_response(
                 "token_scope": "agent_task",
                 "total": total,
                 "last": last,
+                "last_stale": result.last_token_usage_stale,
             }
         }
     })

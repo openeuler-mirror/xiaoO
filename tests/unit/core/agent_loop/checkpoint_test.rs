@@ -581,10 +581,11 @@ async fn checkpoint_idle_restore_preserves_new_input_or_replays_final_step() {
                     .messages
                     .iter()
                     .filter(|message| message.role != MessageRole::System)
+                    .cloned()
                     .collect();
                 assert_eq!(
-                    &history[..expected_history.len()],
-                    &expected_history.iter().collect::<Vec<_>>()
+                    without_token_cache(history[..expected_history.len()].to_vec()),
+                    expected_history.to_vec()
                 );
                 if running {
                     assert_eq!(history.len(), 3);
@@ -610,7 +611,10 @@ async fn checkpoint_idle_restore_preserves_new_input_or_replays_final_step() {
                 run_agent_loop(&runtime, &mut state, input).await.unwrap();
                 let requests = requests.lock().unwrap();
                 let history = &requests.last().unwrap().messages;
-                assert_eq!(&history[..saved_history.len()], &saved_history);
+                assert_eq!(
+                    without_token_cache(history[..saved_history.len()].to_vec()),
+                    saved_history
+                );
                 assert_eq!(history.len(), saved_history.len() + 1);
                 assert_eq!(history.last().unwrap().text_content(), Some("second input"));
             }
@@ -626,7 +630,10 @@ async fn checkpoint_idle_restore_preserves_new_input_or_replays_final_step() {
                 .await
                 .unwrap();
             driver.flush(&mut state, &mut 1).await;
-            assert_eq!(*state.messages.read(), saved_history);
+            assert_eq!(
+                without_token_cache(state.messages.read().clone()),
+                saved_history
+            );
         }
     }
 }
@@ -912,9 +919,18 @@ async fn checkpoint_exit_restore_returns_reply_from_restored_history() {
                 saved_answer
             };
             assert_eq!(reply.as_deref(), expected, "{exit}");
-            assert_eq!(messages, saved_history);
+            assert_eq!(without_token_cache(messages), saved_history);
             assert_eq!(turn_count, 0);
             assert_eq!(estimated, 0);
         }
     }
+}
+
+/// A restore re-prices every message with the current estimator, so history
+/// comparisons must ignore the derived per-message token cache.
+fn without_token_cache(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    for message in messages.iter_mut() {
+        message.estimated_tokens = None;
+    }
+    messages
 }

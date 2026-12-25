@@ -40,6 +40,10 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 use crate::plan::TodoSnapshotItem;
 
 /// A single event in the SSE stream. `agent_id` distinguishes the main
@@ -149,6 +153,10 @@ pub enum RuntimeSseEvent {
         turn_count: u32,
         total_tokens: usize,
         prompt_tokens: u64,
+        /// `prompt_tokens` describes a history that no longer exists; occupancy
+        /// is `estimated_input_tokens`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        prompt_tokens_stale: bool,
         /// Visible output tokens: provider `completion_tokens` minus
         /// `reasoning_tokens` (opencode `tokens_output` semantics).
         completion_tokens: u64,
