@@ -27,7 +27,7 @@ pub struct MemoryAutomationConfig {
     pub recall_top_k: usize,
     #[serde(default = "default_token_budget")]
     pub recall_token_budget: usize,
-    #[serde(default)]
+    #[serde(default = "default_context_messages")]
     pub context_messages: usize,
     #[serde(default = "default_queue_path")]
     pub queue_path: PathBuf,
@@ -40,23 +40,36 @@ pub struct MemoryAutomationConfig {
     #[serde(default)]
     pub allowed_agent_roles: Vec<String>,
 }
+/// Defaults for `[memory_automation]`; the daemon config schema reads these
+/// same constants so the advertised defaults cannot drift from the runtime.
+pub const DEFAULT_RECALL_TOP_K: usize = 5;
+pub const DEFAULT_RECALL_TOKEN_BUDGET: usize = 512;
+pub const DEFAULT_CONTEXT_MESSAGES: usize = 0;
+pub const DEFAULT_QUEUE_PATH: &str = "memory-automation-queue.jsonl";
+pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+pub const DEFAULT_MAX_RETRIES: u32 = 5;
+pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 250;
+
 fn default_top_k() -> usize {
-    5
+    DEFAULT_RECALL_TOP_K
 }
 fn default_token_budget() -> usize {
-    512
+    DEFAULT_RECALL_TOKEN_BUDGET
+}
+fn default_context_messages() -> usize {
+    DEFAULT_CONTEXT_MESSAGES
 }
 fn default_queue_capacity() -> usize {
-    256
+    DEFAULT_QUEUE_CAPACITY
 }
 fn default_max_retries() -> u32 {
-    5
+    DEFAULT_MAX_RETRIES
 }
 fn default_backoff_ms() -> u64 {
-    250
+    DEFAULT_RETRY_BACKOFF_MS
 }
 fn default_queue_path() -> PathBuf {
-    PathBuf::from("memory-automation-queue.jsonl")
+    PathBuf::from(DEFAULT_QUEUE_PATH)
 }
 #[cfg(not(test))]
 fn lock_wait_timeout() -> Duration {
@@ -73,7 +86,7 @@ impl Default for MemoryAutomationConfig {
             server: String::new(),
             recall_top_k: default_top_k(),
             recall_token_budget: default_token_budget(),
-            context_messages: 0,
+            context_messages: DEFAULT_CONTEXT_MESSAGES,
             queue_path: default_queue_path(),
             queue_capacity: default_queue_capacity(),
             max_retries: default_max_retries(),

@@ -1,6 +1,7 @@
 use super::memory_automation::{
     ingest_args, recall_args, render_memory_context, CompletedTurnIngest, DurableIngestQueue,
-    MemoryAutomationError, RecallMemory, TurnMemoryContext,
+    MemoryAutomationConfig, MemoryAutomationError, RecallMemory, TurnMemoryContext,
+    DEFAULT_CONTEXT_MESSAGES,
 };
 use serde_json::json;
 use std::future::Future;
@@ -12,6 +13,13 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
+
+#[test]
+fn missing_context_messages_uses_shared_default() {
+    let config: MemoryAutomationConfig = toml::from_str("").unwrap();
+
+    assert_eq!(config.context_messages, DEFAULT_CONTEXT_MESSAGES);
+}
 
 // Queue semantics use virtual time: filesystem and worker scheduling latency
 // must not consume the 200 ms admission budget. Contention tests still advance

@@ -20,6 +20,10 @@ use hook::framework::HookerRegistryBuilderImpl;
 use hook::{resolve_hook_point_category, HookPointCategory, HookerRegistryBuilder};
 use serde::Serialize;
 
+/// Default `[hooker].max_prompt_chain_depth`, re-exported from agent-types so
+/// the daemon schema and runtime share one value.
+pub use agent_types::hook::config::boot_configs::DEFAULT_MAX_PROMPT_CHAIN_DEPTH;
+
 #[derive(Debug, Serialize)]
 pub struct HookCatalogReport {
     pub schema_version: u32,

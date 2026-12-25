@@ -12,6 +12,9 @@ const DEFAULT_OUTPUT_RESERVE: usize = 2048;
 const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 const MIN_CONTEXT_WINDOW: u32 = 4096;
 const UNLIMITED_TURNS: u32 = 0;
+const DEFAULT_RETRY_COUNT: u32 = 3;
+const DEFAULT_RESERVED_FOR_SYSTEM: usize = 512;
+const DEFAULT_HARD_LIMIT_RATIO: f64 = 0.9;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -28,7 +31,7 @@ pub struct ControlledLimits {
 impl Default for ControlledLimits {
     fn default() -> Self {
         Self {
-            retry_count: 3,
+            retry_count: DEFAULT_RETRY_COUNT,
             llm_attempt_timeout_ms: None,
             llm_total_timeout_ms: None,
             summary_llm_max_tokens: None,
@@ -178,8 +181,8 @@ impl ControlledModelProfile {
             reserved_for_output: self
                 .reserved_for_output
                 .map_or(DEFAULT_OUTPUT_RESERVE, |tokens| tokens as usize),
-            reserved_for_system: 512,
-            hard_limit_ratio: 0.9,
+            reserved_for_system: DEFAULT_RESERVED_FOR_SYSTEM,
+            hard_limit_ratio: DEFAULT_HARD_LIMIT_RATIO,
         }
     }
 

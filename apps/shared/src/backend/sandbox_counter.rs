@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub(crate) const MAX_ACTIVE_SANDBOXES_PER_KEY: usize = 20;
+pub const MAX_ACTIVE_SANDBOXES_PER_KEY: usize = 20;
 
 /// How long a pending reservation is considered valid. Reservations older
 /// than this are garbage-collected on load, reclaiming slots leaked by

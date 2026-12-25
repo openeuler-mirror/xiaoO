@@ -294,8 +294,13 @@ pub fn load_json_servers(
     let Some(path) = resolve_json_config_path(explicit_path, workspace, home) else {
         return Ok(Vec::new());
     };
-    let content = std::fs::read_to_string(&path).map_err(|source| McpConfigError::Read {
-        path: path.clone(),
+    load_json_servers_from_path(&path)
+}
+
+/// Load MCP servers from a JSON config path that has already been resolved.
+pub fn load_json_servers_from_path(path: &Path) -> Result<Vec<McpServerConfig>, McpConfigError> {
+    let content = std::fs::read_to_string(path).map_err(|source| McpConfigError::Read {
+        path: path.to_path_buf(),
         source,
     })?;
     parse_mcp_json_at(&content, path.display().to_string()).map(|section| section.servers)

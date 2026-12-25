@@ -10,6 +10,11 @@ use tower_governor::{
 /// Convenience type alias hiding tower-governor generics.
 pub type RateLimitLayer = GovernorLayer<PeerIpKeyExtractor, NoOpMiddleware>;
 
+/// Defaults for `[http.rate_limit]` and route overrides.
+pub(crate) const DEFAULT_RATE_LIMIT_ENABLED: bool = true;
+pub(crate) const DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND: u32 = 2;
+pub(crate) const DEFAULT_RATE_LIMIT_BURST: u32 = 10;
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RateLimitConfig {
     #[serde(default = "default_enabled")]
@@ -34,21 +39,21 @@ pub struct RouteRateLimitOverride {
 }
 
 fn default_enabled() -> bool {
-    true
+    DEFAULT_RATE_LIMIT_ENABLED
 }
 fn default_rps() -> u32 {
-    2
+    DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND
 }
 fn default_burst() -> u32 {
-    10
+    DEFAULT_RATE_LIMIT_BURST
 }
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            requests_per_second: 2,
-            burst: 10,
+            enabled: DEFAULT_RATE_LIMIT_ENABLED,
+            requests_per_second: DEFAULT_RATE_LIMIT_REQUESTS_PER_SECOND,
+            burst: DEFAULT_RATE_LIMIT_BURST,
             routes: BTreeMap::new(),
         }
     }
