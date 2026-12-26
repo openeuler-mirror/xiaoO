@@ -15,12 +15,17 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
+mod bounded_line;
 mod command_spec;
 mod pipe_drain;
 
+use self::bounded_line::{
+    read_bounded_line, trim_incomplete_utf8, LineRead, LINE_TRUNCATED_MARKER, MAX_LINE_BYTES,
+    MAX_STREAM_BYTES, STREAM_TRUNCATED_MARKER,
+};
 use self::command_spec::{build_command_spec, command_from_spec};
 use self::pipe_drain::{spawn_pipe_drainer, DRAIN_GRACE};
 
@@ -36,7 +41,20 @@ fn spawn_wait_timed_out() -> ExecResult {
         exit_code: None,
         timed_out: true,
         stopped_early: false,
+        stream_truncated: false,
     }
+}
+
+/// Append the stream-truncation marker when a pipe drainer discarded bytes.
+///
+/// The marker is deliberately part of the returned stream: callers that
+/// window large output (bash) keep it in the visible tail, and callers that
+/// pass output straight to the model still see that bytes were dropped.
+fn mark_truncated_stream(mut bytes: Vec<u8>, truncated: bool) -> Vec<u8> {
+    if truncated {
+        bytes.extend_from_slice(STREAM_TRUNCATED_MARKER.as_bytes());
+    }
+    bytes
 }
 
 impl LocalExec {
@@ -124,8 +142,20 @@ impl OperationExec for LocalExec {
         // reader below.
         let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut stdout_task = spawn_pipe_drainer(stdout, stdout_buf.clone());
-        let mut stderr_task = spawn_pipe_drainer(stderr, stderr_buf.clone());
+        let stdout_truncated = Arc::new(AtomicBool::new(false));
+        let stderr_truncated = Arc::new(AtomicBool::new(false));
+        let mut stdout_task = spawn_pipe_drainer(
+            stdout,
+            stdout_buf.clone(),
+            MAX_STREAM_BYTES,
+            stdout_truncated.clone(),
+        );
+        let mut stderr_task = spawn_pipe_drainer(
+            stderr,
+            stderr_buf.clone(),
+            MAX_STREAM_BYTES,
+            stderr_truncated.clone(),
+        );
 
         let (exit_code, timed_out) = if let Some(timeout_ms) = request.timeout_ms {
             match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
@@ -179,14 +209,22 @@ impl OperationExec for LocalExec {
         stdout_task.abort();
         stderr_task.abort();
 
-        let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
-        let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        let stdout = mark_truncated_stream(
+            std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner())),
+            stdout_truncated.load(Ordering::Relaxed),
+        );
+        let stderr = mark_truncated_stream(
+            std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner())),
+            stderr_truncated.load(Ordering::Relaxed),
+        );
 
         Ok(ExecResult {
             stdout,
             stderr,
             exit_code,
             timed_out,
+            stream_truncated: stdout_truncated.load(Ordering::Relaxed)
+                || stderr_truncated.load(Ordering::Relaxed),
             ..Default::default()
         })
     }
@@ -239,23 +277,49 @@ impl OperationExec for LocalExec {
             })?;
 
         let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut stderr_task = spawn_pipe_drainer(stderr, stderr_buf.clone());
+        let stderr_truncated = Arc::new(AtomicBool::new(false));
+        let mut stderr_task = spawn_pipe_drainer(
+            stderr,
+            stderr_buf.clone(),
+            MAX_STREAM_BYTES,
+            stderr_truncated.clone(),
+        );
 
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        let mut stream_bytes = 0usize;
 
         let mut stopped_early = false;
+        let mut stream_truncated = false;
         let line_loop = async {
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES).await {
+                    Ok(LineRead::Eof) => break,
+                    Ok(LineRead::Line { truncated }) => {
+                        if truncated {
+                            trim_incomplete_utf8(&mut line_buf);
+                        }
+                        let mut line = String::from_utf8_lossy(&line_buf).into_owned();
+                        // Match tokio `Lines`: a CRLF line reaches the sink
+                        // without the trailing `\r`.
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                        if truncated {
+                            line.push_str(LINE_TRUNCATED_MARKER);
+                        }
+                        stream_bytes = stream_bytes.saturating_add(line.len());
                         if !sink.on_line(&line) {
                             stopped_early = true;
                             break;
                         }
+                        if stream_bytes >= MAX_STREAM_BYTES {
+                            stopped_early = true;
+                            stream_truncated = true;
+                            break;
+                        }
                     }
-                    Ok(None) => break, // EOF
-                    Err(_) => break,   // pipe error — child likely dead
+                    Err(_) => break, // pipe error — child likely dead
                 }
             }
         };
@@ -293,7 +357,10 @@ impl OperationExec for LocalExec {
         let _ = timeout(DRAIN_GRACE, &mut stderr_task).await;
         stderr_task.abort();
 
-        let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        let stderr = mark_truncated_stream(
+            std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner())),
+            stderr_truncated.load(Ordering::Relaxed),
+        );
 
         Ok(ExecResult {
             output: Default::default(),
@@ -302,6 +369,7 @@ impl OperationExec for LocalExec {
             exit_code,
             timed_out,
             stopped_early,
+            stream_truncated,
         })
     }
 }
@@ -447,25 +515,45 @@ impl LocalExec {
         let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let mut stdout_task = spawn_pipe_drainer(stdout, stdout_buf.clone());
+        let stdout_truncated = Arc::new(AtomicBool::new(false));
+        let mut stdout_task = spawn_pipe_drainer(
+            stdout,
+            stdout_buf.clone(),
+            MAX_STREAM_BYTES,
+            stdout_truncated.clone(),
+        );
 
         // True while stderr_task may still relay AUTH_REQ events. Once it ends
         // the auth channel closes; the main loop stops polling it so a closed
         // channel can't busy-spin past the deadline timer.
         let auth_open = Arc::new(AtomicBool::new(true));
+        let stderr_truncated = Arc::new(AtomicBool::new(false));
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::channel::<AuthEvent>(16);
         let mut stderr_task = {
             let buf = stderr_buf.clone();
             let auth_open_flag = auth_open.clone();
+            let stderr_truncated_flag = stderr_truncated.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut bytes: Vec<u8> = Vec::new();
                 loop {
-                    bytes.clear();
-                    match reader.read_until(b'\n', &mut bytes).await {
-                        Ok(0) => break,
+                    match read_bounded_line(&mut reader, &mut bytes, MAX_LINE_BYTES).await {
+                        Ok(LineRead::Eof) => break,
+                        Ok(LineRead::Line { truncated }) => {
+                            if truncated {
+                                tracing::warn!(
+                                    "dyn-sandbox stderr line exceeded {} bytes; truncated",
+                                    MAX_LINE_BYTES
+                                );
+                                trim_incomplete_utf8(&mut bytes);
+                            }
+                            // `read_bounded_line` strips the newline, while
+                            // the AUTH_REQ parser historically received it.
+                            // Keep the old shape so downstream parsing and
+                            // logging stay byte-for-byte compatible.
+                            bytes.push(b'\n');
+                        }
                         Err(_) => break,
-                        Ok(_) => {}
                     }
                     // Reading raw bytes never fails on encoding; a line that
                     // isn't valid UTF-8 is dropped and reading continues, so a
@@ -498,10 +586,20 @@ impl LocalExec {
                             );
                         }
                     } else {
-                        // Regular stderr: buffer for the result.
-                        buf.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend_from_slice(line.as_bytes());
+                        // Regular stderr: buffer for the result, bounded by
+                        // the same cap as stdout. Keep draining the pipe so
+                        // the child is not killed by SIGPIPE.
+                        let mut buffer = buf.lock().unwrap_or_else(|e| e.into_inner());
+                        if buffer.len() >= MAX_STREAM_BYTES {
+                            stderr_truncated_flag.store(true, Ordering::SeqCst);
+                        } else {
+                            let remaining = MAX_STREAM_BYTES - buffer.len();
+                            let keep = line.len().min(remaining);
+                            buffer.extend_from_slice(&line.as_bytes()[..keep]);
+                            if keep < line.len() {
+                                stderr_truncated_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
                     }
                 }
                 auth_open_flag.store(false, Ordering::SeqCst);
@@ -594,8 +692,14 @@ impl LocalExec {
             crate::process_group::unregister_pgid(pgid);
         }
 
-        let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
-        let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        let stdout = mark_truncated_stream(
+            std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner())),
+            stdout_truncated.load(Ordering::Relaxed),
+        );
+        let mut stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        if stderr_truncated.load(Ordering::Relaxed) {
+            stderr.extend_from_slice(STREAM_TRUNCATED_MARKER.as_bytes());
+        }
 
         tracing::info!(
             "dyn-sandbox exec finished: exit_code={:?} timed_out={} stdout_bytes={} stderr_bytes={}",

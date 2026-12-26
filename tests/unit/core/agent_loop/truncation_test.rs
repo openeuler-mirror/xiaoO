@@ -182,4 +182,50 @@ mod truncate_tool_tests {
             preview.len()
         );
     }
+
+    /// A pathological tool result larger than the saved-output cap must be
+    /// persisted as head+tail with an explicit marker instead of writing the
+    /// full multi-hundred-MiB string to `~/.xiaoo/truncated_tool_output/`.
+    #[test]
+    fn saved_output_is_capped_at_head_and_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaoo-truncation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.txt");
+        let input = "x".repeat(MAX_SAVED_TOOL_OUTPUT_BYTES + 1024);
+
+        write_saved_tool_output(&path, &input).unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.len() <= MAX_SAVED_TOOL_OUTPUT_BYTES + 200,
+            "saved file must stay near the cap, got {} bytes",
+            saved.len()
+        );
+        assert!(
+            saved.contains("xiaoo: saved output truncated"),
+            "saved file must explain that it was capped"
+        );
+        assert!(saved.starts_with("xxxx"), "head must be preserved");
+        assert!(saved.ends_with("xxxx"), "tail must be preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Outputs within the cap are written verbatim.
+    #[test]
+    fn saved_output_within_cap_is_verbatim() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaoo-truncation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.txt");
+
+        write_saved_tool_output(&path, "hello\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

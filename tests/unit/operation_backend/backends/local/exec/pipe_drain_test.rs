@@ -2,8 +2,11 @@ use crate::backends::local::factory::local_backend;
 use crate::test_support::test_workspace_root;
 use agent_contracts::backend::capability::exec::LineSink;
 use agent_contracts::backend::{capability::exec::ExecRequest, BackendPath};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use super::spawn_pipe_drainer;
 
 /// Shared fixture for the pipe/streaming tests below: hold the process-group
 /// lock, create the workspace, and stand up a bash backend plus its
@@ -106,6 +109,41 @@ fn exec_captures_background_output_when_writer_exits_within_grace() {
     assert!(out.contains("done"), "stdout was: {out:?}");
     assert!(out.contains("bg-1"), "stdout was: {out:?}");
     assert!(out.contains("bg-3"), "stdout was: {out:?}");
+
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+// The non-streaming path used by the bash tool must also bound its stdout
+// buffer. Without this cap, `cat` on a multi-GiB file allocates the whole
+// file before `window_stream` gets a chance to truncate it.
+#[test]
+fn exec_caps_oversized_stdout_and_marks_truncation() {
+    let (_guard, root, workspace, backend, runtime) =
+        locked_bash_backend("xiaoo-pipe-", "stdout-cap");
+
+    let result = runtime
+        .block_on(backend.exec().exec(bash_request(
+            &workspace,
+            // 20 MB of 'A', over the 16 MiB stream budget.
+            "head -c 20000000 /dev/zero | tr '\\0' A",
+            30_000,
+        )))
+        .unwrap();
+
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        out.len() <= 16 * 1024 * 1024 + 200,
+        "stdout must stop at the 16 MiB cap plus the marker, got {} bytes",
+        out.len()
+    );
+    assert!(
+        out.contains("xiaoo: output truncated"),
+        "truncated stream must carry a visible marker"
+    );
+    assert!(
+        result.stream_truncated,
+        "buffered exec must report the hard stream cap"
+    );
 
     let _ = std::fs::remove_dir_all(root.as_path());
 }
@@ -237,4 +275,152 @@ fn exec_streaming_drains_to_eof_when_sink_never_stops() {
     assert_eq!(*guard, vec!["a", "b", "c"]);
 
     let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+// tokio `Lines` strips the `\r` of a CRLF line; `read_bounded_line` must
+// preserve that contract at the `exec_streaming` call site.
+#[test]
+fn exec_streaming_strips_crlf_before_handing_lines_to_sink() {
+    let (_guard, root, workspace, backend, runtime) = locked_bash_backend("xiaoo-stream-", "crlf");
+
+    let collector = Arc::new(AllLinesCollector {
+        kept: Mutex::new(Vec::new()),
+    });
+    let sink: Arc<dyn LineSink> = Arc::clone(&collector) as Arc<dyn LineSink>;
+
+    let result = runtime
+        .block_on(backend.exec().exec_streaming(
+            bash_request(&workspace, "printf 'a\\r\\nb\\r\\n'", 5_000),
+            sink,
+        ))
+        .unwrap();
+
+    assert_eq!(result.exit_code, Some(0));
+    let guard = collector.kept.lock().unwrap();
+    assert_eq!(
+        *guard,
+        vec!["a", "b"],
+        "CRLF must be normalized to bare lines"
+    );
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+// A single output line far larger than the 1 MiB per-line budget must be
+// delivered to the sink as a bounded prefix plus a truncation marker, not
+// allocated in full. This is the regression test for the task-5264 OOM:
+// GNU grep emitted a 354 MB single line, `BufReader::lines()` allocated all
+// of it, and xiaoO aborted on a 1.3 GB allocation.
+#[test]
+fn exec_streaming_truncates_giant_single_line() {
+    let (_guard, root, workspace, backend, runtime) =
+        locked_bash_backend("xiaoo-stream-", "giant-line");
+
+    let collector = Arc::new(AllLinesCollector {
+        kept: Mutex::new(Vec::new()),
+    });
+    let sink: Arc<dyn LineSink> = Arc::clone(&collector) as Arc<dyn LineSink>;
+
+    let result = runtime
+        .block_on(backend.exec().exec_streaming(
+            // 2 MB with no newline: well over the 1 MiB line budget.
+            bash_request(&workspace, "head -c 2000000 /dev/zero | tr '\\0' A", 30_000),
+            sink,
+        ))
+        .unwrap();
+
+    assert!(!result.timed_out, "must finish before the timeout");
+    assert!(
+        !result.stopped_early,
+        "2 MB is under the 16 MiB stream cap, so the stream must not be cut"
+    );
+    assert!(
+        !result.stream_truncated,
+        "a line-level cut must not be reported as a stream-level cap"
+    );
+
+    let guard = collector.kept.lock().unwrap();
+    assert_eq!(guard.len(), 1, "the single line must still be delivered");
+    assert!(
+        guard[0].len() < 1_100_000,
+        "line must be bounded to ~1 MiB, got {} bytes",
+        guard[0].len()
+    );
+    assert!(
+        guard[0].contains("xiaoo: line truncated"),
+        "truncated line must carry a visible marker; got tail: {:?}",
+        &guard[0][guard[0].len().saturating_sub(120)..]
+    );
+
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+// Even when the sink always says "keep going", the backend must stop at the
+// 16 MiB total stream budget and kill the child, otherwise a command like
+// `seq 1 5000000` would be buffered without bound.
+struct DiscardSink;
+impl LineSink for DiscardSink {
+    fn on_line(&self, _line: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn exec_streaming_stops_at_total_stream_cap() {
+    let (_guard, root, workspace, backend, runtime) =
+        locked_bash_backend("xiaoo-stream-", "stream-cap");
+
+    let start = Instant::now();
+    let result = runtime
+        .block_on(backend.exec().exec_streaming(
+            // ~38 MB of short lines, well over the 16 MiB stream budget.
+            bash_request(&workspace, "seq 1 5000000", 30_000),
+            Arc::new(DiscardSink),
+        ))
+        .unwrap();
+
+    assert!(
+        result.stopped_early,
+        "stream cap must stop the child early; got {result:?}"
+    );
+    assert!(
+        result.stream_truncated,
+        "the 16 MiB hard cap must be distinguishable from a sink stop; got {result:?}"
+    );
+    assert!(!result.timed_out, "must stop before the overall timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "stream cap should trigger quickly, took {:?}",
+        start.elapsed()
+    );
+
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+// The pipe drainer must stop growing the shared buffer once it reaches the
+// byte cap, but keep reading so the child does not block on a full pipe.
+// This is the non-streaming counterpart of the bounded line reader: without
+// it, `bash` executing `cat` on a multi-GiB file would buffer the whole file.
+#[tokio::test]
+async fn pipe_drainer_caps_buffer_but_keeps_draining() {
+    let payload = vec![b'x'; 4096];
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let truncated = Arc::new(AtomicBool::new(false));
+
+    let task = spawn_pipe_drainer(
+        std::io::Cursor::new(payload),
+        sink.clone(),
+        1024,
+        truncated.clone(),
+    );
+    task.await.unwrap();
+
+    assert!(
+        truncated.load(Ordering::Relaxed),
+        "truncated flag must be set once bytes are discarded"
+    );
+    assert_eq!(
+        sink.lock().unwrap().len(),
+        1024,
+        "buffer must stop at the byte cap"
+    );
 }

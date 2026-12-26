@@ -1,6 +1,6 @@
 use agent_contracts::backend::{
     capability::{
-        search::{GlobRequest, GrepMode, GrepRequest, GrepResult},
+        search::{GlobRequest, GlobResult, GrepMode, GrepRequest, GrepResult},
         OperationSearch,
     },
     BackendPath, OperationError,
@@ -27,7 +27,7 @@ impl E2bSearch {
 
 #[async_trait]
 impl OperationSearch for E2bSearch {
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError> {
         let base_dir = request
             .base_dir
             .unwrap_or_else(|| self.exec.state().workspace_root.clone());
@@ -70,7 +70,10 @@ impl OperationSearch for E2bSearch {
         if let Some(limit) = request.limit {
             paths.truncate(limit);
         }
-        Ok(paths)
+        Ok(GlobResult {
+            entries: paths,
+            truncated: false,
+        })
     }
 
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
@@ -117,6 +120,9 @@ impl OperationSearch for E2bSearch {
             entries.truncate(limit);
         }
 
-        Ok(GrepResult { entries })
+        Ok(GrepResult {
+            entries,
+            truncated: false,
+        })
     }
 }

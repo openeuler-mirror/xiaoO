@@ -54,6 +54,7 @@ async fn compose_backend_repo_map(
         })?;
 
     let mut relative_paths = candidates
+        .entries
         .into_iter()
         .filter_map(|candidate| relative_backend_path(workspace_root, &candidate))
         .filter(|relative| relative.components().count() <= REPO_MAP_MAX_DEPTH + 1)
@@ -61,6 +62,11 @@ async fn compose_backend_repo_map(
             !repo_map_path_is_skipped(relative) && repo_map_is_source(relative.as_path())
         })
         .collect::<Vec<_>>();
+    if candidates.truncated {
+        tracing::warn!(
+            "backend repo map glob hit the search budget; the repo map may be incomplete"
+        );
+    }
     relative_paths.sort();
     relative_paths.dedup();
 

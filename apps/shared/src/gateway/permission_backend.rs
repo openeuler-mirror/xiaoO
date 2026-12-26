@@ -13,7 +13,7 @@ use agent_contracts::backend::capability::filesystem::{
 };
 use agent_contracts::backend::capability::path::OperationPathResolver;
 use agent_contracts::backend::capability::search::{
-    GlobRequest, GrepRequest, GrepResult, OperationSearch,
+    GlobRequest, GlobResult, GrepRequest, GrepResult, OperationSearch,
 };
 use agent_contracts::backend::{
     BackendPath, ExportedFileHandle, ExportedFileMeta, ExportedFileReader, OperationBackend,
@@ -205,7 +205,7 @@ impl PermissionAwareSearch {
 
 #[async_trait]
 impl OperationSearch for PermissionAwareSearch {
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError> {
         run_with_permission(&self.inner, &self.interaction, || {
             let inner = Arc::clone(&self.inner);
             let request = request.clone();

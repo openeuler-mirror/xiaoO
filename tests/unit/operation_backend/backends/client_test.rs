@@ -78,7 +78,9 @@ async fn glob_filters_remote_listing_before_the_output_limit() {
             })
             .await
             .unwrap();
+        assert!(!files.truncated);
         let paths: Vec<_> = files
+            .entries
             .iter()
             .map(|path| path.relative_path.as_str())
             .collect();

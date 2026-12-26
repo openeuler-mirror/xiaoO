@@ -27,9 +27,20 @@ pub const ABSOLUTE_HARD_CAP: u32 = 2_000;
 /// `head_limit`/`offset` the caller passes.
 pub const MAX_COLLECTION_WINDOW: u32 = ABSOLUTE_HARD_CAP + 1;
 
+/// Cumulative byte budget for one collector. Bounds the retained match set
+/// independently of the backend's own output cap, so a backend that buffers
+/// before streaming cannot make the collector grow without limit.
+pub const MAX_COLLECTION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Cap on per-line output length emitted by `rg` (via `--max-columns`).
 /// Lines longer than this are replaced by rg with a placeholder.
 pub const RG_MAX_COLUMNS: u32 = 500;
+
+/// Maximum bytes kept for one collected line. The local exec backend already
+/// truncates lines at 1 MiB and appends a marker; the extra headroom avoids
+/// re-truncating that marked line. Non-local backends may buffer a much
+/// larger line before the sink sees it, so this is the defense in depth.
+pub const MAX_COLLECTED_LINE_BYTES: usize = 1024 * 1024 + 256;
 
 pub const VCS_DIRECTORIES_TO_EXCLUDE: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 

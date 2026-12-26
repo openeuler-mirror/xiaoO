@@ -11,7 +11,7 @@ use agent_contracts::backend::{
             WriteBytesRequest, WriteMode,
         },
         path::{OperationPathResolver, ResolveBase, ResolvePathRequest},
-        search::{GlobRequest, GrepMode, GrepRequest, GrepResult, OperationSearch},
+        search::{GlobRequest, GlobResult, GrepMode, GrepRequest, GrepResult, OperationSearch},
     },
     BackendPath, OperationBackend, OperationBackendCapabilities, OperationError, PathKind,
     PathNamespace, PathStat, SharedExportedFileHandle,
@@ -559,7 +559,7 @@ impl OperationExec for ClientBackend {
 
 #[async_trait]
 impl OperationSearch for ClientBackend {
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError> {
         let base = request.base_dir.unwrap_or_else(|| self.root.clone());
         let pattern = Pattern::new(&request.pattern).map_err(|_| failed("invalid glob pattern"))?;
         let base = self.check_path(&base)?;
@@ -575,13 +575,16 @@ impl OperationSearch for ClientBackend {
             "{}",
             "+",
         ]);
-        Ok(self
-            .find(&base, filters)
-            .await?
-            .into_iter()
-            .filter(|path| matches_pattern(&pattern, &base, path))
-            .take(request.limit.unwrap_or(usize::MAX))
-            .collect())
+        Ok(GlobResult {
+            entries: self
+                .find(&base, filters)
+                .await?
+                .into_iter()
+                .filter(|path| matches_pattern(&pattern, &base, path))
+                .take(request.limit.unwrap_or(usize::MAX))
+                .collect(),
+            truncated: false,
+        })
     }
 
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
@@ -608,6 +611,7 @@ impl OperationSearch for ClientBackend {
         if files.is_empty() {
             return Ok(GrepResult {
                 entries: Vec::new(),
+                truncated: false,
             });
         }
         let mode = match request.mode {
@@ -641,7 +645,10 @@ impl OperationSearch for ClientBackend {
                 entries.push(format!("{}:{line}", file.native()));
             }
         }
-        Ok(GrepResult { entries })
+        Ok(GrepResult {
+            entries,
+            truncated: false,
+        })
     }
 }
 

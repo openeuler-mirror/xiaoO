@@ -27,17 +27,30 @@ pub enum GrepMode {
     Count,
 }
 
+/// Result of a glob operation.
+#[derive(Debug, Clone)]
+pub struct GlobResult {
+    pub entries: Vec<BackendPath>,
+    /// `true` when the filesystem walk hit its entry/time budget and stopped
+    /// before enumerating the whole tree. The entries are a prefix, not the
+    /// complete match set.
+    pub truncated: bool,
+}
+
 /// Result of a grep operation.
 #[derive(Debug, Clone)]
 pub struct GrepResult {
     pub entries: Vec<String>,
+    /// `true` when the file walk hit its entry/time budget; `entries` only
+    /// covers the files visited before the budget ran out.
+    pub truncated: bool,
 }
 
 /// Search operations capability.
 #[async_trait]
 pub trait OperationSearch: Send + Sync {
     /// Glob pattern matching.
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError>;
+    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError>;
 
     /// Content search.
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError>;
