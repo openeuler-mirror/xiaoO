@@ -4,7 +4,7 @@ use agent_types::common::ids::{ToolId, ToolName};
 use agent_types::context::features::FeatureFlags;
 use agent_types::context::prompt::{EnvironmentInfo, MemorySnippet, SkillSummary};
 use agent_types::tool::spec_types::{EffectProfile, InputSchemaRef, OutputContract};
-use agent_types::TokenBudgetConfig;
+use agent_types::{ResponseFormat, TokenBudgetConfig, ToolChoice};
 
 struct TestToolSpec {
     id: ToolId,

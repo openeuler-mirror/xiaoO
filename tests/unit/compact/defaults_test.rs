@@ -209,7 +209,7 @@ async fn compact_with_provider(
     });
     assert!(pipeline.analyze(&messages, &policy).should_compact);
     pipeline
-        .compress(&messages, &policy, &Default::default())
+        .compress(&messages, &policy, &Default::default(), false, None)
         .await
 }
 
@@ -307,49 +307,13 @@ async fn invalid_summary_is_rejected_in_both_modes() {
     }
 }
 
-#[test]
-fn rough_estimate_counts_only_reasoning_sent_with_assistant_tool_calls() {
-    use agent_contracts::TokenEstimator;
-    let estimator = RoughTokenEstimator::try_new(RoughTokenEstimatorConfig {
-        chars_per_token: 4,
-        message_overhead_tokens: 4,
-        tool_use_overhead_tokens: 8,
-        tool_result_overhead_tokens: 8,
-        image_block_overhead_tokens: 256,
-        document_block_overhead_tokens: 256,
-    })
-    .unwrap();
-    for role in [MessageRole::Assistant, MessageRole::User] {
-        for tool in [false, true] {
-            let mut message = ChatMessage::text(role.clone(), "visible", 0);
-            if tool {
-                message.blocks.push(ContentBlock::ToolUse {
-                    call_id: "c".into(),
-                    tool_name: "lookup".into(),
-                    input: serde_json::json!({}),
-                });
-            }
-            let before = estimator.estimate_message_tokens(&message);
-            message.reasoning_content = Some("r".repeat(400));
-            let expected = if role == MessageRole::Assistant && tool {
-                100
-            } else {
-                0
-            };
-            assert_eq!(
-                estimator.estimate_message_tokens(&message),
-                before + expected
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
     let pipeline = build_context_manager(None, wrapper()).unwrap();
+    // Only an invalid budget *shape* errors; no history headroom is a runtime matter.
     let policy = CompactionPolicy {
-        total_budget: 4096,
-        reserved_for_output: 3583,
+        total_budget: 0,
+        reserved_for_output: 0,
         reserved_for_system: 512,
         hard_limit_ratio: 0.9,
     };
@@ -360,13 +324,13 @@ async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
     assert_eq!(analysis.available_tokens, 0);
 
     let error = pipeline
-        .compress(&messages, &policy, &Default::default())
+        .compress(&messages, &policy, &Default::default(), false, None)
         .await
         .unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("history_limit must be greater than zero"),
+            .contains("total_budget must be greater than zero"),
         "{error}"
     );
 }

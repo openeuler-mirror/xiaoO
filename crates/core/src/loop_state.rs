@@ -1,3 +1,4 @@
+use agent_contracts::UnifiedTokenEstimator;
 use agent_types::compression::CompressionMeta;
 use agent_types::outcome::TokenUsage;
 use agent_types::ChatMessage;
@@ -9,6 +10,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::kvcache::KvCacheMap;
 
+/// Real-usage anchor: a request's `prompt_tokens` over that same request's
+/// estimate. A caliber ratio, so it survives compaction; never persisted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenCalibration {
+    pub real_prompt_tokens: usize,
+    pub estimated_input_tokens: usize,
+}
+
+impl TokenCalibration {
+    /// Only ever scales up: the estimate stays a floor.
+    pub fn factor(&self) -> f64 {
+        if self.estimated_input_tokens == 0 || self.real_prompt_tokens == 0 {
+            return 1.0;
+        }
+        let ratio = self.real_prompt_tokens as f64 / self.estimated_input_tokens as f64;
+        ratio.clamp(1.0, 4.0)
+    }
+}
+
 pub struct LoopState {
     pub session_id: String,
     pub messages: Arc<RwLock<Vec<ChatMessage>>>,
@@ -17,6 +37,8 @@ pub struct LoopState {
     pub token_usage: TokenUsage,
     /// Latest request, used for context-window decisions.
     pub last_token_usage: TokenUsage,
+    /// `last_token_usage` is real usage of a history that no longer exists.
+    pub last_token_usage_stale: bool,
     pub compression_meta: CompressionMeta,
     pub kv_cache_map: KvCacheMap,
     pub cancel: CancellationToken,
@@ -26,6 +48,12 @@ pub struct LoopState {
     pub last_success_sig: Option<u64>,
     pub repeated_success_count: u32,
     pub tool_executed: bool,
+    /// Real-usage anchor (transient — see [`TokenCalibration`]).
+    pub calibration: Option<TokenCalibration>,
+    /// System + tools tokens of the last built request (compression runs before it).
+    pub last_fixed_overhead_tokens: usize,
+    /// Consecutive pre-check alarms that forced compression could not clear.
+    pub pre_check_streak: u32,
     /// L2 skill 发现提示账本：记录"已提示过 / 已成功调用过（全文已在历史）"
     /// 的 skill 名。账本作用域内同一 skill 的提示至多一次（缓存红线）；
     /// 压缩时清空——历史已被重写，仍相关的 skill 可再次发现（Claude
@@ -77,6 +105,10 @@ pub struct LoopStateSnapshot {
     /// Latest request, used for context-window decisions.
     #[serde(default)]
     pub last_token_usage: TokenUsage,
+    /// `last_token_usage` is real usage of a history that no longer exists.
+    /// Transient: a restore forces it back to `true`.
+    #[serde(default)]
+    pub last_token_usage_stale: bool,
     pub compression_meta: CompressionMeta,
     pub kv_cache_map: KvCacheMap,
     /// L2 skill 发现提示账本（`LoopState::skill_hint_sent` 的持久化形态），
@@ -105,6 +137,7 @@ impl LoopState {
             turn_count: 0,
             token_usage: TokenUsage::default(),
             last_token_usage: TokenUsage::default(),
+            last_token_usage_stale: false,
             compression_meta: CompressionMeta::default(),
             kv_cache_map: KvCacheMap::default(),
             cancel,
@@ -114,6 +147,9 @@ impl LoopState {
             last_success_sig: None,
             repeated_success_count: 0,
             tool_executed: false,
+            calibration: None,
+            last_fixed_overhead_tokens: 0,
+            pre_check_streak: 0,
             skill_hint_sent: HashSet::new(),
             pending_write_pivot: Vec::new(),
             output_budget_truncations: Vec::new(),
@@ -144,6 +180,7 @@ impl LoopState {
             turn_count: self.turn_count,
             token_usage: self.token_usage.clone(),
             last_token_usage: self.last_token_usage.clone(),
+            last_token_usage_stale: self.last_token_usage_stale,
             compression_meta: self.compression_meta.clone(),
             kv_cache_map: self.kv_cache_map.clone(),
             skill_hint_sent: self.skill_hint_sent.clone(),
@@ -156,26 +193,33 @@ impl LoopState {
     }
 
     pub fn from_snapshot(snapshot: LoopStateSnapshot, cancel: CancellationToken) -> Self {
-        Self {
-            session_id: snapshot.session_id,
-            messages: Arc::new(RwLock::new(Arc::unwrap_or_clone(snapshot.messages))),
-            turn_count: snapshot.turn_count,
-            token_usage: snapshot.token_usage,
-            last_token_usage: snapshot.last_token_usage,
-            compression_meta: snapshot.compression_meta,
-            kv_cache_map: snapshot.kv_cache_map,
-            cancel,
-            plan_nudged: false,
-            last_failure_sig: None,
-            repeated_failure_count: 0,
-            last_success_sig: None,
-            repeated_success_count: 0,
-            tool_executed: false,
-            skill_hint_sent: snapshot.skill_hint_sent,
-            pending_write_pivot: snapshot.pending_write_pivot,
-            output_budget_truncations: snapshot.output_budget_truncations,
-            max_turns_reached_message_timestamps_ms: snapshot
-                .max_turns_reached_message_timestamps_ms,
+        let mut state = Self::new_with_cancel(snapshot.session_id, cancel);
+        state.messages = Arc::new(RwLock::new(Arc::unwrap_or_clone(snapshot.messages)));
+        state.turn_count = snapshot.turn_count;
+        state.token_usage = snapshot.token_usage;
+        state.last_token_usage = snapshot.last_token_usage;
+        state.compression_meta = snapshot.compression_meta;
+        state.kv_cache_map = snapshot.kv_cache_map;
+        state.skill_hint_sent = snapshot.skill_hint_sent;
+        state.pending_write_pivot = snapshot.pending_write_pivot;
+        state.output_budget_truncations = snapshot.output_budget_truncations;
+        state.max_turns_reached_message_timestamps_ms =
+            snapshot.max_turns_reached_message_timestamps_ms;
+        state.reset_token_calibration();
+        state
+    }
+
+    /// Drops every transient token anchor; call wherever history is replaced wholesale.
+    pub fn reset_token_calibration(&mut self) {
+        self.calibration = None;
+        self.last_fixed_overhead_tokens = 0;
+        self.pre_check_streak = 0;
+        self.last_token_usage_stale = true;
+        let estimator = UnifiedTokenEstimator::new();
+        for message in self.messages.write().iter_mut() {
+            // A persisted cache may come from another estimator version.
+            message.estimated_tokens = None;
+            estimator.update_message_cache(message);
         }
     }
 

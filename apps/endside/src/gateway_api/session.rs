@@ -111,6 +111,8 @@ pub enum SessionTurnUpdate {
     MemoryStatus(MemoryStatus),
     Done {
         prompt_tokens: u64,
+        /// `prompt_tokens` describes a history that no longer exists.
+        prompt_tokens_stale: bool,
         /// Visible output tokens (provider completion minus reasoning).
         completion_tokens: u64,
         /// Reasoning/thinking tokens (zero when unreported).

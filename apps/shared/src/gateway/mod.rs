@@ -38,6 +38,7 @@ pub mod session_store;
 pub mod session_supervisor;
 pub mod session_worker;
 pub mod subagent_interaction;
+pub mod token_budget;
 pub mod tool_assembly;
 pub use tool_assembly::{
     apply_role_tools_mask, apply_subagent_role_tools, resolve_subagent_role_tools,

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use agent_contracts::skill::matching::{SkillMatchHit, SkillMatchReason, SkillMatchSignals};
 use agent_contracts::skill::SkillMatcher;
-use agent_contracts::RuntimeView;
+use agent_contracts::{RuntimeView, UnifiedTokenEstimator};
 use agent_llm::ChatMessageExt;
 use agent_types::common::{sanitize_prompt_field, truncate_scalars};
 use agent_types::context::FeatureFlags;
@@ -38,7 +38,6 @@ use serde_json::Value;
 use crate::agent_loop::LoopContext;
 use crate::loop_state::LoopState;
 use crate::suspend::SuspendedToolCall;
-use crate::token_estimator::TokenEstimator;
 
 /// L2 提示内 `when_to_use` 的展示上限（Unicode 标量数）。const 而非配置项：
 /// 与 skill crate 的 `MAX_USER_SIGNAL_SCALARS` 同理，它是成本护栏——skill
@@ -144,7 +143,7 @@ pub(crate) fn compensate_pending_write_pivot(ctx: &mut LoopContext<'_>) {
 /// L2 提示（不过 chat hook），skill 名入账本。
 pub(crate) fn inject_user_signal_skill_hints(
     state: &mut LoopState,
-    estimator: &TokenEstimator,
+    estimator: &UnifiedTokenEstimator,
     discovery: &SkillDiscoveryView,
     user_text: &str,
 ) {
@@ -171,7 +170,7 @@ pub(crate) fn inject_user_signal_skill_hints(
 /// 统一完成（单一记账点，见 `record_tool_results`）。
 pub(crate) fn inject_write_pivot_skill_hints(
     state: &mut LoopState,
-    estimator: &TokenEstimator,
+    estimator: &UnifiedTokenEstimator,
     discovery: &SkillDiscoveryView,
     written_paths: &[String],
     workspace_root: Option<&str>,
@@ -197,7 +196,7 @@ pub(crate) fn inject_write_pivot_skill_hints(
 
 fn push_skill_hint_message(
     state: &mut LoopState,
-    estimator: &TokenEstimator,
+    estimator: &UnifiedTokenEstimator,
     hits: &[SkillMatchHit<'_>],
 ) {
     let reminder = compose_skill_hint_message(hits);

@@ -713,6 +713,7 @@ fn finish_stream_done_clears_per_call_state_but_preserves_file_totals() {
     runtime.finish_stream_done(
         &mut state,
         PendingStreamDone {
+            prompt_tokens_stale: false,
             prompt_tokens: 0,
             completion_tokens: 0,
             reasoning_tokens: 0,
@@ -764,6 +765,7 @@ fn first_token_latency_is_recorded_once_and_completion_uses_reported_prompt_toke
     runtime.finish_stream_done(
         &mut state,
         PendingStreamDone {
+            prompt_tokens_stale: false,
             prompt_tokens: 10,
             completion_tokens: 5,
             reasoning_tokens: 0,
@@ -799,6 +801,7 @@ fn completion_accumulates_usage_totals_across_turns_without_changing_ctx_semanti
     runtime.finish_stream_done(
         &mut state,
         PendingStreamDone {
+            prompt_tokens_stale: false,
             prompt_tokens: 10,
             completion_tokens: 5,
             reasoning_tokens: 0,
@@ -823,6 +826,7 @@ fn completion_accumulates_usage_totals_across_turns_without_changing_ctx_semanti
     runtime.finish_stream_done(
         &mut state,
         PendingStreamDone {
+            prompt_tokens_stale: false,
             prompt_tokens: 25,
             completion_tokens: 7,
             reasoning_tokens: 0,
@@ -858,6 +862,7 @@ fn completion_falls_back_to_estimated_input_tokens_when_prompt_usage_is_missing(
     runtime.finish_stream_done(
         &mut state,
         PendingStreamDone {
+            prompt_tokens_stale: false,
             prompt_tokens: 0,
             completion_tokens: 6,
             reasoning_tokens: 0,
@@ -892,6 +897,7 @@ fn budget_exhausted_done_surfaces_a_truncation_notice() {
         runtime.finish_stream_done(
             &mut state,
             PendingStreamDone {
+                prompt_tokens_stale: false,
                 prompt_tokens: 10,
                 completion_tokens: 0,
                 reasoning_tokens: 4096,
@@ -989,6 +995,7 @@ fn cancel_streaming_drains_terminal_done_and_ignores_ghost_updates() {
         ),
     ];
     tx.send(SessionTurnUpdate::Done {
+        prompt_tokens_stale: false,
         prompt_tokens: 3,
         completion_tokens: 5,
         reasoning_tokens: 0,
@@ -1073,6 +1080,7 @@ fn cancel_during_reveal_drain_still_applies_pending_done() {
         chat_text_message(xiaoo_api::chat::MessageRole::Assistant, "done content"),
     ];
     runtime.pending_stream_done = Some(PendingStreamDone {
+        prompt_tokens_stale: false,
         prompt_tokens: 3,
         completion_tokens: 5,
         reasoning_tokens: 0,
@@ -1125,6 +1133,7 @@ async fn settle_in_flight_turn_pumps_drain_until_done() {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = tx.send(SessionTurnUpdate::Done {
+            prompt_tokens_stale: false,
             prompt_tokens: 3,
             completion_tokens: 5,
             reasoning_tokens: 0,
@@ -1269,6 +1278,7 @@ async fn checkpoint_restore_refreshes_chat_and_discards_old_reveal_buffer() {
         .unwrap();
         if cancelled {
             tx.send(SessionTurnUpdate::Done {
+                prompt_tokens_stale: false,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 reasoning_tokens: 0,

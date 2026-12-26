@@ -297,6 +297,7 @@ impl SessionGateway {
                     }
                     let _ = updates_tx.send(SessionTurnUpdate::Done {
                         prompt_tokens: result.prompt_tokens,
+                        prompt_tokens_stale: result.last_token_usage_stale,
                         // opencode accounting: visible output only;
                         // reasoning tokens are reported separately.
                         completion_tokens: visible_completion_tokens,

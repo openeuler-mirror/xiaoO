@@ -2,27 +2,32 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use agent_contracts::context::budget::{
+    RequestEstimate, TokenEstimator as _, UnifiedTokenEstimator,
+};
 use agent_contracts::context::prompt::input::PromptBuildInput;
 use agent_contracts::events::LoopEventSink;
 use agent_contracts::trace::{TraceOutcome, TraceSpanHandle, TraceSpanKind};
-use agent_contracts::{Hooker, RuntimeView};
+use agent_contracts::{
+    CompressionError, Hooker, RequestTokenCaliber, RuntimeView, ESTIMATOR_VERSION,
+};
 use agent_llm::{AssistantMessageExt, ChatMessageExt, MessageRoleExt};
 use agent_types::chat::{ChatSystemTransformInput, ChatSystemTransformResult, ModelRef};
-use agent_types::compression::ContextSeverity;
+use agent_types::compression::{ContextAnalysis, ContextSeverity, EstimateSource};
 use agent_types::context::prompt::result::PromptBuildResult;
 use agent_types::hook::{
     HookInvokeInput, HookInvokeMetadata, HookInvokeOutput, HookInvokePrimary, HookPointId,
 };
 use agent_types::outcome::{AgentError, AgentOutcome};
 use agent_types::{
-    AgentId, AssistantMessage, ChatMessage, ContentBlock, LlmError, MessageRole, StopReason,
-    StreamChunk, Usage,
+    AgentId, AssistantMessage, ChatMessage, ContentBlock, LlmError, LlmRequest, MessageRole,
+    ReasoningEffort, ResponseFormat, StopReason, StreamChunk, Tool, ToolChoice, Usage,
 };
 use llm_client::factory::complete_stream_scoped_with_retry_guard;
 use serde_json::{json, Value};
 
 use crate::input::AgentLoopInput;
-use crate::loop_state::{CutoffMarker, LoopState, OutputBudgetTruncation};
+use crate::loop_state::{CutoffMarker, LoopState, OutputBudgetTruncation, TokenCalibration};
 use crate::runtime::AgentRuntime;
 use crate::skill_discovery::{
     compensate_pending_write_pivot, inject_user_signal_skill_hints, settle_initial_user_message_l2,
@@ -30,7 +35,6 @@ use crate::skill_discovery::{
 };
 use crate::snapshot::RuntimeSnapshot;
 use crate::suspend::LoopRunResult;
-use crate::token_estimator::TokenEstimator;
 
 use crate::spawn_evict;
 
@@ -59,6 +63,10 @@ pub struct TurnState {
     estimated_input_tokens: usize,
     pending_compression: Option<PendingCompression>,
     pub build_messages_output: Option<PromptBuildResult>,
+    /// Token split of `build_messages_output`, measured after the hooks.
+    pub request_estimate: Option<RequestEstimate>,
+    /// Already compacted this turn; a second pass would burn a summary call.
+    compacted_this_turn: bool,
     pub assistant_message: Option<AssistantMessage>,
     pub decision: Option<LoopDecision>,
     pub turn_span: Option<TraceSpanHandle>,
@@ -76,6 +84,8 @@ impl TurnState {
             estimated_input_tokens: 0,
             pending_compression: None,
             build_messages_output: None,
+            request_estimate: None,
+            compacted_this_turn: false,
             assistant_message: None,
             decision: None,
             turn_span: None,
@@ -96,7 +106,7 @@ pub struct LoopContext<'a> {
     /// Borrowed reference to the per-run token estimator so push sites can
     /// populate `ChatMessage::estimated_tokens` before appending. Without
     /// this, every pre-check / compress call re-estimates unchanged messages.
-    pub estimator: &'a TokenEstimator,
+    pub estimator: &'a UnifiedTokenEstimator,
     /// L2 skill 发现视图（本 run 一次构建，语义见 `SkillDiscoveryView`）
     pub skill_discovery: SkillDiscoveryView,
 }
@@ -109,6 +119,8 @@ impl LoopContext<'_> {
                 self.turn.assistant_message = None;
                 self.turn.build_messages_output = None;
                 self.turn.estimated_input_tokens = 0;
+                self.turn.request_estimate = None;
+                self.turn.compacted_this_turn = false;
             }
         }
     }
@@ -123,13 +135,16 @@ impl LoopContext<'_> {
 /// 返回值交给调用方（消费时机见 `run_agent_loop`）。
 async fn append_initial_user_message(
     state: &mut LoopState,
-    estimator: &TokenEstimator,
+    estimator: &UnifiedTokenEstimator,
     input: &mut AgentLoopInput,
     skill_registry: &dyn agent_contracts::SkillRegistry,
 ) -> Result<InitialUserMessageL2, LoopRunResult> {
     // A new external user turn starts a new accounting period.
     state.token_usage = Default::default();
     state.last_token_usage = Default::default();
+    state.last_token_usage_stale = false;
+    state.calibration = None;
+    state.pre_check_streak = 0;
 
     // Detect `/skill-name [args]` prefix and expand skill prompt inline.
     // Expanded content is skill body, not user intent: it must not feed the
@@ -240,7 +255,7 @@ pub async fn run_agent_loop(
     mut input: AgentLoopInput,
 ) -> Result<LoopRunResult, AgentError> {
     let snapshot = runtime.snapshot();
-    let estimator = TokenEstimator::new();
+    let estimator = UnifiedTokenEstimator::new();
 
     // L2 skill 发现视图：matcher 经 `Arc` 克隆自 registry（无重编译），
     // 门控失败时视图自行退化（匹配器零调用）
@@ -342,7 +357,7 @@ pub async fn run_agent_loop(
             ctx.flush_checkpoint().await;
             return Err(error);
         }
-        if let Err(error) = pre_check_token_budget(&mut ctx, &estimator).await {
+        if let Err(error) = pre_check_token_budget(&mut ctx).await {
             end_turn_span(
                 &mut ctx,
                 TraceOutcome::Error,
@@ -704,31 +719,146 @@ impl CompressionTrigger {
     }
 }
 
-async fn pre_check_token_budget(
-    ctx: &mut LoopContext<'_>,
-    estimator: &TokenEstimator,
-) -> Result<(), AgentError> {
-    let pending = ctx.turn.pending_compression.take();
-    let (estimated_input, failure) = ctx.state.with_messages(|messages| {
-        let estimated = estimator.estimate_input_tokens(
-            &ctx.snapshot.system_prompt,
-            ctx.snapshot.tool_registry.spec_count(),
-            messages,
+/// Consecutive pre-check alarms a *real* compaction could not clear.
+const PRE_CHECK_ESCALATION_STREAK: u32 = 2;
+
+/// Anchors an estimate on real `prompt_tokens`; the anchor only ever scales up.
+fn calibrated_estimate(
+    calibration: Option<TokenCalibration>,
+    estimate: RequestEstimate,
+) -> (RequestEstimate, EstimateSource, f64) {
+    match calibration {
+        Some(anchor) if anchor.estimated_input_tokens > 0 && anchor.real_prompt_tokens > 0 => {
+            let factor = anchor.factor();
+            if factor > 1.0 {
+                (estimate.scaled(factor), EstimateSource::Mixed, factor)
+            } else {
+                (estimate, EstimateSource::Real, factor)
+            }
+        }
+        _ => (estimate, EstimateSource::Estimate, 1.0),
+    }
+}
+
+/// Anchored request-level analysis; the caliber travels with the decision.
+fn calibrated_analysis(
+    ctx: &LoopContext<'_>,
+    estimate: RequestEstimate,
+) -> (ContextAnalysis, RequestTokenCaliber) {
+    let (effective, source, factor) = calibrated_estimate(ctx.state.calibration, estimate);
+    let mut analysis = ctx
+        .snapshot
+        .compression_pipeline
+        .analyze_request(&effective, &*ctx.snapshot.token_budget_policy);
+    analysis.estimate_source = source;
+    analysis.calibration_factor = factor;
+    let caliber = RequestTokenCaliber {
+        estimate: effective,
+        calibration_factor: factor,
+        estimate_source: source,
+    };
+    (analysis, caliber)
+}
+
+/// A budget with no input space cannot be repaired by compression.
+fn budget_is_unusable(
+    analysis: &ContextAnalysis,
+    context_window: usize,
+    max_tokens: usize,
+) -> bool {
+    let unusable = analysis.input_budget == 0 || max_tokens >= context_window;
+    if unusable {
+        tracing::warn!(
+            estimated_tokens = analysis.estimated_tokens,
+            available_tokens = analysis.available_tokens,
+            context_window,
+            max_tokens,
+            "Pre-check detected invalid configuration: no available input space. \
+             System will attempt API call to trigger auto-detection of actual context window."
         );
-        let unchanged =
-            pending.filter(|p| p.meta == ctx.state.compression_meta && p.messages == messages);
-        (estimated, unchanged)
+    }
+    unusable
+}
+
+/// Either caliber must exceed the input budget to justify a hard failure.
+fn escalation_is_corroborated(
+    ctx: &LoopContext<'_>,
+    uncalibrated: RequestEstimate,
+    analysis: &ContextAnalysis,
+) -> bool {
+    if uncalibrated.total_tokens() > analysis.input_budget {
+        return true;
+    }
+    ctx.state
+        .calibration
+        .is_some_and(|anchor| anchor.real_prompt_tokens > analysis.input_budget)
+}
+
+/// Fixed part (system + tools) by descending fidelity: this turn's request, the
+/// last built request, then a synthetic floor (first turn, checkpoint restore).
+fn fixed_overhead_estimate(ctx: &LoopContext<'_>) -> RequestEstimate {
+    if let Some(estimate) = ctx.turn.request_estimate {
+        return RequestEstimate {
+            history_tokens: 0,
+            ..estimate
+        };
+    }
+
+    if ctx.state.last_fixed_overhead_tokens > 0 {
+        return RequestEstimate {
+            system_tokens: ctx.state.last_fixed_overhead_tokens,
+            ..RequestEstimate::default()
+        };
+    }
+
+    let request = LlmRequest {
+        messages: vec![ChatMessage::system(ctx.snapshot.system_prompt.to_string())],
+        tools: ctx
+            .input
+            .visible_tools
+            .iter()
+            .map(|tool| Tool {
+                name: tool.name().0.clone(),
+                description: tool.description().to_string(),
+                parameters: tool.input_schema().schema.clone(),
+            })
+            .collect(),
+        tool_choice: ToolChoice::Auto,
+        max_tokens: None,
+        temperature: None,
+        response_format: ResponseFormat::Text,
+        reasoning_effort: ReasoningEffort::Default,
+    };
+
+    ctx.estimator.estimate_request(&request)
+}
+
+async fn pre_check_token_budget(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
+    let Some(estimate) = ctx.turn.request_estimate else {
+        // Nothing was built for this turn (checkpoint restore mid-turn).
+        return Ok(());
+    };
+
+    let pending = ctx.turn.pending_compression.take();
+    let failure = ctx.state.with_messages(|messages| {
+        pending.filter(|p| p.meta == ctx.state.compression_meta && p.messages == messages)
     });
 
+    let (analysis, _) = calibrated_analysis(ctx, estimate);
     let context_window = ctx.snapshot.token_budget_config.total_budget;
     let max_tokens = ctx.snapshot.token_budget_config.reserved_for_output;
-    let reserved_for_system = ctx.snapshot.token_budget_config.reserved_for_system;
-    let available_for_input = context_window
-        .saturating_sub(max_tokens)
-        .saturating_sub(reserved_for_system);
 
     if let Some(failed) = failure {
-        if estimated_input > available_for_input || ctx.state.cancel.is_cancelled() {
+        if ctx.state.cancel.is_cancelled() {
+            return Err(failed.error);
+        }
+        if budget_is_unusable(&analysis, context_window, max_tokens) {
+            return Ok(());
+        }
+        // A failed automatic compression is fatal once the request is unsendable.
+        let unsendable = analysis.severity == ContextSeverity::Blocking
+            || analysis.estimated_tokens > analysis.input_budget;
+        if unsendable {
             return Err(failed.error);
         }
         let e = failed.error;
@@ -736,6 +866,8 @@ async fn pre_check_token_budget(
             error = %e,
             estimated_tokens = failed.estimated_tokens,
             messages = failed.messages.len(),
+            severity = ?analysis.severity,
+            input_budget = analysis.input_budget,
             "automatic compression failed; continuing with unchanged history"
         );
         if ctx.snapshot.llm_provider.request_policy().is_some() {
@@ -747,76 +879,137 @@ async fn pre_check_token_budget(
             });
             let _ = writeln!(std::io::stderr().lock(), "{event}");
         }
+        if !analysis.needs_compression() {
+            ctx.state.pre_check_streak = 0;
+        }
+        return Ok(());
     }
 
-    if estimated_input <= available_for_input {
+    if !analysis.needs_compression() {
+        ctx.state.pre_check_streak = 0;
         tracing::debug!(
-            estimated_input_tokens = estimated_input,
-            available_tokens = available_for_input,
+            estimated_input_tokens = analysis.estimated_tokens,
+            available_tokens = analysis.available_tokens,
+            input_budget = analysis.input_budget,
             context_window,
             "Pre-check passed: input tokens within budget"
         );
         return Ok(());
     }
 
-    tracing::warn!(
-        estimated_input_tokens = estimated_input,
-        available_tokens = available_for_input,
-        context_window,
-        max_tokens,
-        trigger = "pre_check_exceeded",
-        "Pre-check failed: input tokens exceed available budget, triggering compression"
-    );
+    if budget_is_unusable(&analysis, context_window, max_tokens) {
+        return Ok(());
+    }
 
-    // The oversized request will be rebuilt. Release it before summarization.
-    ctx.turn.build_messages_output = None;
-    compress(ctx, CompressionTrigger::PreCheckExceeded).await?;
-    build_messages(ctx).await?;
+    // Same-cause alarms are logged in full once per streak; repeats only count.
+    if ctx.state.pre_check_streak == 0 {
+        tracing::warn!(
+            estimated_input_tokens = analysis.estimated_tokens,
+            available_tokens = analysis.available_tokens,
+            input_budget = analysis.input_budget,
+            fixed_tokens = analysis.fixed_tokens,
+            calibration_factor = analysis.calibration_factor,
+            estimate_source = ?analysis.estimate_source,
+            context_window,
+            max_tokens,
+            trigger = "pre_check_exceeded",
+            "Pre-check failed: input tokens exceed available budget, forcing compression"
+        );
+    } else {
+        tracing::debug!(
+            estimated_input_tokens = analysis.estimated_tokens,
+            streak = ctx.state.pre_check_streak,
+            "Pre-check still exceeding budget"
+        );
+    }
 
-    let new_estimated = ctx.state.with_messages(|new_messages| {
-        estimator.estimate_input_tokens(
-            &ctx.snapshot.system_prompt,
-            ctx.snapshot.tool_registry.spec_count(),
-            new_messages,
-        )
-    });
+    // Only a real compaction may escalate; the rebuilt request is re-measured below.
+    let (compacted, compressed_here) = if ctx.turn.compacted_this_turn {
+        (true, false)
+    } else {
+        // The oversized request will be rebuilt. Release it before summarization.
+        ctx.turn.build_messages_output = None;
+        let compacted = compress(ctx, CompressionTrigger::PreCheckExceeded).await?;
+        build_messages(ctx).await?;
+        (compacted, true)
+    };
 
-    if new_estimated <= available_for_input {
+    let Some(rebuilt) = ctx.turn.request_estimate else {
+        return Ok(());
+    };
+    let (after, _) = calibrated_analysis(ctx, rebuilt);
+
+    if !after.needs_compression() {
+        ctx.state.pre_check_streak = 0;
         tracing::info!(
-            new_estimated_tokens = new_estimated,
-            available_tokens = available_for_input,
+            new_estimated_tokens = after.estimated_tokens,
+            available_tokens = after.available_tokens,
             "Pre-check passed after compression"
         );
         return Ok(());
     }
 
-    if available_for_input == 0 || max_tokens + reserved_for_system >= context_window {
+    if budget_is_unusable(&after, context_window, max_tokens) {
+        return Ok(());
+    }
+
+    if !compacted {
+        // The streak stays untouched so a later compacting turn can still escalate.
         tracing::warn!(
-            estimated_tokens = new_estimated,
-            available_tokens = available_for_input,
-            context_window,
-            max_tokens,
-            reserved_for_system,
-            "Pre-check detected invalid configuration: no available input space. \
-             System will attempt API call to trigger auto-detection of actual context window."
+            estimated_tokens = after.estimated_tokens,
+            available_tokens = after.available_tokens,
+            input_budget = after.input_budget,
+            fixed_tokens = after.fixed_tokens,
+            "Pre-check still exceeds budget and no history was compactable; \
+             allowing the API call so the provider reports the real window"
         );
-        return Ok(()); // Allow API call to proceed for auto-detection
+        return Ok(());
+    }
+
+    // Compaction cannot clear this alarm when the fixed part alone eats the
+    // input budget, or when the pass that just ran did not shrink the request.
+    let fixed_part_eats_input_budget = after.fixed_tokens >= after.input_budget;
+    let no_gain = compressed_here && after.estimated_tokens >= analysis.estimated_tokens;
+    if fixed_part_eats_input_budget || no_gain {
+        tracing::warn!(
+            estimated_tokens = after.estimated_tokens,
+            fixed_tokens = after.fixed_tokens,
+            input_budget = after.input_budget,
+            history_tokens = after.history_tokens,
+            compressed_here,
+            "Pre-check still exceeds budget and compaction cannot clear it; \
+             allowing the API call so the provider reports the real window"
+        );
+        return Ok(());
+    }
+
+    ctx.state.pre_check_streak = ctx.state.pre_check_streak.saturating_add(1);
+    if ctx.state.pre_check_streak >= PRE_CHECK_ESCALATION_STREAK
+        && escalation_is_corroborated(ctx, rebuilt, &after)
+    {
+        return Err(AgentError::Compression(format!(
+            "pre-check exceeded after forced compression: {} input tokens, {} available \
+             ({} consecutive alarms)",
+            after.estimated_tokens, after.available_tokens, ctx.state.pre_check_streak
+        )));
     }
 
     tracing::warn!(
-        estimated_tokens = new_estimated,
-        available_tokens = available_for_input,
-        context_window,
-        "Pre-check shows input exceeds budget, but allowing API call for potential auto-adjustment"
+        estimated_tokens = after.estimated_tokens,
+        available_tokens = after.available_tokens,
+        streak = ctx.state.pre_check_streak,
+        calibration_factor = after.calibration_factor,
+        "Pre-check still exceeds budget after forced compression; allowing one more attempt"
     );
 
     Ok(())
 }
 
+/// Compresses history; returns whether the pipeline actually rewrote it.
 async fn compress(
     ctx: &mut LoopContext<'_>,
     trigger: CompressionTrigger,
-) -> Result<(), AgentError> {
+) -> Result<bool, AgentError> {
     let agent_id_str = ctx
         .input
         .agent_id
@@ -835,6 +1028,7 @@ async fn compress(
                         "agent_id": agent_id_str,
                         "message_count": ctx.state.messages.read().len(),
                         "trigger": trigger.as_str(),
+                        "estimator_version": ESTIMATOR_VERSION,
                     }),
                 )
                 .await,
@@ -843,22 +1037,26 @@ async fn compress(
         None
     };
 
-    // Analyze under the read guard — `analyze` is sync and borrows
-    // `&[ChatMessage]`; release before any subsequent `.await`.
-    let (analysis, msg_count_for_log) = ctx.state.with_messages(|messages| {
-        let analysis = ctx
-            .snapshot
-            .compression_pipeline
-            .analyze(messages, &*ctx.snapshot.token_budget_policy);
-        (analysis, messages.len())
+    // Analyze under the read guard; release before any subsequent `.await`.
+    let (analysis, caliber, msg_count_before) = ctx.state.with_messages(|messages| {
+        let raw = RequestEstimate {
+            history_tokens: ctx.estimator.estimate_messages_tokens(messages),
+            ..fixed_overhead_estimate(ctx)
+        };
+        let (analysis, caliber) = calibrated_analysis(ctx, raw);
+        (analysis, caliber, messages.len())
     });
 
     tracing::debug!(
         estimated = analysis.estimated_tokens,
+        history_tokens = analysis.history_tokens,
+        fixed_tokens = analysis.fixed_tokens,
         available = analysis.available_tokens,
         ratio = format!("{:.1}%", analysis.usage_ratio * 100.0),
         severity = ?analysis.severity,
-        msg_count = msg_count_for_log,
+        estimate_source = ?analysis.estimate_source,
+        calibration_factor = analysis.calibration_factor,
+        msg_count = msg_count_before,
         "compression analysis"
     );
 
@@ -868,10 +1066,15 @@ async fn compress(
                 span,
                 json!({
                     "estimated_tokens": analysis.estimated_tokens,
+                    "history_tokens": analysis.history_tokens,
+                    "fixed_tokens": analysis.fixed_tokens,
+                    "input_budget": analysis.input_budget,
                     "available_tokens": analysis.available_tokens,
                     "usage_ratio": analysis.usage_ratio,
                     "severity": format!("{:?}", analysis.severity),
                     "needs_compression": analysis.needs_compression(),
+                    "estimate_source": format!("{:?}", analysis.estimate_source),
+                    "calibration_factor": analysis.calibration_factor,
                     "forced": trigger.is_forced(),
                 }),
             )
@@ -884,10 +1087,8 @@ async fn compress(
                 .end_span(span, TraceOutcome::Ok, json!({ "skipped": true }))
                 .await;
         }
-        return Ok(());
+        return Ok(false);
     }
-
-    let msg_count_before = ctx.state.messages.read().len();
 
     // Clone messages before .await to avoid holding RwLockReadGuard across await point
     let messages = ctx.state.messages.read().clone();
@@ -898,25 +1099,20 @@ async fn compress(
             &messages,
             &*ctx.snapshot.token_budget_policy,
             &ctx.state.compression_meta,
+            trigger.is_forced(),
+            Some(&caliber),
         )
-        .await
-        .map_err(|e| AgentError::Compression(e.to_string()));
+        .await;
 
     match view {
         Ok(mut view) => {
-            // Prune stale tool output as part of the compression event and
-            // persist the result. Compression already invalidates the
-            // provider prefix cache wholesale (history is rewritten), so
-            // piggybacking the prune here is free — whereas pruning per turn
-            // would move the prune frontier every turn and permanently cap
-            // cache hits at it. Between compressions history stays strictly
-            // append-only. Note: the summarizer above saw the full outputs;
-            // only the retained messages are pruned.
-            // A forced pre-check may exceed its input budget because it also
-            // counts system/tools, while the pipeline analyzes history only.
-            // A no-op pipeline has not invalidated the prefix cache: preserve
-            // it, rather than advancing the prune frontier on every turn.
-            if model_message_content_changed(&messages, &view.messages) {
+            // Piggyback the prune on the compression event: it already
+            // invalidates the provider prefix cache wholesale, whereas pruning
+            // per turn would move the prune frontier and cap cache hits at it.
+            // The summarizer saw the full outputs; only retained messages are
+            // pruned, and only when model-facing content actually changed.
+            let content_changed = model_message_content_changed(&messages, &view.messages);
+            if content_changed {
                 prune_stale_tool_output(&mut view.messages);
             }
             drop(messages);
@@ -926,11 +1122,19 @@ async fn compress(
                 message.estimated_tokens = None;
                 ctx.estimator.update_message_cache(message);
             }
-            view.estimated_tokens = ctx
-                .snapshot
-                .compression_pipeline
-                .analyze(&view.messages, &*ctx.snapshot.token_budget_policy)
-                .estimated_tokens;
+            if content_changed {
+                // The provider's `prompt_tokens` no longer describes this history.
+                ctx.state.last_token_usage_stale = true;
+                ctx.turn.compacted_this_turn = true;
+            }
+            // The anchor survives the rewrite: it is a caliber ratio, not a
+            // property of one history.
+            let after_estimate = RequestEstimate {
+                history_tokens: ctx.estimator.estimate_messages_tokens(&view.messages),
+                ..fixed_overhead_estimate(ctx)
+            };
+            let (after_analysis, _) = calibrated_analysis(ctx, after_estimate);
+            view.estimated_tokens = after_analysis.estimated_tokens;
 
             tracing::info!(
                 severity = ?analysis.severity,
@@ -957,6 +1161,8 @@ async fn compress(
                             "removed_count": view.removed_count,
                             "has_summary": view.summary.is_some(),
                             "estimated_tokens_after": view.estimated_tokens,
+                            "estimate_source": format!("{:?}", analysis.estimate_source),
+                            "calibration_factor": analysis.calibration_factor,
                         }),
                     )
                     .await;
@@ -970,7 +1176,7 @@ async fn compress(
             ctx.state.skill_hint_sent.clear();
             ctx.state.prune_cutoff_markers();
 
-            Ok(())
+            Ok(content_changed)
         }
         Err(e) => {
             if let (Some(rv), Some(span)) = (ctx.input.runtime_view.clone(), compression_span) {
@@ -978,20 +1184,36 @@ async fn compress(
                     .end_span(span, TraceOutcome::Error, json!({ "error": e.to_string() }))
                     .await;
             }
+            if matches!(e, CompressionError::ForcedCompactionInsufficient(_)) {
+                // Only a provider-rejected retry fails here; the pre-check owns
+                // the escalation and the unusable-budget escape.
+                if matches!(trigger, CompressionTrigger::ContextLimitRetry) {
+                    return Err(AgentError::Compression(e.to_string()));
+                }
+                tracing::warn!(
+                    trigger = trigger.as_str(),
+                    error = %e,
+                    estimated_tokens = analysis.estimated_tokens,
+                    "compression could not free any history; leaving the escalation to the pre-check"
+                );
+                return Ok(false);
+            }
+            let error = AgentError::Compression(e.to_string());
             if trigger.is_forced()
                 || analysis.severity != ContextSeverity::AutoCompact
                 || ctx.state.cancel.is_cancelled()
             {
-                return Err(e);
+                return Err(error);
             }
-            // Reuse the pipeline input until the pre-check accounts for system and tools.
+            // This turn's pre-check decides between unchanged history and
+            // failure; the next turn retries.
             ctx.turn.pending_compression = Some(PendingCompression {
-                error: e,
+                error,
                 messages,
                 meta: ctx.state.compression_meta.clone(),
                 estimated_tokens: analysis.estimated_tokens,
             });
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -1064,20 +1286,24 @@ fn live_context_snippets(
 
     let window = ctx.snapshot.token_budget_config.total_budget;
     let context_input = ctx.state.last_token_usage.prompt_tokens;
-    if let Some(pct) = context_input.saturating_mul(100).checked_div(window) {
-        if pct >= 25 {
-            let mut line =
-                format!("- context window: ~{pct}% used ({context_input}/{window} input tokens)");
-            if pct >= 75 {
-                line.push_str(
-                    " — running full; converge and finish before the earliest context is compacted away.",
+    // A stale usage describes a history that no longer exists.
+    if !ctx.state.last_token_usage_stale {
+        if let Some(pct) = context_input.saturating_mul(100).checked_div(window) {
+            if pct >= 25 {
+                let mut line = format!(
+                    "- context window: ~{pct}% used ({context_input}/{window} input tokens)"
                 );
+                if pct >= 75 {
+                    line.push_str(
+                        " — running full; converge and finish before the earliest context is compacted away.",
+                    );
+                }
+                snippets.push(MemorySnippet {
+                    source: "budget".to_string(),
+                    content: line,
+                    relevance_score: 0.95,
+                });
             }
-            snippets.push(MemorySnippet {
-                source: "budget".to_string(),
-                content: line,
-                relevance_score: 0.95,
-            });
         }
     }
 
@@ -1183,6 +1409,22 @@ async fn build_messages(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
             // system.transform — fires on un-merged system parts.
             run_chat_system_transform_sequence(ctx, &mut result).await;
 
+            // Re-price the merged system message after the hook chain, unless
+            // the builder measured nothing at all.
+            let mut request_estimate = result.request_estimate;
+            if request_estimate.total_tokens() == 0 {
+                request_estimate = ctx.estimator.estimate_request(&result.request);
+            } else {
+                request_estimate.system_tokens = ctx
+                    .estimator
+                    .estimate_system_tokens(&result.request.messages);
+            }
+            ctx.state.last_fixed_overhead_tokens = request_estimate.fixed_tokens();
+            // Unanchored: `llm_call` pairs it with the provider's `prompt_tokens`.
+            ctx.turn.request_estimate = Some(request_estimate);
+            let (anchored, _, _) = calibrated_estimate(ctx.state.calibration, request_estimate);
+            result.estimated_input_tokens = anchored.total_tokens();
+
             if let (Some(rv), Some(span)) = (ctx.input.runtime_view.clone(), prompt_build_span) {
                 rv.trace_recorder()
                     .end_span(
@@ -1190,6 +1432,11 @@ async fn build_messages(ctx: &mut LoopContext<'_>) -> Result<(), AgentError> {
                         TraceOutcome::Ok,
                         json!({
                             "estimated_input_tokens": result.estimated_input_tokens,
+                            "request_input_tokens": request_estimate.total_tokens(),
+                            "request_system_tokens": request_estimate.system_tokens,
+                            "request_tools_tokens": request_estimate.tools_tokens,
+                            "request_history_tokens": request_estimate.history_tokens,
+                            "estimator_version": ESTIMATOR_VERSION,
                             "request_message_count": result.request.messages.len(),
                             "reasoning_effort": result.request.reasoning_effort.to_string(),
                         }),
@@ -1409,6 +1656,7 @@ async fn run_chat_system_transform_sequence(ctx: &LoopContext<'_>, result: &mut 
                         if first.role == MessageRole::System {
                             first.blocks.clear();
                             first.blocks.push(ContentBlock::Text { text: joined });
+                            first.estimated_tokens = None;
                         }
                     }
                     Ok(HookApply::Continue(json!({"result": "transform"})))
@@ -1702,6 +1950,8 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
                     // into the message history).
                     stop_reason: StopReason::EndTurn,
                 });
+                // No usage came back: the previous anchor no longer applies.
+                ctx.state.calibration = None;
                 return Ok(());
             }
             Err(LlmError::ContextLengthExceeded { message }) if !can_retry() => {
@@ -1737,9 +1987,22 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
         cached_tokens: response.message.usage.cached_tokens,
         cache_write_tokens: response.message.usage.cache_write_tokens,
     };
+    ctx.state.last_token_usage_stale = false;
     ctx.state
         .token_usage
         .add_assign(&ctx.state.last_token_usage);
+
+    ctx.state.calibration = match ctx.turn.request_estimate {
+        Some(estimate)
+            if estimate.total_tokens() > 0 && response.message.usage.prompt_tokens > 0 =>
+        {
+            Some(TokenCalibration {
+                real_prompt_tokens: response.message.usage.prompt_tokens,
+                estimated_input_tokens: estimate.total_tokens(),
+            })
+        }
+        _ => None,
+    };
 
     // Flush the final filtered text/reasoning only when the last in-stream
     // emit did not already cover the full content (throttling may have

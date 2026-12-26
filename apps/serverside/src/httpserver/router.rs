@@ -1336,6 +1336,7 @@ async fn stream_session_input(
                     turn_count: summary.as_ref().map_or(0, |s| s.turn_count),
                     total_tokens: result.total_tokens as usize,
                     prompt_tokens: result.prompt_tokens,
+                    prompt_tokens_stale: result.last_token_usage_stale,
                     // opencode accounting: visible output only; reasoning
                     // tokens are reported separately.
                     completion_tokens: visible_completion_tokens,

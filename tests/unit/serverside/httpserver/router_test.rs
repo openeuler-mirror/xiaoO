@@ -491,6 +491,7 @@ impl FakeSessionService {
         Ok(AppTurnResult {
             total_token_usage: Default::default(),
             last_token_usage: Default::default(),
+            last_token_usage_stale: false,
             cache_write_tokens: 0,
             raw_reply: self.reply.clone(),
             visible_reply: self.reply.clone(),

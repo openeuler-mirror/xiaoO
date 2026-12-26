@@ -11,8 +11,11 @@ pub mod skill;
 pub mod tool;
 pub mod trace;
 
-pub use compression::{CompressionError, CompressionPipeline};
-pub use context::{PromptBuildInput, PromptBuilder, TokenBudgetPolicy, TokenEstimator};
+pub use compression::{CompressionError, CompressionPipeline, RequestTokenCaliber};
+pub use context::{
+    PromptBuildInput, PromptBuilder, RequestEstimate, TokenBudgetPolicy, TokenEstimator,
+    UnifiedTokenEstimator, ESTIMATOR_VERSION,
+};
 pub use events::{LoopEventSink, ToolEventSink};
 pub use hook::{
     HookActionSink, HookInput, HookResult, Hooker, HookerRegistry, HookerRegistryBuilder,

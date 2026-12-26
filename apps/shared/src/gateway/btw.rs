@@ -13,11 +13,11 @@
 
 use std::sync::{Arc, PoisonError};
 
-use agent_contracts::{PromptBuildInput, PromptBuilder, TokenEstimator};
+use agent_contracts::{PromptBuildInput, PromptBuilder, TokenEstimator, UnifiedTokenEstimator};
 use agent_types::context::prompt::{EnvironmentInfo, SkillSummary};
 use agent_types::context::FeatureFlags;
 use agent_types::llm::{ChatMessage, ContentBlock, LlmRequest, MessageRole, ReasoningEffort};
-use compact::{default_token_estimator, CompactionPolicy};
+use compact::CompactionPolicy;
 use llm_client::{LlmError, LlmProviderWrapper};
 use prompt::PromptBuilderImpl;
 use tokio_util::sync::CancellationToken;
@@ -119,6 +119,11 @@ pub fn sanitize_history_for_btw(history: &mut Vec<ChatMessage>) {
     while history.last().is_some_and(|message| !is_safe_tail(message)) {
         history.pop();
     }
+
+    // Rewritten blocks invalidate the per-message token cache.
+    for message in history.iter_mut() {
+        message.estimated_tokens = None;
+    }
 }
 
 fn is_safe_tail(message: &ChatMessage) -> bool {
@@ -158,6 +163,7 @@ pub(crate) fn append_side_question(history: &mut Vec<ChatMessage>, question: &st
     {
         if let Some(last) = history.last_mut() {
             last.blocks.push(ContentBlock::Text { text });
+            last.estimated_tokens = None;
         }
         return;
     }
@@ -252,7 +258,8 @@ pub async fn compose_btw_prompt(
 /// This is deliberately a pre-check only: trimming old messages would destroy
 /// the shared prefix (and the whole point of a context-consistent fork). A
 /// main-session context is already compacted to fit, so in practice only a
-/// near-limit session plus the added question can trip this.
+/// near-limit session plus the added question can trip this. `/btw` cannot
+/// compress, so it compares against the full input budget.
 fn ensure_btw_fits_budget(
     record: &SessionRecord,
     request: &LlmRequest,
@@ -261,20 +268,19 @@ fn ensure_btw_fits_budget(
     // Reserve the request's actual (clamped) output cap, not the session's
     // full output reserve: the side question deliberately asks for less.
     policy.reserved_for_output = request.max_tokens.unwrap_or(BTW_MAX_OUTPUT_TOKENS);
-    let available = policy
-        .available_budget()
+    let input_budget = policy
+        .input_budget()
         .map_err(|error| SessionServiceError::CoreRun {
             message: format!("failed to evaluate /btw token budget: {error}"),
         })?;
-    let estimator = default_token_estimator().map_err(|error| SessionServiceError::CoreRun {
-        message: format!("failed to build /btw token estimator: {error}"),
-    })?;
-    let estimated = estimator.estimate_messages_tokens(&request.messages);
-    if estimated > available {
+    let estimated = UnifiedTokenEstimator::new()
+        .estimate_request(request)
+        .total_tokens();
+    if estimated > input_budget {
         return Err(SessionServiceError::PayloadTooLarge {
             message: format!(
                 "session context is too close to its limit for /btw \
-                 (estimated {estimated} input tokens, {available} available); \
+                 (estimated {estimated} input tokens, {input_budget} available); \
                  finish or compact the current session first"
             ),
         });

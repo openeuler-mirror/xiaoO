@@ -4,5 +4,6 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait PromptBuilder: Send + Sync {
+    /// `PromptBuildResult::request_estimate` must describe the returned request.
     async fn build(&self, input: PromptBuildInput) -> Result<PromptBuildResult, PromptBuildError>;
 }

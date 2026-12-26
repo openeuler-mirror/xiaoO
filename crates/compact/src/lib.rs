@@ -1,7 +1,6 @@
 pub mod compaction;
 pub mod defaults;
 pub mod envelope;
-pub mod estimator;
 pub mod manager;
 pub mod passthrough;
 pub mod policy;
@@ -9,13 +8,12 @@ pub mod summary;
 
 pub use compaction::{CompactionBoundary, CompactionResult, PartialDirection};
 pub use defaults::{
-    build_context_manager, default_summary_llm_attempt_timeout_secs, default_token_estimator,
-    CompactOverrides, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO,
-    DEFAULT_SUMMARY_LLM_MAX_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL,
-    DEFAULT_SUMMARY_TEMPERATURE, MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
+    build_context_manager, default_summary_llm_attempt_timeout_secs, CompactOverrides,
+    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_BLOCKING_RATIO, DEFAULT_SUMMARY_LLM_MAX_TOKENS,
+    DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_PRESERVE_TAIL, DEFAULT_SUMMARY_TEMPERATURE,
+    MAX_SUMMARY_LLM_ATTEMPT_TIMEOUT_SECS,
 };
 pub use envelope::{ContextBreakdown, ContextEnvelope, ContextSection};
-pub use estimator::{RoughTokenEstimator, RoughTokenEstimatorConfig};
 pub use manager::{ContextManager, ContextManagerConfig};
 pub use passthrough::PassthroughCompressionPipeline;
 pub use policy::{CompactionPolicy, CompactionPolicyService, ContextThresholds};

@@ -1,8 +1,14 @@
 use std::{io::Write, sync::Arc};
 
-use agent_contracts::{CompressionError, CompressionPipeline, TokenBudgetPolicy, TokenEstimator};
+use agent_contracts::{
+    CompressionError, CompressionPipeline, RequestEstimate, RequestTokenCaliber, TokenBudgetPolicy,
+    TokenEstimator,
+};
 use agent_llm::{ChatMessageExt, CompletionConfigExt};
-use agent_types::compression::{CompressedView, CompressionMeta, ContextAnalysis, ContextSeverity};
+use agent_types::compression::{
+    CompressedView, CompressionMeta, ContextAnalysis, ContextSeverity, EstimateSource,
+};
+use agent_types::context::budget::scale_tokens;
 use agent_types::{ChatMessage, CompletionConfig, ContentBlock, MessageRole, TokenBudgetConfig};
 use async_trait::async_trait;
 use llm_client::LlmProviderWrapper;
@@ -13,7 +19,7 @@ use crate::{
         CompactionResult,
     },
     envelope::ContextEnvelope,
-    policy::{CompactionPolicy, CompactionPolicyService, ContextThresholds},
+    policy::{analysis, CompactionPolicy, CompactionPolicyService, ContextThresholds},
     summary::{summarize_messages_with_previous, SummaryCompressionBudget},
     CompactError, CompactResult,
 };
@@ -65,14 +71,26 @@ impl ContextManager {
         })
     }
 
+    /// History-only view; request-level callers use [`Self::checked_analyze_request`].
     pub fn checked_analyze(
         &self,
         messages: &[ChatMessage],
         budget: &TokenBudgetConfig,
     ) -> CompactResult<ContextAnalysis> {
-        let estimated_tokens = self.estimator.estimate_messages_tokens(messages);
+        let history_tokens = self.estimator.estimate_messages_tokens(messages);
         let policy = CompactionPolicy::from_budget(budget);
-        self.service.analyze(estimated_tokens, &policy)
+        self.service.analyze(history_tokens, 0, &policy)
+    }
+
+    /// Request-level view: the numerator and thresholds the pre-check uses.
+    pub fn checked_analyze_request(
+        &self,
+        estimate: &RequestEstimate,
+        budget: &TokenBudgetConfig,
+    ) -> CompactResult<ContextAnalysis> {
+        let policy = CompactionPolicy::from_budget(budget);
+        self.service
+            .analyze(estimate.history_tokens, estimate.fixed_tokens(), &policy)
     }
 
     pub fn build_envelope(
@@ -178,19 +196,31 @@ impl ContextManager {
 #[async_trait]
 impl CompressionPipeline for ContextManager {
     fn analyze(&self, messages: &[ChatMessage], budget: &dyn TokenBudgetPolicy) -> ContextAnalysis {
-        let config = budget_to_config(budget);
-        self.checked_analyze(messages, &config).unwrap_or_else(|_| {
-            // The fallible compression step reports the invalid configuration.
-            let estimated_tokens = self.estimator.estimate_messages_tokens(messages);
-            ContextAnalysis {
-                severity: ContextSeverity::Blocking,
-                estimated_tokens,
-                should_compact: true,
-                total_tokens: estimated_tokens,
-                available_tokens: 0,
-                usage_ratio: 0.0,
-            }
-        })
+        self.checked_analyze(messages, &budget_to_config(budget))
+            .unwrap_or_else(|_| {
+                analysis(
+                    ContextSeverity::Blocking,
+                    self.estimator.estimate_messages_tokens(messages),
+                    0,
+                    0,
+                )
+            })
+    }
+
+    fn analyze_request(
+        &self,
+        estimate: &RequestEstimate,
+        budget: &dyn TokenBudgetPolicy,
+    ) -> ContextAnalysis {
+        self.checked_analyze_request(estimate, &budget_to_config(budget))
+            .unwrap_or_else(|_| {
+                analysis(
+                    ContextSeverity::Blocking,
+                    estimate.history_tokens,
+                    estimate.fixed_tokens(),
+                    0,
+                )
+            })
     }
 
     async fn compress(
@@ -198,21 +228,25 @@ impl CompressionPipeline for ContextManager {
         messages: &[ChatMessage],
         budget: &dyn TokenBudgetPolicy,
         meta: &CompressionMeta,
+        force: bool,
+        request: Option<&RequestTokenCaliber>,
     ) -> Result<CompressedView, CompressionError> {
         let budget = budget_to_config(budget);
-        let analysis = self
-            .checked_analyze(messages, &budget)
-            .map_err(CompressionError::from)?;
-        // History must only ever be rewritten with a summary standing in for
-        // the removed messages, so below the auto-compact threshold the
-        // pipeline stays a no-op instead of trimming context silently.
-        if !analysis.should_compact {
+        let analysis = match request {
+            Some(request) => self.checked_analyze_request(&request.estimate, &budget),
+            None => self.checked_analyze(messages, &budget),
+        }
+        .map_err(CompressionError::from)?;
+
+        // Below the threshold the pipeline stays a no-op instead of trimming
+        // context silently — unless forced.
+        if !force && !analysis.should_compact {
             return Ok(CompressedView {
                 messages: messages.to_vec(),
                 removed_count: 0,
                 summary: meta.compact_summary.clone(),
                 updated_meta: meta.clone(),
-                estimated_tokens: analysis.estimated_tokens,
+                estimated_tokens: analysis.history_tokens,
             });
         }
 
@@ -228,19 +262,39 @@ impl CompressionPipeline for ContextManager {
             .await
             .map_err(CompressionError::from)?;
 
-        // Controlled sessions use stdout for protocol traffic. Report only
-        // numeric measurements, and skip attempts with no eligible history.
-        if self.summary_provider.request_policy().is_some()
-            && result.updated_meta.last_compact_turn != meta.last_compact_turn
-        {
-            let limit = CompactionPolicy::from_budget(&budget).history_limit()?;
+        // `last_compact_turn` advances only on a real summary.
+        let compacted = result.updated_meta.last_compact_turn != meta.last_compact_turn;
+        if force && !compacted {
+            return Err(CompressionError::ForcedCompactionInsufficient(format!(
+                "no compactable history: {} messages, {} estimated input tokens",
+                messages.len(),
+                analysis.estimated_tokens
+            )));
+        }
+
+        // The pipeline measures history unanchored; apply the caller's calibration.
+        let calibration_factor = request.map_or(1.0, |request| request.calibration_factor);
+        let history_after = scale_tokens(result.estimated_tokens, calibration_factor);
+
+        // Controlled sessions use stdout for protocol traffic: numeric measurements only.
+        if self.summary_provider.request_policy().is_some() && compacted {
+            let input_budget = CompactionPolicy::from_budget(&budget)
+                .input_budget()
+                .unwrap_or(0);
             let event = serde_json::json!({
                 "event": "context_compacted",
                 "messages_before": messages.len(),
                 "messages_after": result.messages.len(),
                 "estimated_tokens_before": analysis.estimated_tokens,
-                "estimated_tokens_after": result.estimated_tokens,
-                "auto_compact_threshold": self.service.auto_compact_threshold(limit),
+                "estimated_tokens_after": analysis.fixed_tokens.saturating_add(history_after),
+                "history_tokens_before": analysis.history_tokens,
+                "history_tokens_after": history_after,
+                "fixed_tokens": analysis.fixed_tokens,
+                "input_budget": input_budget,
+                "auto_compact_threshold": self.service.auto_compact_threshold(input_budget),
+                "calibration_factor": calibration_factor,
+                "estimate_source": request
+                    .map_or(EstimateSource::Estimate, |request| request.estimate_source),
             });
             let _ = writeln!(std::io::stderr().lock(), "{event}");
         }
@@ -249,7 +303,7 @@ impl CompressionPipeline for ContextManager {
         let removed_count = messages.len().saturating_sub(working_messages.len());
 
         Ok(CompressedView {
-            estimated_tokens: result.estimated_tokens,
+            estimated_tokens: history_after,
             messages: working_messages,
             removed_count,
             summary: result.summary,

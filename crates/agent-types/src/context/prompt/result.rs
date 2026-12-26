@@ -1,8 +1,11 @@
+use crate::context::budget::RequestEstimate;
 use crate::LlmRequest;
 
 pub struct PromptBuildResult {
     pub request: LlmRequest,
+    /// Tokens of `request` as it will be sent: system + tools + history.
     pub estimated_input_tokens: usize,
+    pub request_estimate: RequestEstimate,
     /// The ordered system prompt parts the builder composed before joining
     /// them into `request.messages[0]`. Exposed so a downstream stage (the
     /// agent loop) can run the `*.Chat.system.transform` hooker on the
