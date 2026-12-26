@@ -1,10 +1,10 @@
 use crate::backends::local::backend::{io_error_for_path, LocalBackendState};
 use agent_contracts::backend::{
     capability::{
-        search::{GlobRequest, GrepMode, GrepRequest, GrepResult},
+        search::{GlobRequest, GlobResult, GrepMode, GrepRequest, GrepResult},
         OperationSearch,
     },
-    BackendPath, OperationError,
+    OperationError,
 };
 use async_trait::async_trait;
 use glob::Pattern;
@@ -28,7 +28,7 @@ struct SearchBudget {
     deadline: Instant,
     visited: usize,
     max_entries: usize,
-    duration: Duration,
+    exhausted: bool,
 }
 
 impl SearchBudget {
@@ -41,29 +41,24 @@ impl SearchBudget {
             deadline: Instant::now() + duration,
             visited: 0,
             max_entries,
-            duration,
+            exhausted: false,
         }
     }
 
-    fn visit(&mut self) -> Result<(), OperationError> {
+    /// Account for one filesystem entry. Returns `false` once the walk has
+    /// exhausted its entry or time budget; callers must stop and report a
+    /// truncated result instead of propagating an error.
+    fn visit(&mut self) -> bool {
         self.visited += 1;
         if self.visited > self.max_entries {
-            return Err(OperationError::ExecutionFailed {
-                message: format!(
-                    "search aborted after visiting {} entries; narrow the path or pattern",
-                    self.max_entries
-                ),
-            });
+            self.exhausted = true;
+            return false;
         }
         if Instant::now() >= self.deadline {
-            return Err(OperationError::ExecutionFailed {
-                message: format!(
-                    "search aborted after {}s; narrow the path or pattern",
-                    self.duration.as_secs()
-                ),
-            });
+            self.exhausted = true;
+            return false;
         }
-        Ok(())
+        true
     }
 }
 
@@ -79,7 +74,7 @@ impl LocalSearch {
 
 #[async_trait]
 impl OperationSearch for LocalSearch {
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, OperationError> {
         let base_dir = match request.base_dir.as_ref() {
             Some(path) => self._state.backend_path_to_host(path)?,
             None => self._state.workspace_root_host.clone(),
@@ -96,10 +91,11 @@ impl OperationSearch for LocalSearch {
         // Move the recursive walk (read_dir + canonicalize + is_dir) onto a
         // blocking thread; it's purely CPU/IO-bound and would stall the
         // async worker.
-        let mut host_paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        let (mut host_paths, walk_truncated) = tokio::task::spawn_blocking(move || {
             state.policy.check_read(base_dir.as_path(), "glob")?;
             state.ensure_directory(base_dir.as_path())?;
             let mut out = Vec::new();
+            let mut truncated = false;
             collect_paths(
                 state.as_ref(),
                 base_dir.as_path(),
@@ -108,13 +104,21 @@ impl OperationSearch for LocalSearch {
                 limit,
                 &mut budget,
                 &mut out,
+                &mut truncated,
             )?;
-            Ok::<_, OperationError>(out)
+            Ok::<_, OperationError>((out, truncated))
         })
         .await
         .map_err(|join_error| OperationError::Transport {
             message: format!("glob blocking task panicked: {join_error}"),
         })??;
+        if walk_truncated {
+            tracing::warn!(
+                "glob walk stopped at the search budget ({} entries / {}s); returning partial results",
+                MAX_SEARCH_ENTRIES,
+                MAX_SEARCH_DURATION.as_secs()
+            );
+        }
         host_paths.sort();
 
         let mut entries = Vec::new();
@@ -124,7 +128,10 @@ impl OperationSearch for LocalSearch {
                 break;
             }
         }
-        Ok(entries)
+        Ok(GlobResult {
+            entries,
+            truncated: walk_truncated,
+        })
     }
 
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
@@ -145,24 +152,34 @@ impl OperationSearch for LocalSearch {
         // per entry are syscalls we don't want on the async worker.
         let target_dir_for_walk = target_dir.clone();
         let mut budget = SearchBudget::new();
-        let mut files: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
-            state
-                .policy
-                .check_read(target_dir_for_walk.as_path(), "grep")?;
-            state.ensure_directory(target_dir_for_walk.as_path())?;
-            let mut out = Vec::new();
-            collect_files(
-                state.as_ref(),
-                target_dir_for_walk.as_path(),
-                &mut budget,
-                &mut out,
-            )?;
-            Ok::<_, OperationError>(out)
-        })
-        .await
-        .map_err(|join_error| OperationError::Transport {
-            message: format!("grep walk blocking task panicked: {join_error}"),
-        })??;
+        let (mut files, walk_truncated): (Vec<PathBuf>, bool) =
+            tokio::task::spawn_blocking(move || {
+                state
+                    .policy
+                    .check_read(target_dir_for_walk.as_path(), "grep")?;
+                state.ensure_directory(target_dir_for_walk.as_path())?;
+                let mut out = Vec::new();
+                let mut truncated = false;
+                collect_files(
+                    state.as_ref(),
+                    target_dir_for_walk.as_path(),
+                    &mut budget,
+                    &mut out,
+                    &mut truncated,
+                )?;
+                Ok::<_, OperationError>((out, truncated))
+            })
+            .await
+            .map_err(|join_error| OperationError::Transport {
+                message: format!("grep walk blocking task panicked: {join_error}"),
+            })??;
+        if walk_truncated {
+            tracing::warn!(
+                "grep walk stopped at the search budget ({} entries / {}s); returning partial results",
+                MAX_SEARCH_ENTRIES,
+                MAX_SEARCH_DURATION.as_secs()
+            );
+        }
         files.sort();
 
         let mut entries = Vec::new();
@@ -234,7 +251,10 @@ impl OperationSearch for LocalSearch {
             }
         }
 
-        Ok(GrepResult { entries })
+        Ok(GrepResult {
+            entries,
+            truncated: walk_truncated,
+        })
     }
 }
 
@@ -246,13 +266,17 @@ fn collect_paths(
     limit: Option<usize>,
     budget: &mut SearchBudget,
     entries: &mut Vec<PathBuf>,
+    truncated: &mut bool,
 ) -> Result<(), OperationError> {
-    budget.visit()?;
     // Caller already policy-checked the walk root; re-check only when
     // descending into a new subdirectory.
     state.policy.check_read(current, "glob")?;
     for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
+        if !budget.visit() {
+            *truncated = true;
+            return Ok(());
+        }
         let path = entry.path();
         state.policy.check_read(path.as_path(), "glob")?;
         let relative = path
@@ -267,8 +291,17 @@ fn collect_paths(
             }
         }
         if path.is_dir() {
-            collect_paths(state, root, path.as_path(), pattern, limit, budget, entries)?;
-            if limit.is_some_and(|limit| entries.len() >= limit) {
+            collect_paths(
+                state,
+                root,
+                path.as_path(),
+                pattern,
+                limit,
+                budget,
+                entries,
+                truncated,
+            )?;
+            if *truncated || limit.is_some_and(|limit| entries.len() >= limit) {
                 return Ok(());
             }
         }
@@ -281,15 +314,22 @@ fn collect_files(
     current: &Path,
     budget: &mut SearchBudget,
     entries: &mut Vec<PathBuf>,
+    truncated: &mut bool,
 ) -> Result<(), OperationError> {
-    budget.visit()?;
     state.policy.check_read(current, "grep")?;
     for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
+        if !budget.visit() {
+            *truncated = true;
+            return Ok(());
+        }
         let path = entry.path();
         state.policy.check_read(path.as_path(), "grep")?;
         if path.is_dir() {
-            collect_files(state, path.as_path(), budget, entries)?;
+            collect_files(state, path.as_path(), budget, entries, truncated)?;
+            if *truncated {
+                return Ok(());
+            }
         } else if path.is_file() {
             entries.push(path);
         }

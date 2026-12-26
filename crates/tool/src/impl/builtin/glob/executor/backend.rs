@@ -144,10 +144,10 @@ impl ToolExecutor for GlobToolExecutor {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        let truncated = result.len() >= GLOB_LIMIT;
+        let truncated = result.truncated || result.entries.len() >= GLOB_LIMIT;
 
         let output = Self::format_output(
-            &result,
+            &result.entries,
             truncated,
             duration_ms,
             backend.requires_text_files(),

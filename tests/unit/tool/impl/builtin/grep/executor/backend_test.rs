@@ -394,6 +394,30 @@ fn bounded_collector_strips_carriage_returns() {
     assert_eq!(lines, vec!["hello", "world"]);
 }
 
+/// The cumulative byte budget stops the collector even when the line-count
+/// window is far from full.
+#[test]
+fn bounded_collector_stops_at_cumulative_byte_cap() {
+    let collector = BoundedLineCollector::new(MAX_COLLECTION_WINDOW as usize);
+    let line = "x".repeat(MAX_COLLECTED_LINE_BYTES);
+    let mut accepted = 0usize;
+    for _ in 0..MAX_COLLECTION_WINDOW {
+        if collector.on_line(&line) {
+            accepted += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        accepted < MAX_COLLECTION_WINDOW as usize,
+        "byte cap must stop before the line-count cap, accepted {accepted}"
+    );
+    assert!(
+        accepted.saturating_mul(MAX_COLLECTED_LINE_BYTES) <= MAX_COLLECTION_BYTES,
+        "retained bytes must respect the budget, accepted {accepted}"
+    );
+}
+
 /// FilesWithMatches widens cap to `MAX_COLLECTION_WINDOW` (not
 /// `head_limit + 1`) so the downstream mtime top-K sort sees the full
 /// match set.

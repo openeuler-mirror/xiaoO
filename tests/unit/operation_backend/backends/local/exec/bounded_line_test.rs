@@ -64,3 +64,23 @@ async fn empty_input_reports_eof() {
     );
     assert!(buf.is_empty());
 }
+
+#[test]
+fn trim_incomplete_utf8_backs_off_to_char_boundary() {
+    let mut bytes = "é".as_bytes().to_vec();
+    bytes.pop();
+    trim_incomplete_utf8(&mut bytes);
+    assert!(
+        bytes.is_empty(),
+        "the incomplete multi-byte suffix must be dropped"
+    );
+
+    let mut bytes = "aé".as_bytes().to_vec();
+    bytes.pop();
+    trim_incomplete_utf8(&mut bytes);
+    assert_eq!(bytes, b"a", "the valid ASCII prefix must be kept");
+
+    let mut bytes = "ok".as_bytes().to_vec();
+    trim_incomplete_utf8(&mut bytes);
+    assert_eq!(bytes, b"ok", "valid UTF-8 must be untouched");
+}

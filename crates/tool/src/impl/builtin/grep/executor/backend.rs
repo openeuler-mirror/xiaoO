@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use super::super::validation::backend as validation;
 use super::constants::{
     default_timeout_ms, max_timeout_ms, ABSOLUTE_HARD_CAP, DEFAULT_HEAD_LIMIT,
-    MAX_COLLECTION_WINDOW, MAX_COLLECTED_LINE_BYTES, RG_MAX_COLUMNS,
+    MAX_COLLECTED_LINE_BYTES, MAX_COLLECTION_BYTES, MAX_COLLECTION_WINDOW, RG_MAX_COLUMNS,
     VCS_DIRECTORIES_TO_EXCLUDE,
 };
 use super::input::{GrepInput, OutputMode};
@@ -81,6 +81,10 @@ fn terminate_options(mut args: Vec<String>) -> Vec<String> {
 enum RgError {
     Unavailable,
     Failed(String),
+    /// The backend stopped reading at its hard stream byte cap. This is not
+    /// a paging window: re-running with a larger `offset` cannot recover the
+    /// dropped bytes, so report it instead of returning a partial page.
+    OutputTruncated,
 }
 
 impl From<String> for RgError {
@@ -94,6 +98,9 @@ impl std::fmt::Display for RgError {
         match self {
             Self::Unavailable => f.write_str("rg is unavailable"),
             Self::Failed(message) => f.write_str(message),
+            Self::OutputTruncated => f.write_str(
+                "grep output exceeded the 16 MiB stream limit; narrow the search path or pattern",
+            ),
         }
     }
 }
@@ -350,6 +357,10 @@ impl GrepExecutor {
             .into());
         }
 
+        if result.stream_truncated {
+            return Err(RgError::OutputTruncated);
+        }
+
         let collector_capped = result.stopped_early;
 
         let lines = match Arc::try_unwrap(collector) {
@@ -494,6 +505,13 @@ impl GrepExecutor {
             ));
         }
 
+        if result.stream_truncated {
+            return Err(
+                "grep output exceeded the 16 MiB stream limit; narrow the search path or pattern"
+                    .to_string(),
+            );
+        }
+
         let collector_capped = result.stopped_early;
         let lines = match Arc::try_unwrap(collector) {
             Ok(c) => c.into_lines(),
@@ -580,6 +598,10 @@ impl GrepExecutor {
         .await
         {
             Ok((lines, capped)) => (lines, capped),
+            Err(RgError::OutputTruncated) => return Err(
+                "grep output exceeded the 16 MiB stream limit; narrow the search path or pattern"
+                    .into(),
+            ),
             Err(RgError::Failed(message)) if client_backend => return Err(message),
             Err(rg_err) => {
                 // `rg` is missing or errored; fall back to GNU `grep`, which is
@@ -944,6 +966,7 @@ impl ToolExecutor for GrepExecutor {
 #[derive(Default)]
 struct BoundedCollectorState {
     kept: Vec<String>,
+    kept_bytes: usize,
 }
 
 /// [`LineSink`] that bounds collected stdout to a fixed number of lines.
@@ -953,6 +976,7 @@ struct BoundedCollectorState {
 /// `apply_head_limit`, so skipping here too would double-skip.
 struct BoundedLineCollector {
     max_keep: usize,
+    max_bytes: usize,
     inner: Mutex<BoundedCollectorState>,
 }
 
@@ -960,6 +984,7 @@ impl BoundedLineCollector {
     fn new(max_keep: usize) -> Self {
         Self {
             max_keep,
+            max_bytes: MAX_COLLECTION_BYTES,
             inner: Mutex::new(BoundedCollectorState::default()),
         }
     }
@@ -1010,7 +1035,12 @@ impl LineSink for BoundedLineCollector {
         if guard.kept.len() >= self.max_keep {
             return false;
         }
-        guard.kept.push(normalize_collected_line(line));
+        let normalized = normalize_collected_line(line);
+        if guard.kept_bytes.saturating_add(normalized.len()) > self.max_bytes {
+            return false;
+        }
+        guard.kept_bytes += normalized.len();
+        guard.kept.push(normalized);
         true
     }
 }

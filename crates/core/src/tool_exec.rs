@@ -748,10 +748,7 @@ pub(super) fn truncate_tool_output(tool_name: &str, call_id: &str, output: &str)
 }
 
 /// Persist a truncated tool output without letting one result fill the disk.
-pub(super) fn write_saved_tool_output(
-    path: &std::path::Path,
-    output: &str,
-) -> std::io::Result<()> {
+pub(super) fn write_saved_tool_output(path: &std::path::Path, output: &str) -> std::io::Result<()> {
     if output.len() <= MAX_SAVED_TOOL_OUTPUT_BYTES {
         return std::fs::write(path, output);
     }

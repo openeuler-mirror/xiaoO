@@ -40,6 +40,11 @@ pub struct ExecResult {
     /// backends that override [`OperationExec::exec_streaming`]; the
     /// default implementation never sets this flag.
     pub stopped_early: bool,
+    /// `true` when the backend stopped reading because the stream exceeded
+    /// its hard byte cap (as opposed to the sink asking it to stop). Both
+    /// flags can be set at once: the hard cap also kills the child, so
+    /// `stopped_early` stays `true` for exit-code handling.
+    pub stream_truncated: bool,
 }
 
 /// Sink for stdout lines during a streaming exec ([`OperationExec::exec_streaming`]).

@@ -27,6 +27,11 @@ pub const ABSOLUTE_HARD_CAP: u32 = 2_000;
 /// `head_limit`/`offset` the caller passes.
 pub const MAX_COLLECTION_WINDOW: u32 = ABSOLUTE_HARD_CAP + 1;
 
+/// Cumulative byte budget for one collector. Bounds the retained match set
+/// independently of the backend's own output cap, so a backend that buffers
+/// before streaming cannot make the collector grow without limit.
+pub const MAX_COLLECTION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Cap on per-line output length emitted by `rg` (via `--max-columns`).
 /// Lines longer than this are replaced by rg with a placeholder.
 pub const RG_MAX_COLUMNS: u32 = 500;

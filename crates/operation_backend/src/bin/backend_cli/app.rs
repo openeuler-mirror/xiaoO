@@ -269,7 +269,7 @@ async fn handle_request(
             base_dir,
             limit,
         } => {
-            let entries = backend
+            let result = backend
                 .search()
                 .glob(GlobRequest {
                     pattern,
@@ -277,8 +277,10 @@ async fn handle_request(
                     limit,
                 })
                 .await?;
+            let entries = result.entries;
             Ok(json!({
-                "entries": entries.into_iter().map(|entry| entry.native().to_string()).collect::<Vec<_>>()
+                "entries": entries.into_iter().map(|entry| entry.native().to_string()).collect::<Vec<_>>(),
+                "truncated": result.truncated
             }))
         }
         BackendCliRequest::Grep {
@@ -300,6 +302,7 @@ async fn handle_request(
                 .await?;
             Ok(json!({
                 "entries": result.entries,
+                "truncated": result.truncated,
             }))
         }
         BackendCliRequest::TempPath {

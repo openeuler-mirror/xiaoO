@@ -95,6 +95,24 @@ where
     }
 }
 
+/// Drop trailing bytes that form an incomplete UTF-8 sequence.
+///
+/// `read_bounded_line` cuts an over-long line at a byte boundary, which can
+/// split a multi-byte character. Callers that need valid UTF-8 (for example
+/// the dyn-sandbox stderr parser, which drops non-UTF-8 lines) call this
+/// before decoding so a truncated line is not discarded wholesale.
+pub(super) fn trim_incomplete_utf8(bytes: &mut Vec<u8>) {
+    for _ in 0..3 {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => return,
+            Err(error) if error.error_len().is_none() => {
+                bytes.pop();
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../../../../tests/unit/operation_backend/backends/local/exec/bounded_line_test.rs"]
 mod tests;

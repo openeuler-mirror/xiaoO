@@ -10,7 +10,7 @@ use agent_contracts::backend::capability::{
         WriteBytesRequest,
     },
     path::{OperationPathResolver, ResolvePathRequest},
-    search::{GlobRequest, GrepRequest, GrepResult, OperationSearch},
+    search::{GlobRequest, GlobResult, GrepRequest, GrepResult, OperationSearch},
 };
 use agent_contracts::backend::{
     BackendId, BackendInstance, BackendInstanceId, BackendLifecycleState, BackendPath,
@@ -1205,7 +1205,7 @@ impl OperationFileSystem for TextOnlyBackend {
 
 #[async_trait]
 impl OperationSearch for TextOnlyBackend {
-    async fn glob(&self, _: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, _: GlobRequest) -> Result<GlobResult, OperationError> {
         Err(text_only())
     }
     async fn grep(&self, _: GrepRequest) -> Result<GrepResult, OperationError> {

@@ -140,6 +140,10 @@ fn exec_caps_oversized_stdout_and_marks_truncation() {
         out.contains("xiaoo: output truncated"),
         "truncated stream must carry a visible marker"
     );
+    assert!(
+        result.stream_truncated,
+        "buffered exec must report the hard stream cap"
+    );
 
     let _ = std::fs::remove_dir_all(root.as_path());
 }
@@ -273,6 +277,34 @@ fn exec_streaming_drains_to_eof_when_sink_never_stops() {
     let _ = std::fs::remove_dir_all(root.as_path());
 }
 
+// tokio `Lines` strips the `\r` of a CRLF line; `read_bounded_line` must
+// preserve that contract at the `exec_streaming` call site.
+#[test]
+fn exec_streaming_strips_crlf_before_handing_lines_to_sink() {
+    let (_guard, root, workspace, backend, runtime) = locked_bash_backend("xiaoo-stream-", "crlf");
+
+    let collector = Arc::new(AllLinesCollector {
+        kept: Mutex::new(Vec::new()),
+    });
+    let sink: Arc<dyn LineSink> = Arc::clone(&collector) as Arc<dyn LineSink>;
+
+    let result = runtime
+        .block_on(backend.exec().exec_streaming(
+            bash_request(&workspace, "printf 'a\\r\\nb\\r\\n'", 5_000),
+            sink,
+        ))
+        .unwrap();
+
+    assert_eq!(result.exit_code, Some(0));
+    let guard = collector.kept.lock().unwrap();
+    assert_eq!(
+        *guard,
+        vec!["a", "b"],
+        "CRLF must be normalized to bare lines"
+    );
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
 // A single output line far larger than the 1 MiB per-line budget must be
 // delivered to the sink as a bounded prefix plus a truncation marker, not
 // allocated in full. This is the regression test for the task-5264 OOM:
@@ -300,6 +332,10 @@ fn exec_streaming_truncates_giant_single_line() {
     assert!(
         !result.stopped_early,
         "2 MB is under the 16 MiB stream cap, so the stream must not be cut"
+    );
+    assert!(
+        !result.stream_truncated,
+        "a line-level cut must not be reported as a stream-level cap"
     );
 
     let guard = collector.kept.lock().unwrap();
@@ -345,6 +381,10 @@ fn exec_streaming_stops_at_total_stream_cap() {
     assert!(
         result.stopped_early,
         "stream cap must stop the child early; got {result:?}"
+    );
+    assert!(
+        result.stream_truncated,
+        "the 16 MiB hard cap must be distinguishable from a sink stop; got {result:?}"
     );
     assert!(!result.timed_out, "must stop before the overall timeout");
     assert!(
