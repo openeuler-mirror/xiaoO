@@ -237,9 +237,6 @@ async fn record_tool_results(
         emit_tool_result_event(ctx, &result);
 
         if let Some(suspended_call) = SuspendedToolCall::from_tool_result(&result) {
-            // Defer: no tool_result message now (the resumer appends it once the
-            // child finishes). Recording the raw result keeps tool_results complete.
-            ctx.turn.tool_results.push(result);
             suspended_calls.push(suspended_call);
             continue;
         }
@@ -254,7 +251,6 @@ async fn record_tool_results(
         if let Some(note) = update_tool_streak(ctx.state, &result) {
             streak_note = Some(note);
         }
-        ctx.turn.tool_results.push(result);
     }
 
     if stop_after_batch && suspended_calls.is_empty() {

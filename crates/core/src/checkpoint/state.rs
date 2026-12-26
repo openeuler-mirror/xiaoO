@@ -74,7 +74,7 @@ impl ContextState {
 
     pub fn apply(&self, state: &mut LoopState, turn_number: &mut u32) {
         // Keep the Arc shared with RuntimeView, and the current cancellation token.
-        *state.messages.write() = self.loop_state.messages.clone();
+        *state.messages.write() = self.loop_state.messages.as_ref().clone();
         state.turn_count = self.loop_state.turn_count;
         state.token_usage = self.loop_state.token_usage.clone();
         state.last_token_usage = self.loop_state.last_token_usage.clone();

@@ -101,8 +101,6 @@ struct LaneRunInput {
 struct LaneTerminal {
     result: AppTurnResult,
     terminal: SubagentTerminalSnapshot,
-    loop_state: LoopStateSnapshot,
-    memory_snapshot: MemorySnapshot,
 }
 
 pub(crate) struct SessionSupervisor {
@@ -680,9 +678,6 @@ impl SessionSupervisor {
     ) -> Result<LaneTerminal, SessionServiceError> {
         let mut user_message = input.user_message;
         let mut append_user_message = input.append_user_message;
-        let mut loop_state = self.load_lane_loop_state(&input.agent_id).await?;
-        let mut memory_snapshot = self.load_lane_memory_snapshot(&input.agent_id).await?;
-        let mut tool_manifest = self.load_lane_tool_manifest(&input.agent_id).await?;
         let mut next_resolved_runtime = input.resolved_runtime;
 
         // Determine once whether this lane is the root lane; the root
@@ -745,53 +740,38 @@ impl SessionSupervisor {
                 loop_event_sink_override: input.loop_event_sink_override.clone(),
                 interaction_handle_override: input.interaction_handle_override.clone(),
                 channel_file_sender_override: input.channel_file_sender_override.clone(),
-                loop_state: loop_state.clone(),
-                memory_snapshot: memory_snapshot.clone(),
-                tool_manifest: tool_manifest.clone(),
                 cancellation_token: input.cancellation_token.clone(),
                 command_context: input.command_context.clone(),
             })
             .await?;
 
-            loop_state = Some(worker_result.loop_state.clone());
-            memory_snapshot = Some(worker_result.memory_snapshot.clone());
-            tool_manifest = Some(worker_result.tool_manifest.clone());
-            self.persist_lane_state(
-                &input.agent_id,
-                loop_state.clone(),
-                memory_snapshot.clone(),
-                tool_manifest.clone(),
-                None,
-            )
-            .await?;
-
             match worker_result.loop_result {
                 RuntimeOutput::Complete(outcome) => {
-                    let terminal = terminal_from_outcome(
-                        outcome,
-                        worker_result.loop_state,
-                        worker_result.memory_snapshot,
-                    );
+                    let terminal = terminal_from_outcome(outcome, &worker_result.loop_state);
                     self.persist_lane_state(
                         &input.agent_id,
-                        Some(terminal.loop_state.clone()),
-                        Some(terminal.memory_snapshot.clone()),
-                        tool_manifest.clone(),
+                        Some(worker_result.loop_state),
+                        Some(worker_result.memory_snapshot),
+                        Some(worker_result.tool_manifest),
                         None,
                     )
                     .await?;
                     return Ok(terminal);
                 }
                 RuntimeOutput::Suspended(suspended_calls) => {
-                    let mut resumed_loop_state =
-                        loop_state
-                            .clone()
-                            .ok_or_else(|| SessionServiceError::CoreRun {
-                                message: format!(
-                                    "suspended lane '{}' is missing persisted loop state",
-                                    input.agent_id
-                                ),
-                            })?;
+                    // Publish the suspended boundary before waiting. Join results
+                    // must never mutate a snapshot already visible to readers.
+                    let mut resumed_loop_state = worker_result.loop_state;
+                    let mut memory_snapshot = worker_result.memory_snapshot;
+                    let tool_manifest = worker_result.tool_manifest;
+                    self.persist_lane_state(
+                        &input.agent_id,
+                        Some(resumed_loop_state.clone()),
+                        Some(memory_snapshot.clone()),
+                        Some(tool_manifest.clone()),
+                        None,
+                    )
+                    .await?;
 
                     let join_ids: Vec<String> = suspended_calls
                         .iter()
@@ -942,7 +922,7 @@ impl SessionSupervisor {
                             }
                         };
 
-                        resumed_loop_state.messages.push(tool_result_msg);
+                        Arc::make_mut(&mut resumed_loop_state.messages).push(tool_result_msg);
 
                         if let Some(sink) = loop_event_sink.as_ref() {
                             sink.on_tool_result(
@@ -963,14 +943,16 @@ impl SessionSupervisor {
                         }
                     }
 
-                    drop_unanswered_tool_uses(&mut resumed_loop_state.messages);
-
-                    loop_state = Some(resumed_loop_state.clone());
+                    drop_unanswered_tool_uses(
+                        Arc::make_mut(&mut resumed_loop_state.messages).as_mut_slice(),
+                    );
+                    memory_snapshot.messages = Arc::clone(&resumed_loop_state.messages);
+                    memory_snapshot.updated_at = current_time_ms();
                     self.persist_lane_state(
                         &input.agent_id,
                         Some(resumed_loop_state),
-                        memory_snapshot.clone(),
-                        tool_manifest.clone(),
+                        Some(memory_snapshot),
+                        Some(tool_manifest),
                         None,
                     )
                     .await?;
@@ -1295,60 +1277,6 @@ impl SessionSupervisor {
             .await
     }
 
-    async fn load_lane_loop_state(
-        &self,
-        agent_id: &AgentId,
-    ) -> Result<Option<LoopStateSnapshot>, SessionServiceError> {
-        let session = self.session.lock().await;
-        if *agent_id == session.runtime.agent_id {
-            return Ok(session.loop_state.clone());
-        }
-
-        let lane = session
-            .agents
-            .get(&agent_id.0)
-            .ok_or_else(|| SessionServiceError::CoreRun {
-                message: format!("missing lane state for agent '{}'", agent_id),
-            })?;
-        Ok(lane.loop_state.clone())
-    }
-
-    async fn load_lane_memory_snapshot(
-        &self,
-        agent_id: &AgentId,
-    ) -> Result<Option<MemorySnapshot>, SessionServiceError> {
-        let session = self.session.lock().await;
-        if *agent_id == session.runtime.agent_id {
-            return Ok(session.memory_snapshot.clone());
-        }
-
-        let lane = session
-            .agents
-            .get(&agent_id.0)
-            .ok_or_else(|| SessionServiceError::CoreRun {
-                message: format!("missing memory state for agent '{}'", agent_id),
-            })?;
-        Ok(lane.memory_snapshot.clone())
-    }
-
-    async fn load_lane_tool_manifest(
-        &self,
-        agent_id: &AgentId,
-    ) -> Result<Option<Vec<ToolSpecSnapshot>>, SessionServiceError> {
-        let session = self.session.lock().await;
-        if *agent_id == session.runtime.agent_id {
-            return Ok(session.runtime.tool_manifest.clone());
-        }
-
-        let lane = session
-            .agents
-            .get(&agent_id.0)
-            .ok_or_else(|| SessionServiceError::CoreRun {
-                message: format!("missing tool manifest state for agent '{}'", agent_id),
-            })?;
-        Ok(lane.tool_manifest.clone())
-    }
-
     pub(crate) async fn restore_controlled_turn(&self, loop_state: Option<LoopStateSnapshot>) {
         let mut session = self.session.lock().await;
         session.loop_state = loop_state;
@@ -1363,7 +1291,7 @@ impl SessionSupervisor {
         agent_id: &AgentId,
         loop_state: Option<LoopStateSnapshot>,
         memory_snapshot: Option<MemorySnapshot>,
-        tool_manifest: Option<Vec<ToolSpecSnapshot>>,
+        tool_manifest: Option<Arc<[ToolSpecSnapshot]>>,
         last_error: Option<String>,
     ) -> Result<(), SessionServiceError> {
         let mut session = self.session.lock().await;
@@ -1667,11 +1595,7 @@ fn runtime_input_from_session(
     }
 }
 
-fn terminal_from_outcome(
-    outcome: AgentOutcome,
-    loop_state: LoopStateSnapshot,
-    memory_snapshot: MemorySnapshot,
-) -> LaneTerminal {
+fn terminal_from_outcome(outcome: AgentOutcome, loop_state: &LoopStateSnapshot) -> LaneTerminal {
     let completed_at_ms = current_time_ms();
 
     let (status, reply, messages, token_usage, estimated_input_tokens, outcome) = match outcome {
@@ -1756,8 +1680,6 @@ fn terminal_from_outcome(
             error: None,
             completed_at_ms,
         },
-        loop_state,
-        memory_snapshot,
     }
 }
 

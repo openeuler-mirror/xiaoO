@@ -1,3 +1,6 @@
+use agent_types::compression::CompressedView;
+use agent_types::tool::ToolExecutionResult;
+
 struct StreamingTestProvider {
     capabilities: ProviderCapabilities,
 }
@@ -56,7 +59,7 @@ impl LlmProvider for StreamingTestProvider {
                 },
                 stop_reason: StopReason::EndTurn,
             },
-            kv_cache_chunk_hashes: vec![],
+            kv_cache_chunk_hashes: vec!["chunk-a".into(), "chunk-b".into()],
         })
     }
 
@@ -163,8 +166,8 @@ struct FixedPromptBuilder;
 impl PromptBuilder for FixedPromptBuilder {
     async fn build(&self, input: PromptBuildInput) -> Result<PromptBuildResult, PromptBuildError> {
         Ok(PromptBuildResult {
+            estimated_input_tokens: input.messages.len(),
             request: LlmRequest::new(input.messages),
-            estimated_input_tokens: 0,
             system_parts: Vec::new(),
         })
     }
@@ -752,6 +755,38 @@ fn loop_context<'a>(
     }
 }
 
+#[tokio::test]
+async fn completed_request_releases_prompt_but_keeps_input_estimate() {
+    let runtime = test_runtime(wrapped(Arc::new(StreamingTestProvider::new())));
+    let estimator = TokenEstimator::new();
+    let mut state = LoopState::new("request-release".into());
+    state.messages.write().push(ChatMessage::user("task"));
+    let mut snapshot = runtime.snapshot();
+    snapshot.feature_flags.kvcache_enabled = true;
+    let mut ctx = loop_context(
+        snapshot,
+        &mut state,
+        AgentLoopInput::new("task"),
+        &estimator,
+    );
+    build_messages(&mut ctx).await.unwrap();
+    let estimate = ctx
+        .turn
+        .build_messages_output
+        .as_ref()
+        .unwrap()
+        .estimated_input_tokens;
+    assert!(estimate > 0);
+    llm_call_with_recovery(&mut ctx).await.unwrap();
+    assert!(ctx.turn.build_messages_output.is_none());
+    assert_eq!(ctx.turn.estimated_input_tokens, estimate);
+    assert_eq!(ctx.state.messages.read().len(), 1);
+    assert_eq!(
+        serde_json::to_value(&ctx.state.kv_cache_map).unwrap(),
+        json!({"chunk-a": "", "chunk-b": ""})
+    );
+}
+
 #[test]
 fn compression_trigger_as_str() {
     assert_eq!(CompressionTrigger::Automatic.as_str(), "automatic");
@@ -956,7 +991,6 @@ async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
         assert!(!error.to_string().contains("private"));
         assert_eq!(*ctx.state.messages.read(), original);
         assert_eq!(ctx.state.compression_meta, meta);
-        assert!(ctx.turn.compression_output.is_none());
     }
 }
 
@@ -984,7 +1018,9 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
         messages.push(message);
     }
     messages.extend(long_tool_history(&estimator));
+    let original_count = messages.len();
     *state.messages.write() = messages;
+    let shared_history = state.messages_arc();
     let mut ctx = loop_context(
         snapshot,
         &mut state,
@@ -994,21 +1030,19 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
     compress(&mut ctx, CompressionTrigger::Automatic)
         .await
         .unwrap();
-    let view = ctx
-        .turn
-        .compression_output
+    let history = shared_history.read();
+    assert!(history.len() < original_count);
+    assert!(ctx
+        .state
+        .compression_meta
+        .compact_summary
         .as_ref()
-        .expect("summary must trigger");
-    assert!(view.removed_count > 0);
-    assert!(view
-        .summary
-        .as_ref()
-        .unwrap()
+        .expect("summary must trigger")
         .starts_with("Conversation summary:\n"));
-    assert!(view.messages.iter().any(|message| message.blocks.iter().any(|block| matches!(block, ContentBlock::Text {text} if text.starts_with("auto_compact:\n")))));
-    assert_eq!(view.messages, *ctx.state.messages.read());
-    let outputs = view
-        .messages
+    assert!(history.iter().any(|message| message.blocks.iter().any(
+        |block| matches!(block, ContentBlock::Text {text} if text.starts_with("auto_compact:\n"))
+    )));
+    let outputs = history
         .iter()
         .flat_map(|message| &message.blocks)
         .filter_map(|block| {
@@ -1031,7 +1065,7 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
             assert_eq!(*output, "x".repeat(20_000));
         }
     }
-    for message in &view.messages {
+    for message in history.iter() {
         let mut uncached = message.clone();
         uncached.estimated_tokens = None;
         assert_eq!(

@@ -158,3 +158,71 @@ fn parallel_agents_keep_frames_intact_and_call_ids_independent() {
         assert_eq!(own[1]["type"], "tool_result");
     }
 }
+
+#[test]
+fn completed_calls_do_not_accumulate_or_suppress_reused_ids() {
+    let (sink, capture) = sink();
+    let root = AgentId("root".into());
+    for _ in 0..2 {
+        sink.emit(ToolLifecycleEvent::Running {
+            call_id: "reused".into(),
+            tool_name: "bash".into(),
+            args_preview: String::new(),
+        });
+        sink.on_tool_result(&root, &result("reused", false));
+        assert!(sink.state.lock().unwrap().calls.is_empty());
+    }
+    let frames = events(&capture);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[2]["data"]["status"], "running");
+
+    let sink =
+        JsonEventSink::with_writer("s".into(), "root".into(), false, Box::new(std::io::sink()));
+    for i in 0..10_000 {
+        let id = format!("id-{i}");
+        if i % 2 == 0 {
+            sink.emit(ToolLifecycleEvent::Pending {
+                call_id: id.clone(),
+                tool_name: "bash".into(),
+                args_preview: String::new(),
+            });
+        }
+        sink.on_tool_result(&root, &result(&id, i % 3 == 0));
+    }
+    let state = sink.state.lock().unwrap();
+    assert!(state.calls.is_empty());
+    assert!(state.calls.capacity() < 32);
+}
+
+#[test]
+fn loop_cleanup_is_agent_scoped_and_preserves_suspended_calls() {
+    let (sink, capture) = sink();
+    let root = AgentId("root".into());
+    let child = AgentId("child".into());
+    for agent in [&root, &child] {
+        sink.emit(
+            ToolLifecycleEvent::Running {
+                call_id: "same".into(),
+                tool_name: "join_subagent".into(),
+                args_preview: String::new(),
+            }
+            .scoped(agent.clone()),
+        );
+    }
+    let end = |agent, reason: &str| {
+        sink.on_loop_end(
+            agent,
+            &LoopEndSummary {
+                turn_count: 1,
+                total_tokens: 0,
+                stop_reason: reason.into(),
+            },
+        )
+    };
+    end(&root, "suspended");
+    end(&child, "cancelled");
+    assert_eq!(sink.state.lock().unwrap().calls.len(), 1);
+    sink.on_tool_result(&root, &result("same", false));
+    assert!(sink.state.lock().unwrap().calls.is_empty());
+    assert_eq!(events(&capture).len(), 5);
+}

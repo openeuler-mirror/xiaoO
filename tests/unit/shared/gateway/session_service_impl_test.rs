@@ -798,6 +798,14 @@ async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
     assert!(!reason.contains("private"));
     assert_eq!(model.summaries.load(Ordering::Relaxed), 2);
     let history = state.agents[&child.0].loop_state.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        &history.messages,
+        &state.agents[&child.0]
+            .memory_snapshot
+            .as_ref()
+            .unwrap()
+            .messages,
+    ));
     assert!(history.compression_meta.compact_summary.is_none());
     assert!(
         text_blocks(&history.messages, agent_types::MessageRole::Assistant)
@@ -854,7 +862,7 @@ async fn open_session_preserves_imported_loop_state() {
     seeded.loop_state = Some(LoopStateSnapshot {
         last_token_usage: Default::default(),
         session_id: "s-import".to_string(),
-        messages: imported_messages.clone(),
+        messages: Arc::new(imported_messages.clone()),
         turn_count: 1,
         token_usage: Default::default(),
         compression_meta: Default::default(),
@@ -877,7 +885,7 @@ async fn open_session_preserves_imported_loop_state() {
         .loop_state
         .as_ref()
         .expect("loop_state must be preserved across open_session");
-    assert_eq!(retained.messages, imported_messages);
+    assert_eq!(*retained.messages, imported_messages);
     assert_eq!(retained.turn_count, 1);
 
     // The build path (not the `handle_for_session` shortcut) must have
@@ -900,7 +908,8 @@ async fn open_session_preserves_imported_loop_state() {
             .loop_state
             .as_ref()
             .expect("stored loop_state must be preserved")
-            .messages,
+            .messages
+            .as_slice(),
         imported_messages
     );
     let stored_instance = stored
@@ -2627,5 +2636,54 @@ async fn run_turn_dispatches_idle_state_hook_with_workspace() {
             Some(expected_workspace)
         )],
         "SessionState(idle) hook input must carry the session record's workspace root"
+    );
+}
+
+#[tokio::test]
+async fn completed_turn_shares_one_history_and_releases_it_after_replacement() {
+    let workspace = TempDir::new().unwrap();
+    let store = Arc::new(InMemorySessionStore::default());
+    let resolver = make_replying_resolver(workspace.path(), Arc::default());
+    let service = make_dependencies(&store, resolver).session_service;
+    let id = "shared-history";
+    service
+        .run_turn(test_open_request(id).into_turn_request("first".into()))
+        .await
+        .unwrap();
+
+    let old = {
+        let saved = store.load(id).await.unwrap();
+        let state = saved.loop_state.as_ref().unwrap();
+        let memory = saved.memory_snapshot.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&state.messages, &memory.messages));
+        let reloaded = store.load(id).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &state.messages,
+            &reloaded.loop_state.unwrap().messages
+        ));
+        assert!(Arc::ptr_eq(
+            saved.runtime.tool_manifest.as_ref().unwrap(),
+            reloaded.runtime.tool_manifest.as_ref().unwrap(),
+        ));
+        for json in [serde_json::to_value(state), serde_json::to_value(memory)] {
+            assert!(json.unwrap()["messages"].is_array());
+        }
+        Arc::downgrade(&state.messages)
+    };
+
+    service
+        .run_turn(test_open_request(id).into_turn_request("second".into()))
+        .await
+        .unwrap();
+    assert!(old.upgrade().is_none());
+    let saved = store.load(id).await.unwrap();
+    let history = saved.loop_state.unwrap().messages;
+    assert!(Arc::ptr_eq(
+        &history,
+        &saved.memory_snapshot.unwrap().messages
+    ));
+    assert_eq!(
+        text_blocks(&history, agent_types::MessageRole::User),
+        vec!["first", "second"]
     );
 }

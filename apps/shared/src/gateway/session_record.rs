@@ -8,6 +8,7 @@ use memory::MemorySnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use subagent::SubagentSessionState;
 use tool::ToolSpecSnapshot;
 use xiaoo_api::runtime::LoopStateSnapshot;
@@ -104,7 +105,7 @@ pub struct SessionRuntimeSnapshot {
     #[serde(default)]
     pub max_turns: Option<u32>,
     #[serde(default)]
-    pub tool_manifest: Option<Vec<ToolSpecSnapshot>>,
+    pub tool_manifest: Option<Arc<[ToolSpecSnapshot]>>,
     #[serde(default)]
     pub subagent_roles: BTreeMap<String, SubagentRoleRecord>,
     #[serde(default)]
@@ -171,7 +172,7 @@ pub struct SessionAgentRecord {
     pub loop_state: Option<LoopStateSnapshot>,
     pub memory_snapshot: Option<MemorySnapshot>,
     #[serde(default)]
-    pub tool_manifest: Option<Vec<ToolSpecSnapshot>>,
+    pub tool_manifest: Option<Arc<[ToolSpecSnapshot]>>,
     #[serde(default)]
     pub last_error: Option<String>,
     pub created_at_ms: u64,

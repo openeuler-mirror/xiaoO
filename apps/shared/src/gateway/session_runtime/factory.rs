@@ -40,7 +40,7 @@ pub(crate) struct AppRuntimeAssembly {
     pub runtime: Runtime,
     pub runtime_view: Option<Arc<dyn RuntimeView>>,
     pub visible_tools: Vec<Arc<dyn ToolSpecView>>,
-    pub tool_manifest: Vec<ToolSpecSnapshot>,
+    pub tool_manifest: Arc<[ToolSpecSnapshot]>,
 }
 
 impl AppRuntimeAssembly {
@@ -78,7 +78,7 @@ impl AppRuntimeFactory {
         resolved: &ResolvedSessionRuntime,
         session: &SessionRecord,
         messages: Arc<RwLock<Vec<agent_types::ChatMessage>>>,
-        existing_tool_manifest: Option<Vec<ToolSpecSnapshot>>,
+        existing_tool_manifest: Option<Arc<[ToolSpecSnapshot]>>,
         operation_backend: Arc<dyn OperationBackend>,
         cancel_token: Option<CancellationToken>,
         controlled: bool,
@@ -140,6 +140,7 @@ impl AppRuntimeFactory {
                             true
                         }),
                 )
+                .into()
             });
         let visible_tools = tool_specs_from_snapshot(&tool_manifest);
 

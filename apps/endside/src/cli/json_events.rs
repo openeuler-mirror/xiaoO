@@ -63,9 +63,7 @@ impl JsonEventSink {
         args_preview: &str,
         status: &str,
     ) {
-        if state.calls.insert((agent.into(), call_id.into())) {
-            self.write(state, "tool_call", agent, json!({ "call_id": call_id, "tool_name": tool_name, "args_preview": args_preview, "status": status }));
-        }
+        self.write(state, "tool_call", agent, json!({ "call_id": call_id, "tool_name": tool_name, "args_preview": args_preview, "status": status }));
     }
 }
 
@@ -92,14 +90,19 @@ impl LoopEventSink for JsonEventSink {
         let mut state = self.state.lock().unwrap();
         // Invalid/filtered calls can produce a result without a lifecycle start.
         // Still give consumers a matching call, explicitly marked as reported.
-        self.call(
-            &mut state,
-            &agent.0,
-            &event.call_id,
-            &event.tool_name,
-            &event.args_preview,
-            "reported",
-        );
+        if !state
+            .calls
+            .remove(&(agent.0.clone(), event.call_id.clone()))
+        {
+            self.call(
+                &mut state,
+                &agent.0,
+                &event.call_id,
+                &event.tool_name,
+                &event.args_preview,
+                "reported",
+            );
+        }
         self.write(
             &mut state,
             "tool_result",
@@ -113,12 +116,18 @@ impl LoopEventSink for JsonEventSink {
     }
 
     fn on_loop_end(&self, agent: &AgentId, summary: &LoopEndSummary) {
+        let mut state = self.state.lock().unwrap();
+        // Suspended joins receive their results from the supervisor after loop_end.
+        if summary.stop_reason != "suspended" {
+            state.calls.retain(|(owner, _)| owner != &agent.0);
+        }
         self.write(
-            &mut self.state.lock().unwrap(),
+            &mut state,
             "loop_end",
             &agent.0,
             serde_json::to_value(summary).unwrap(),
         );
+        drop(state);
         if let Some(debug) = &self.debug {
             debug.on_loop_end(agent, summary);
         }
@@ -167,14 +176,17 @@ impl ToolEventSink for JsonEventSink {
             } => (call_id, tool_name, args_preview, "completed"),
             ToolLifecycleEvent::AgentScoped { .. } => unreachable!(),
         };
-        self.call(
-            &mut self.state.lock().unwrap(),
-            &agent,
-            &call_id,
-            &tool_name,
-            &args_preview,
-            status,
-        );
+        let mut state = self.state.lock().unwrap();
+        if state.calls.insert((agent.clone(), call_id.clone())) {
+            self.call(
+                &mut state,
+                &agent,
+                &call_id,
+                &tool_name,
+                &args_preview,
+                status,
+            );
+        }
     }
 }
 

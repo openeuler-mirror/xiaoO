@@ -7,5 +7,5 @@ publish = false
 
 [dependencies]
 agent-types = { path = "../agent-types" }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 thiserror.workspace = true

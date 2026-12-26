@@ -1310,9 +1310,9 @@ async fn stream_session_input(
             )
             .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
                 let summary = sink.take_loop_summary();
-                let filtered_messages = filter_messages_for_display(&result.messages);
+                filter_messages_for_display(&mut result.messages);
                 // Computed before `raw_reply`/`hook_actions` are moved below.
                 let visible_completion_tokens = result.visible_completion_tokens();
                 // Execute plugin-requested actions daemon-side (e.g.
@@ -1329,7 +1329,7 @@ async fn stream_session_input(
                     }
                 };
                 let _ = tx.send(SseStreamEvent::Done {
-                    reply: result.visible_reply.clone(),
+                    reply: result.visible_reply,
                     raw_reply: result.raw_reply,
                     conversation_id,
                     session_id,
@@ -1342,7 +1342,7 @@ async fn stream_session_input(
                     reasoning_tokens: result.reasoning_tokens,
                     cached_tokens: result.cached_tokens,
                     estimated_input_tokens: result.estimated_input_tokens,
-                    messages: filtered_messages,
+                    messages: result.messages,
                     // Legacy per-lane tag, kept for wire compatibility.
                     stop_reason: summary.map(|s| s.stop_reason).unwrap_or_default(),
                     turn_outcome: result.outcome.as_tag().to_string(),
@@ -2162,50 +2162,18 @@ fn map_channel_message_processing_error(error: ChannelMessageProcessingError) ->
 #[path = "../../../../tests/unit/serverside/httpserver/router_test.rs"]
 mod tests;
 
-fn filter_messages_for_display(
-    messages: &[xiaoo_api::chat::ChatMessage],
-) -> Vec<xiaoo_api::chat::ChatMessage> {
-    messages.iter().map(filter_message_for_display).collect()
-}
-
-fn filter_message_for_display(
-    message: &xiaoo_api::chat::ChatMessage,
-) -> xiaoo_api::chat::ChatMessage {
+fn filter_messages_for_display(messages: &mut [xiaoo_api::chat::ChatMessage]) {
     use xiaoo_api::chat::ContentBlock;
-    let filtered_blocks: Vec<ContentBlock> = message
-        .blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::ToolResult {
-                call_id,
-                tool_name,
-                output,
-                is_error,
-            } => {
-                if tool_name == "ask_user_question" {
-                    let filtered_output = filter_ask_user_question_output(output);
-                    ContentBlock::ToolResult {
-                        call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        output: filtered_output,
-                        is_error: *is_error,
-                    }
-                } else {
-                    block.clone()
-                }
-            }
-            _ => block.clone(),
-        })
-        .collect();
 
-    xiaoo_api::chat::ChatMessage {
-        role: message.role.clone(),
-        blocks: filtered_blocks,
-        message_id: message.message_id.clone(),
-        timestamp_ms: message.timestamp_ms,
-        api_usage_tokens: message.api_usage_tokens,
-        reasoning_content: message.reasoning_content.clone(),
-        estimated_tokens: message.estimated_tokens,
+    for block in messages.iter_mut().flat_map(|message| &mut message.blocks) {
+        if let ContentBlock::ToolResult {
+            tool_name, output, ..
+        } = block
+        {
+            if tool_name == "ask_user_question" {
+                *output = filter_ask_user_question_output(output);
+            }
+        }
     }
 }
 

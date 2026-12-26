@@ -1892,7 +1892,7 @@ impl App {
                         if let Some(mut record) = store.load(&session_id).await {
                             if let Some(ref mut snapshot) = record.loop_state {
                                 crate::services::turn_delete::remove_turn_from_session_messages(
-                                    &mut snapshot.messages,
+                                    Arc::make_mut(&mut snapshot.messages),
                                     turn_index,
                                 );
                             }

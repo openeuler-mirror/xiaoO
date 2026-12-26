@@ -33,6 +33,14 @@ impl SseLoopEventSink {
         }
     }
 
+    fn clear_offsets(&self, agent_id: &AgentId) {
+        for offsets in [&self.last_snapshot_len, &self.last_thinking_snapshot_len] {
+            if let Ok(mut offsets) = offsets.lock() {
+                offsets.remove(&agent_id.0);
+            }
+        }
+    }
+
     pub fn take_loop_summary(&self) -> Option<LoopEndSummary> {
         self.loop_summary
             .lock()
@@ -43,12 +51,7 @@ impl SseLoopEventSink {
 
 impl LoopEventSink for SseLoopEventSink {
     fn on_turn_start(&self, agent_id: &AgentId, turn: u32) {
-        if let Ok(mut len) = self.last_snapshot_len.lock() {
-            len.insert(agent_id.0.clone(), 0);
-        }
-        if let Ok(mut len) = self.last_thinking_snapshot_len.lock() {
-            len.insert(agent_id.0.clone(), 0);
-        }
+        self.clear_offsets(agent_id);
         let _ = self.tx.send(SseStreamEvent::TurnStart {
             agent_id: agent_id.0.clone(),
             turn,
@@ -56,6 +59,9 @@ impl LoopEventSink for SseLoopEventSink {
     }
 
     fn on_assistant_message(&self, agent_id: &AgentId, text: &str) {
+        if self.tx.is_closed() {
+            return;
+        }
         let delta = {
             let mut last_len = self
                 .last_snapshot_len
@@ -80,6 +86,9 @@ impl LoopEventSink for SseLoopEventSink {
     }
 
     fn on_assistant_reasoning(&self, agent_id: &AgentId, text: &str) {
+        if self.tx.is_closed() {
+            return;
+        }
         let delta = {
             let mut last_len = self
                 .last_thinking_snapshot_len
@@ -121,6 +130,7 @@ impl LoopEventSink for SseLoopEventSink {
     }
 
     fn on_loop_end(&self, agent_id: &AgentId, summary: &LoopEndSummary) {
+        self.clear_offsets(agent_id);
         if let Ok(mut stored) = self.loop_summary.lock() {
             *stored = Some(summary.clone());
         }

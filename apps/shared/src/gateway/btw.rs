@@ -192,7 +192,7 @@ pub async fn compose_btw_prompt(
         });
     }
     let (mut history, turn_count) = match record.loop_state.as_ref() {
-        Some(loop_state) => (loop_state.messages.clone(), loop_state.turn_count),
+        Some(loop_state) => (loop_state.messages.as_ref().clone(), loop_state.turn_count),
         None => (Vec::new(), 0),
     };
     sanitize_history_for_btw(&mut history);
