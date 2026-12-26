@@ -935,6 +935,17 @@ fn chat_text_message(
     }
 }
 
+/// A restore re-prices every message, so history comparisons must ignore the
+/// derived per-message token cache.
+fn without_token_cache(
+    mut messages: Vec<xiaoo_api::chat::ChatMessage>,
+) -> Vec<xiaoo_api::chat::ChatMessage> {
+    for message in messages.iter_mut() {
+        message.estimated_tokens = None;
+    }
+    messages
+}
+
 /// Regression for the "Esc → /save → /load loses context" bug:
 /// `cancel_streaming` must keep the stream receiver connected and enter
 /// draining mode, ignore all intermediate updates (ghost messages), and
@@ -1298,7 +1309,10 @@ async fn checkpoint_restore_refreshes_chat_and_discards_old_reveal_buffer() {
         }
         runtime.stream_rx = Some(rx);
         assert!(runtime.poll_stream_updates(&mut state));
-        assert_eq!(state.session_messages, restored);
+        assert_eq!(
+            without_token_cache(state.session_messages.clone()),
+            restored
+        );
         assert_eq!(state.chat_state.messages[0].content, "saved question");
         assert!(state
             .chat_state

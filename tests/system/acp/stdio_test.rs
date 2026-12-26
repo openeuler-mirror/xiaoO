@@ -849,7 +849,7 @@ async fn repeated_summary_truncation_defers_then_blocks_and_rolls_back() {
 }
 
 #[tokio::test]
-async fn failed_precheck_does_not_repeat_or_report_deferred_compression() {
+async fn large_system_prompt_shifts_the_trigger_and_still_blocks_without_repeating_summaries() {
     check_summary_truncation(true).await;
 }
 
@@ -861,13 +861,18 @@ async fn check_summary_truncation(precheck: bool) {
         listener.local_addr().unwrap()
     );
     let model = profile("test", "test-model", &endpoint, "ACP_TEST_KEY");
-    // Only the input pre-check counts the system prompt.
     let system = "s".repeat(if precheck { 16_000 } else { 1 });
     let settings = format!("default_role = 'test'\n[roles.test]\nsystem_prompt = '{system}'\n{model}context_window = 16384\n");
     let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
     let provider = tokio::spawn(async move {
-        let summaries = [false, false, false, false, true, true, false, true, true];
-        for &summary in &summaries[..if precheck { 6 } else { 9 }] {
+        let summaries: &[bool] = if precheck {
+            &[false, false, false, true, true, false, true, true]
+        } else {
+            &[
+                false, false, false, false, false, true, true, false, true, true,
+            ]
+        };
+        for &summary in summaries {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = receive_request(&mut socket).await;
             assert_eq!(request["stream"], true);
@@ -888,7 +893,7 @@ async fn check_summary_truncation(precheck: bool) {
         }
     });
     let mut saved = Value::Null;
-    let failure = if precheck { 7 } else { 8 };
+    let failure = if precheck { 7 } else { 9 };
     for id in 3..=failure {
         let text = format!("private user {id} {}", "a".repeat(8000));
         let response = agent
@@ -939,7 +944,7 @@ async fn check_summary_truncation(precheck: bool) {
         .unwrap();
     assert!(output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(stderr.contains("context_compaction_deferred"), !precheck);
+    assert!(stderr.contains("context_compaction_deferred"));
     assert!(!stderr.contains("private") && !stderr.contains("isolated-test-token"));
 }
 
@@ -979,7 +984,7 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
         }
     });
     for id in 3..8 {
-        let prompt = json!([{"type":"text","text":"private input ".repeat(65)}]);
+        let prompt = json!([{"type":"text","text":"private input ".repeat(93)}]);
         let reply = agent
             .request(
                 id,
@@ -1003,11 +1008,13 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
         .filter(|event| event["event"] == "context_compacted");
     let event = events.next().expect("completed compaction");
     assert!(events.next().is_none());
-    assert_eq!(event["messages_before"], 9);
+    assert_eq!(event["messages_before"], 9, "{event}");
     assert!(event["messages_after"].as_u64().unwrap() < 9);
-    assert_eq!(event["auto_compact_threshold"], 1036);
-    assert!(event["estimated_tokens_before"].as_u64().unwrap() >= 1036);
-    assert!(event["estimated_tokens_after"].as_u64().unwrap() < 1036);
+    assert_eq!(event["input_budget"], 2048, "{event}");
+    let threshold = event["auto_compact_threshold"].as_u64().unwrap();
+    assert_eq!(threshold, 1536, "{event}");
+    assert!(event["estimated_tokens_before"].as_u64().unwrap() >= threshold);
+    assert!(event["estimated_tokens_after"].as_u64().unwrap() < threshold);
     tokio::time::timeout(DEADLINE, provider)
         .await
         .unwrap()
