@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
 use async_trait::async_trait;
 use similar::{ChangeTag, TextDiff};
 
@@ -17,6 +19,7 @@ use super::super::validation::backend as validation;
 use super::input::FileWriteInput;
 use super::output::{CreateOutput, FileWriteOutput, Hunk, StructuredPatch, UpdateOutput};
 use super::spec::FileWriteToolSpec;
+use crate::r#impl::builtin::file_read::dedup::{refresh_read_state_after_write, DedupStateStore};
 use crate::r#impl::builtin::preferred_overwrite_mode;
 use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
@@ -27,11 +30,20 @@ const LSP_DIAG_TIMEOUT_SECS: u64 = 15;
 pub struct FileWriteExecutor {
     spec: Arc<FileWriteToolSpec>,
     services: ToolRuntimeServices,
+    dedup_store: Arc<Mutex<DedupStateStore>>,
 }
 
 impl FileWriteExecutor {
-    pub fn new(spec: Arc<FileWriteToolSpec>, services: ToolRuntimeServices) -> Self {
-        Self { spec, services }
+    pub(crate) fn new(
+        spec: Arc<FileWriteToolSpec>,
+        services: ToolRuntimeServices,
+        dedup_store: Arc<Mutex<DedupStateStore>>,
+    ) -> Self {
+        Self {
+            spec,
+            services,
+            dedup_store,
+        }
     }
 
     fn normalize_path(file_path: &str) -> String {
@@ -215,6 +227,8 @@ impl ToolExecutor for FileWriteExecutor {
         .map_err(|e| ToolExecutionError::ExecutionFailed {
             message: format!("Failed to write file: {}", e),
         })?;
+
+        refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
         let resolved_path = Path::new(resolved.native());
         if let Some(ref lsp) = lsp {

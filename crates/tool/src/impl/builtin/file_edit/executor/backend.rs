@@ -18,7 +18,9 @@ use super::spec::FileEditToolSpec;
 use super::utils::{
     apply_edit_to_file, find_actual_string, get_patch_for_edit, preserve_quote_style,
 };
-use crate::r#impl::builtin::file_read::dedup::{system_time_to_timestamp, DedupStateStore};
+use crate::r#impl::builtin::file_read::dedup::{
+    refresh_read_state_after_write, system_time_to_timestamp, DedupStateStore,
+};
 use crate::r#impl::builtin::preferred_overwrite_mode;
 use crate::r#impl::fs_timeout::timed_on_backend;
 use crate::r#impl::lsp_hooks::{fetch_diagnostics, spawn_touch_file};
@@ -189,7 +191,7 @@ impl ToolExecutor for FileEditExecutor {
                 backend.as_ref(),
                 "file_edit write_bytes",
                 backend.files().write_bytes(WriteBytesRequest {
-                    path: resolved,
+                    path: resolved.clone(),
                     content: input.new_string.as_bytes().to_vec(),
                     mode: write_mode,
                     extra: call.extra.clone(),
@@ -199,6 +201,8 @@ impl ToolExecutor for FileEditExecutor {
             .map_err(|e| ToolExecutionError::ExecutionFailed {
                 message: format!("Failed to write file: {}", e),
             })?;
+
+            refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
             if let Some(ref lsp) = lsp {
                 spawn_touch_file(lsp, std::path::Path::new(&resolved_str));
@@ -270,7 +274,7 @@ impl ToolExecutor for FileEditExecutor {
             backend.as_ref(),
             "file_edit write_bytes",
             backend.files().write_bytes(WriteBytesRequest {
-                path: resolved,
+                path: resolved.clone(),
                 content: updated_content.as_bytes().to_vec(),
                 mode: write_mode,
                 extra: call.extra.clone(),
@@ -280,6 +284,8 @@ impl ToolExecutor for FileEditExecutor {
         .map_err(|e| ToolExecutionError::ExecutionFailed {
             message: format!("Failed to write file: {}", e),
         })?;
+
+        refresh_read_state_after_write(&backend, &self.dedup_store, &resolved).await;
 
         if let Some(ref lsp) = lsp {
             spawn_touch_file(lsp, std::path::Path::new(&resolved_str));

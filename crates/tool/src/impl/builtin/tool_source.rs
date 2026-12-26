@@ -58,7 +58,7 @@ impl ToolSource for BuiltinToolSource {
             discover_count_text_length(),
             discover_file_edit(self.services.clone(), Arc::clone(&self.file_read_state)),
             discover_file_read(self.services.clone(), Arc::clone(&self.file_read_state)),
-            discover_file_write(self.services.clone()),
+            discover_file_write(self.services.clone(), Arc::clone(&self.file_read_state)),
             discover_bash(self.bash_timeout),
             discover_glob(),
             discover_grep(self.grep_timeout),

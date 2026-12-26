@@ -392,3 +392,99 @@ async fn empty_old_string_overwrites_existing_empty_file() {
         "filled\n"
     );
 }
+
+/// A successful edit followed by a second edit of the same file must not be
+/// rejected as `FILE_MODIFIED`: the file changed only because this tool wrote
+/// it, so the recorded read state has to carry the post-write mtime.
+#[tokio::test]
+async fn second_edit_after_read_is_not_rejected_as_external_change() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_path = temp.path().join("sample.rs");
+    std::fs::write(&file_path, "let a = 1;\nlet b = 2;\n").expect("write initial file");
+
+    let backend = operation_backend::local_backend(temp.path().to_path_buf(), None, None, None)
+        .expect("local backend");
+    let runtime = BackendTestRuntime::new(backend);
+
+    let tools = BuiltinToolSource::new(ToolRuntimeServices::default()).discover();
+    let read_executor = tools
+        .iter()
+        .find(|tool| tool.spec.name().0 == "file_read")
+        .expect("file_read tool");
+    let edit_executor = tools
+        .iter()
+        .find(|tool| tool.spec.name().0 == "file_edit")
+        .expect("file_edit tool");
+
+    let read_output = read_executor
+        .executor
+        .invoke(
+            &call("file_read", json!({ "file_path": "sample.rs" })),
+            &runtime,
+        )
+        .await
+        .expect("file_read execution");
+    assert!(matches!(
+        read_output,
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. }
+        }
+    ));
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let first = edit_executor
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "sample.rs",
+                    "old_string": "let a = 1;",
+                    "new_string": "let a = 10;"
+                }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("first file_edit execution");
+    assert!(matches!(
+        first,
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. }
+        }
+    ));
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let second = edit_executor
+        .executor
+        .invoke(
+            &call(
+                "file_edit",
+                json!({
+                    "file_path": "sample.rs",
+                    "old_string": "let b = 2;",
+                    "new_string": "let b = 20;"
+                }),
+            ),
+            &runtime,
+        )
+        .await
+        .expect("second file_edit execution");
+
+    match second {
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Success { .. },
+        } => {}
+        ToolExecutorOutput::Completed {
+            raw_outcome: RawToolOutcome::Error { message },
+        } => panic!("second edit was rejected as an external change: {message}"),
+        other => panic!("unexpected output: {other:?}"),
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read final file"),
+        "let a = 10;\nlet b = 20;\n"
+    );
+}
