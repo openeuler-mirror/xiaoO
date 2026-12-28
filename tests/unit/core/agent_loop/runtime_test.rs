@@ -1135,7 +1135,8 @@ async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
         .expect("summary must trigger")
         .starts_with("Conversation summary:\n"));
     assert!(history.iter().any(|message| message.blocks.iter().any(
-        |block| matches!(block, ContentBlock::Text {text} if text.starts_with("auto_compact:\n"))
+        |block| matches!(block, ContentBlock::Text { text }
+            if text.starts_with("auto_compact:\n") && text.contains("- Framework note:"))
     )));
     let outputs = history
         .iter()
