@@ -473,6 +473,29 @@ async fn a_failed_summary_degrades_a_forced_pass_without_leaking_details() {
 }
 
 #[tokio::test]
+async fn sendable_summary_input_too_large_is_not_silently_degraded() {
+    // 40 x ~1600-char assistant messages are inside the auto-compact window and
+    // still sendable (estimated < input_budget), but the summary request with
+    // the default 4096-token reserve exceeds the summary input ceiling.
+    let provider = SummaryProvider::scripted(
+        true,
+        vec![(agent_types::StopReason::EndTurn, valid_summary())],
+    );
+    let error = Run::new(provider.clone(), history(40, 1600), 20_000)
+        .compress()
+        .await
+        .expect_err("a sendable request must keep the summary input error, not degrade");
+    assert!(
+        error.to_string().contains("summary input too large"),
+        "{error}"
+    );
+    assert!(
+        provider.requests.lock().unwrap().is_empty(),
+        "an oversized summary request must never reach the provider"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_candidate_window_still_reports_forced_insufficiency() {
     let provider = SummaryProvider::scripted(true, Vec::new());
     let error = Run::new(provider.clone(), vec![ChatMessage::user("only")], 128_000)

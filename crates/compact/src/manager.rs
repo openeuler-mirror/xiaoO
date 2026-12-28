@@ -203,10 +203,7 @@ impl ContextManager {
         .await
         {
             Ok(summary) => (summary.summary, None, None),
-            Err(error)
-                if plan.allow_degraded
-                    || matches!(error, CompactError::SummaryInputTooLarge { .. }) =>
-            {
+            Err(error) if plan.allow_degraded => {
                 let Some(reason) = degraded_reason(&error) else {
                     return Err(error);
                 };
