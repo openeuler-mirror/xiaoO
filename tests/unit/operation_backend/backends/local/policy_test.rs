@@ -790,3 +790,80 @@ fn sandbox_outputs_drop_grants_after_approved_path_is_swapped() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unresolvable_paths_skip_denial_probe_but_stay_fail_closed_for_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("tmp").as_path()).unwrap();
+    let loop_path = workspace.join("loop");
+    std::os::unix::fs::symlink("loop", loop_path.as_path()).unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![workspace.clone()],
+        vec![workspace.clone()],
+        false,
+    );
+
+    assert!(
+        matches!(
+            policy.sandbox_denial_for_path(&loop_path, SandboxPermissionCapability::Read, "bash"),
+            Ok(None)
+        ),
+        "an unresolvable path must not surface InvalidPath from the denial probe"
+    );
+    assert!(matches!(
+        policy.check_read(loop_path.as_path(), "file_read"),
+        Err(OperationError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        policy.sandbox_denial_for_path(&loop_path, SandboxPermissionCapability::Write, "bash"),
+        Ok(None)
+    ));
+    assert!(matches!(
+        policy.check_write(loop_path.as_path(), "file_write"),
+        Err(OperationError::InvalidPath { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_denied_paths_skip_denial_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let locked = workspace.join("locked");
+    std::fs::create_dir_all(locked.as_path()).unwrap();
+    let secret = locked.join("secret.txt");
+    std::fs::write(secret.as_path(), b"secret").unwrap();
+    std::fs::set_permissions(locked.as_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Root ignores directory permission bits; only assert when the platform
+    // actually reports EACCES for this user.
+    if std::fs::canonicalize(secret.as_path()).is_err() {
+        let policy = LocalBackendPolicy::test_isolated(
+            "linux_dynsandbox",
+            vec![workspace.clone()],
+            vec![workspace.clone()],
+            false,
+        );
+        assert!(matches!(
+            policy.sandbox_denial_for_path(
+                secret.as_path(),
+                SandboxPermissionCapability::Read,
+                "bash"
+            ),
+            Ok(None)
+        ));
+        assert!(matches!(
+            policy.check_read(secret.as_path(), "file_read"),
+            Err(OperationError::InvalidPath { .. })
+        ));
+    }
+
+    std::fs::set_permissions(locked.as_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+}

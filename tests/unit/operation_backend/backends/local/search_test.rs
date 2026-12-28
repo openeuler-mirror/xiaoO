@@ -202,10 +202,7 @@ fn grep_reports_and_filters_symlink_by_its_visible_name() {
 #[cfg(unix)]
 #[test]
 fn walk_skips_unresolvable_entries_instead_of_aborting() {
-    let root = std::env::temp_dir().join(format!(
-        "xiaoo-local-search-loop-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("xiaoo-local-search-loop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(root.as_path());
     let workspace = root.join("workspace");
     std::fs::create_dir_all(workspace.join("tmp")).unwrap();

@@ -279,21 +279,27 @@ impl LocalBackendPolicy {
     ) -> Result<Option<SandboxPolicyDenial>, OperationError> {
         match capability {
             SandboxPermissionCapability::Read => {
-                let path = normalize_for_read(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_read)? else {
+                    return Ok(None);
+                };
                 if !path.exists() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
                 sandbox_denial_from_result(self.check_read(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::Write => {
-                let path = normalize_for_write(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_write)? else {
+                    return Ok(None);
+                };
                 if !is_authorizable_write_target(path.as_path()) {
                     return Ok(None);
                 }
                 sandbox_denial_from_result(self.check_write(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::ExecCwd => {
-                let path = normalize_for_read(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_read)? else {
+                    return Ok(None);
+                };
                 if !path.is_dir() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
@@ -470,17 +476,17 @@ impl LocalBackendPolicy {
     }
 
     fn active_grants(&self) -> Vec<SandboxPermissionGrant> {
-        self.grants
+        let grants = self
+            .grants
             .lock()
-            .map(|store| {
-                store
-                    .grants
-                    .iter()
-                    .filter(|grant| grant_path_still_pinned(grant))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map(|store| store.grants.clone())
+            .unwrap_or_default();
+        // Validate outside the lock: resolving each grant hits the filesystem
+        // and must not block grant/revoke/is_granted on a slow or network mount.
+        grants
+            .into_iter()
+            .filter(|grant| grant_path_still_pinned(grant))
+            .collect()
     }
 
     fn lock_grants(&self) -> Result<std::sync::MutexGuard<'_, GrantStore>, OperationError> {
@@ -947,6 +953,32 @@ fn sandbox_denial_from_result(
     match result {
         Ok(()) => Ok(None),
         Err(OperationError::SandboxPolicyDenied { denial }) => Ok(Some(denial)),
+        // A path that cannot be resolved cannot have its sandbox denial
+        // confirmed here. Report "no denial" instead of surfacing InvalidPath
+        // so the approval probing callers do not silently drop the request.
+        Err(OperationError::InvalidPath { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve a path for denial probing. Resolution failures are reported as
+/// "no denial" (rather than an error) so one unresolvable path cannot break
+/// the permission-approval chain; direct I/O paths keep their fail-closed
+/// `InvalidPath` behavior.
+fn resolve_for_denial(
+    path: &Path,
+    resolve: fn(&Path) -> Result<PathBuf, OperationError>,
+) -> Result<Option<PathBuf>, OperationError> {
+    match resolve(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(OperationError::InvalidPath { message }) => {
+            tracing::debug!(
+                path = %path.display(),
+                %message,
+                "no sandbox denial for unresolvable path"
+            );
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }

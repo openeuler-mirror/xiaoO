@@ -393,14 +393,7 @@ fn collect_files(
             continue;
         };
         if checked.is_dir() {
-            collect_files(
-                state,
-                root,
-                logical.as_path(),
-                budget,
-                entries,
-                truncated,
-            )?;
+            collect_files(state, root, logical.as_path(), budget, entries, truncated)?;
             if *truncated {
                 return Ok(());
             }
