@@ -133,10 +133,12 @@ impl ToolExecutor for GlobToolExecutor {
         let request = GlobRequest {
             pattern: input.pattern.clone(),
             base_dir,
-            limit: Some(GLOB_LIMIT),
+            // Ask for one sentinel beyond the cap so an exact-limit result is
+            // known to be complete instead of being reported as truncated.
+            limit: Some(GLOB_LIMIT + 1),
         };
 
-        let result = timed_on_backend(backend.as_ref(), "glob", backend.search().glob(request))
+        let mut result = timed_on_backend(backend.as_ref(), "glob", backend.search().glob(request))
             .await
             .map_err(|e| ToolExecutionError::ExecutionFailed {
                 message: format!("Backend glob failed: {}", e),
@@ -144,7 +146,10 @@ impl ToolExecutor for GlobToolExecutor {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        let truncated = result.truncated || result.entries.len() >= GLOB_LIMIT;
+        let truncated = result.truncated || result.entries.len() > GLOB_LIMIT;
+        if result.entries.len() > GLOB_LIMIT {
+            result.entries.truncate(GLOB_LIMIT);
+        }
 
         let output = Self::format_output(
             &result.entries,
@@ -159,3 +164,7 @@ impl ToolExecutor for GlobToolExecutor {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../../tests/unit/tool/impl/builtin/glob/executor/backend_test.rs"]
+mod tests;
