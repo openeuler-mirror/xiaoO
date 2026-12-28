@@ -25,6 +25,10 @@ pub struct CompactionResult {
     pub boundary: Option<CompactionBoundary>,
     pub updated_meta: CompressionMeta,
     pub estimated_tokens: usize,
+    /// Categorical reason when compacted without a model summary.
+    pub degraded: Option<String>,
+    /// Numbers-only tuning hint for a degraded pass.
+    pub degraded_hint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

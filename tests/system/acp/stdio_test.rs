@@ -844,13 +844,11 @@ async fn reply_summary(socket: &mut TcpStream, finish: &str, text: &str) {
 }
 
 #[tokio::test]
-async fn repeated_summary_truncation_defers_then_blocks_and_rolls_back() {
-    check_summary_truncation(false).await;
-}
-
-#[tokio::test]
-async fn large_system_prompt_shifts_the_trigger_and_still_blocks_without_repeating_summaries() {
-    check_summary_truncation(true).await;
+async fn a_truncating_summary_degrades_instead_of_blocking() {
+    // A large system prompt shifts the trigger; both variants must degrade.
+    for precheck in [false, true] {
+        check_summary_truncation(precheck).await;
+    }
 }
 
 async fn check_summary_truncation(precheck: bool) {
@@ -864,24 +862,23 @@ async fn check_summary_truncation(precheck: bool) {
     let system = "s".repeat(if precheck { 16_000 } else { 1 });
     let settings = format!("default_role = 'test'\n[roles.test]\nsystem_prompt = '{system}'\n{model}context_window = 16384\n");
     let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let provider = tokio::spawn(async move {
-        let summaries: &[bool] = if precheck {
-            &[false, false, false, true, true, false, true, true]
-        } else {
-            &[
-                false, false, false, false, false, true, true, false, true, true,
-            ]
-        };
-        for &summary in summaries {
-            let (mut socket, _) = listener.accept().await.unwrap();
+        // Every summary reply is truncated; the loop ends on shutdown.
+        loop {
+            let mut socket = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((socket, _)) => socket,
+                    Err(_) => break,
+                },
+            };
             let request = receive_request(&mut socket).await;
             assert_eq!(request["stream"], true);
-            if !summary {
-                reply(&mut socket, "test-model", "reply", None).await;
-            } else {
-                assert!(request["messages"]
-                    .to_string()
-                    .contains("covered_message_count"));
+            if request["messages"]
+                .to_string()
+                .contains("covered_message_count")
+            {
                 assert_eq!(request["max_tokens"], 4096);
                 reply_summary(
                     &mut socket,
@@ -889,12 +886,12 @@ async fn check_summary_truncation(precheck: bool) {
                     r#"{"previous_context":["private summary"#,
                 )
                 .await;
+            } else {
+                reply(&mut socket, "test-model", "reply", None).await;
             }
         }
     });
-    let mut saved = Value::Null;
-    let failure = if precheck { 7 } else { 9 };
-    for id in 3..=failure {
+    for id in 3..=9 {
         let text = format!("private user {id} {}", "a".repeat(8000));
         let response = agent
             .request(
@@ -905,47 +902,32 @@ async fn check_summary_truncation(precheck: bool) {
                 }),
             )
             .await;
-        if id < failure {
-            assert_eq!(response["result"]["stopReason"], "end_turn");
-        } else {
-            let error = &response["error"];
-            assert_eq!(error["code"], -32000);
-            let message = error["message"].as_str().unwrap();
-            assert!(message.contains("compression") && message.contains("truncated"));
-            assert!(error["data"]["usage"].is_object());
-            assert!(!error.to_string().contains("private"));
-        }
-        if id >= failure - 1 {
-            let export = agent
-                .request(
-                    id + 10,
-                    "_org.openeuler.xiaoo/session/export",
-                    json!({"sessionId":session}),
-                )
-                .await;
-            let state = &export["result"]["state"];
-            if id < failure {
-                let expected = (id - 2) as usize * 2;
-                assert_eq!(state["messages"].as_array().unwrap().len(), expected);
-                saved = state.clone();
-            } else {
-                assert_eq!(*state, saved);
-            }
-        }
+        assert_eq!(
+            response["result"]["stopReason"], "end_turn",
+            "a summary that keeps truncating must not end the turn: {response}"
+        );
+        assert!(!response.to_string().contains("private"), "{response}");
     }
-    tokio::time::timeout(DEADLINE, provider)
-        .await
-        .unwrap()
-        .unwrap();
     drop(agent.input);
     let output = tokio::time::timeout(DEADLINE, agent.child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
+    // Joining surfaces a provider-side assertion panic that `abort()` dropped.
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(DEADLINE, provider)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("context_compaction_deferred"));
     assert!(!stderr.contains("private") && !stderr.contains("isolated-test-token"));
+    let degraded = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "context_compacted")
+        .any(|event| event["degraded"].is_string());
+    assert!(degraded, "a degraded compaction must be reported: {stderr}");
 }
 
 #[tokio::test]
@@ -1025,7 +1007,15 @@ async fn compaction_reports_only_counts_and_honors_the_summary_override() {
 async fn close_cancels_in_flight_compaction_before_releasing_session() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut agent, session) = start_text_fixture(&listener, root.path()).await;
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = profile("test", "test-model", &endpoint, "ACP_TEST_KEY");
+    // A 4096-token window only fits a summary request with a small output cap.
+    let settings =
+        format!("[limits]\nsummary_llm_max_tokens = 512\n{model}context_window = 4096\n");
+    let (mut agent, session) = start_configured_fixture(root.path(), settings, true).await;
     let (compacting, wait_for_compaction) = oneshot::channel();
 
     let provider = tokio::spawn(async move {
@@ -1039,7 +1029,7 @@ async fn close_cancels_in_flight_compaction_before_releasing_session() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = receive_request(&mut socket).await;
         assert_eq!(request["stream"], true);
-        assert_eq!(request["max_tokens"], 4096);
+        assert_eq!(request["max_tokens"], 512);
         assert!(request["messages"]
             .to_string()
             .contains("covered_message_count"));

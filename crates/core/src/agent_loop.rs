@@ -855,34 +855,41 @@ async fn pre_check_token_budget(ctx: &mut LoopContext<'_>) -> Result<(), AgentEr
         if budget_is_unusable(&analysis, context_window, max_tokens) {
             return Ok(());
         }
-        // A failed automatic compression is fatal once the request is unsendable.
         let unsendable = analysis.severity == ContextSeverity::Blocking
             || analysis.estimated_tokens > analysis.input_budget;
-        if unsendable {
-            return Err(failed.error);
+        if !unsendable {
+            tracing::warn!(
+                error = %failed.error,
+                estimated_tokens = failed.estimated_tokens,
+                messages = failed.messages.len(),
+                severity = ?analysis.severity,
+                input_budget = analysis.input_budget,
+                "automatic compression failed; continuing with unchanged history"
+            );
+            if ctx.snapshot.llm_provider.request_policy().is_some() {
+                use std::io::Write;
+                let event = json!({
+                    "event": "context_compaction_deferred",
+                    "messages": failed.messages.len(),
+                    "estimated_tokens": failed.estimated_tokens,
+                });
+                let _ = writeln!(std::io::stderr().lock(), "{event}");
+            }
+            if !analysis.needs_compression() {
+                ctx.state.pre_check_streak = 0;
+            }
+            return Ok(());
         }
-        let e = failed.error;
+        // The deferred failure kept a sendable request; the rebuilt one is not.
+        // Fall through to a forced pass, which may compact without a summary.
         tracing::warn!(
-            error = %e,
-            estimated_tokens = failed.estimated_tokens,
+            error = %failed.error,
+            estimated_tokens = analysis.estimated_tokens,
             messages = failed.messages.len(),
             severity = ?analysis.severity,
             input_budget = analysis.input_budget,
-            "automatic compression failed; continuing with unchanged history"
+            "deferred compression failure became unsendable; retrying as a forced pass"
         );
-        if ctx.snapshot.llm_provider.request_policy().is_some() {
-            use std::io::Write;
-            let event = json!({
-                "event": "context_compaction_deferred",
-                "messages": failed.messages.len(),
-                "estimated_tokens": failed.estimated_tokens,
-            });
-            let _ = writeln!(std::io::stderr().lock(), "{event}");
-        }
-        if !analysis.needs_compression() {
-            ctx.state.pre_check_streak = 0;
-        }
-        return Ok(());
     }
 
     if !analysis.needs_compression() {

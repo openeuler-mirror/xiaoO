@@ -1,10 +1,10 @@
 use super::*;
 use crate::CompactionPolicy;
-use agent_contracts::{LlmProvider, ProviderCapabilities};
+use agent_contracts::{LlmProvider, ProviderCapabilities, TokenEstimator, UnifiedTokenEstimator};
 use agent_llm::ChatMessageExt;
 use agent_types::{
-    compression::ContextSeverity, ChatMessage, ContentBlock, LlmError, LlmRequest, LlmResponse,
-    MessageRole, StreamChunk, TokenBudgetConfig,
+    compression::ContextSeverity, ChatMessage, CompressionMeta, ContentBlock, LlmError, LlmRequest,
+    LlmResponse, MessageRole, StreamChunk, TokenBudgetConfig,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -129,12 +129,20 @@ struct SummaryProvider {
 
 impl SummaryProvider {
     fn scripted(json: bool, responses: Vec<(agent_types::StopReason, String)>) -> Arc<Self> {
+        Self::with_window(json, 128_000, responses)
+    }
+
+    fn with_window(
+        json: bool,
+        window: usize,
+        responses: Vec<(agent_types::StopReason, String)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             capabilities: ProviderCapabilities {
                 supports_streaming: true,
                 supports_tool_calls: false,
                 supports_json_mode: json,
-                max_context_window: 4096,
+                max_context_window: window,
                 model_name: "summary-model".into(),
             },
             responses: std::sync::Mutex::new(responses.into()),
@@ -186,44 +194,154 @@ impl LlmProvider for SummaryProvider {
     }
 }
 
-async fn compact_with_provider(
-    provider: Arc<dyn LlmProvider>,
-    overrides: Option<&CompactOverrides>,
-) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
-    let pipeline = build_context_manager(
-        overrides,
-        Arc::new(LlmProviderWrapper::new(provider, None, None)),
-    )
-    .unwrap();
+/// Streams a provider error, rebuilt per attempt because the wrapper may retry.
+struct FailingProvider {
+    capabilities: ProviderCapabilities,
+    error: fn(&str) -> LlmError,
+    message: String,
+}
+
+impl FailingProvider {
+    fn new(window: usize, error: fn(&str) -> LlmError, message: &str) -> Arc<Self> {
+        Arc::new(Self {
+            capabilities: ProviderCapabilities {
+                supports_streaming: true,
+                supports_tool_calls: false,
+                supports_json_mode: true,
+                max_context_window: window,
+                model_name: "failing".into(),
+            },
+            error,
+            message: message.to_string(),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for FailingProvider {
+    async fn complete(&self, _request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        panic!("summary must use streaming completion")
+    }
+
+    async fn complete_stream(
+        &self,
+        _request: &LlmRequest,
+        _on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        Err((self.error)(&self.message))
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.capabilities
+    }
+}
+
+/// One task message plus `count` distinct assistant messages of ~`chars` chars,
+/// so dedupe cannot collapse the source.
+fn history(count: usize, chars: usize) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::user("original task")];
-    for i in 0..10 {
-        let mut message = ChatMessage::text(MessageRole::Assistant, "detail ".repeat(1000), i);
+    for i in 0..count {
+        let text = format!("m{i} {}", "detail ".repeat(chars / 7));
+        let mut message = ChatMessage::text(MessageRole::Assistant, text, i as u64);
         message.message_id = Some(format!("m{i}"));
         messages.push(message);
     }
-    let policy = CompactionPolicy::from_budget(&TokenBudgetConfig {
-        total_budget: 4096,
+    messages
+}
+
+fn policy_for(total_budget: usize) -> CompactionPolicy {
+    CompactionPolicy::from_budget(&TokenBudgetConfig {
+        total_budget,
         reserved_for_output: 512,
         reserved_for_system: 256,
         hard_limit_ratio: 1.0,
-    });
-    assert!(pipeline.analyze(&messages, &policy).should_compact);
-    pipeline
-        .compress(&messages, &policy, &Default::default(), false, None)
-        .await
+    })
+}
+
+/// Mirrors `ContextManager::summary_request_limit`.
+fn input_ceiling(window: usize, summary_llm_max_tokens: usize) -> usize {
+    window
+        .saturating_sub(summary_llm_max_tokens)
+        .saturating_sub((window as f64 * SUMMARY_INPUT_SAFETY_RATIO) as usize)
+}
+
+struct Run {
+    provider: Arc<dyn LlmProvider>,
+    overrides: Option<CompactOverrides>,
+    messages: Vec<ChatMessage>,
+    total_budget: usize,
+    force: bool,
+    meta: CompressionMeta,
+}
+
+impl Run {
+    fn new(
+        provider: Arc<dyn LlmProvider>,
+        messages: Vec<ChatMessage>,
+        total_budget: usize,
+    ) -> Self {
+        Self {
+            provider,
+            overrides: None,
+            messages,
+            total_budget,
+            force: false,
+            meta: CompressionMeta::default(),
+        }
+    }
+
+    fn overrides(mut self, overrides: CompactOverrides) -> Self {
+        self.overrides = Some(overrides);
+        self
+    }
+
+    fn forced(mut self) -> Self {
+        self.force = true;
+        self
+    }
+
+    fn meta(mut self, meta: CompressionMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    async fn compress(
+        self,
+    ) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
+        let pipeline = build_context_manager(
+            self.overrides.as_ref(),
+            Arc::new(LlmProviderWrapper::new(self.provider, None, None)),
+        )
+        .unwrap();
+        pipeline
+            .compress(
+                &self.messages,
+                &policy_for(self.total_budget),
+                &self.meta,
+                self.force,
+                None,
+            )
+            .await
+    }
+}
+
+fn valid_summary() -> String {
+    r#"{"previous_context":[],"new_context":["Keep concrete decisions."]}"#.to_string()
 }
 
 async fn compact_with_capability(
     json: bool,
     response: &str,
 ) -> Result<agent_types::compression::CompressedView, agent_contracts::CompressionError> {
-    compact_with_provider(
+    Run::new(
         SummaryProvider::scripted(
             json,
             vec![(agent_types::StopReason::EndTurn, response.into())],
         ),
-        None,
+        history(10, 7000),
+        20_000,
     )
+    .compress()
     .await
 }
 
@@ -242,7 +360,9 @@ async fn incomplete_summaries_retry_once_with_a_smaller_target_and_the_same_ceil
             summary_max_tokens: Some(768),
             ..Default::default()
         };
-        let result = compact_with_provider(provider.clone(), Some(&overrides))
+        let result = Run::new(provider.clone(), history(10, 7000), 20_000)
+            .overrides(overrides)
+            .compress()
             .await
             .unwrap();
         assert!(result.summary.unwrap().contains("resume the task"));
@@ -260,11 +380,141 @@ async fn incomplete_summaries_retry_once_with_a_smaller_target_and_the_same_ceil
 }
 
 #[tokio::test]
-async fn summary_errors_exclude_response_and_provider_details() {
-    let error = compact_with_capability(true, r#"{"previous_context":"private","new_context":[]}"#)
+async fn the_summary_request_is_measured_as_sent_and_shrunk_to_fit() {
+    for (window, unshrunk) in [(20_000, true), (8_000, false)] {
+        let provider = SummaryProvider::with_window(
+            true,
+            window,
+            vec![(agent_types::StopReason::EndTurn, valid_summary())],
+        );
+        let view = Run::new(provider.clone(), history(10, 7000), window)
+            .compress()
+            .await
+            .unwrap();
+        assert!(view.summary.unwrap().contains("Keep concrete decisions."));
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the request must be sent");
+        let sent = UnifiedTokenEstimator::new()
+            .estimate_request(&requests[0])
+            .total_tokens();
+        let ceiling = input_ceiling(window, DEFAULT_SUMMARY_LLM_MAX_TOKENS);
+        assert!(
+            sent <= ceiling,
+            "{sent} must fit the {ceiling} ceiling of a {window} window"
+        );
+        assert_eq!(sent > 5_000, unshrunk, "unexpected source size {sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_cannot_fit_is_refused_instead_of_sent() {
+    let window = 8_000;
+    let provider = SummaryProvider::with_window(true, window, Vec::new());
+    let view = Run::new(provider.clone(), history(40, 2000), window)
+        .forced()
+        .compress()
+        .await
+        .expect("a forced pass must degrade instead of failing");
+    assert!(
+        provider.requests.lock().unwrap().is_empty(),
+        "an unsendable summary request must never reach the provider"
+    );
+    let summary = view
+        .summary
+        .expect("a degraded pass still reports a summary");
+    assert!(
+        summary.contains("summary input exceeds the model window"),
+        "{summary}"
+    );
+}
+
+/// Keeps the previous summary and never leaks provider diagnostics.
+#[tokio::test]
+async fn a_failed_summary_degrades_a_forced_pass_without_leaking_details() {
+    let meta = CompressionMeta {
+        last_compact_turn: Some(3),
+        compact_summary: Some(
+            "Conversation summary:\n- Scope: 1 compacted message(s).\n- Newly compacted context:\n  - keep the pending migration"
+                .to_string(),
+        ),
+    };
+    for error in [
+        (|message: &str| LlmError::ApiError(message.to_string())) as fn(&str) -> LlmError,
+        |message: &str| LlmError::ContextLengthExceeded {
+            message: message.to_string(),
+        },
+    ] {
+        let provider = FailingProvider::new(128_000, error, "private");
+        let view = Run::new(provider, history(10, 7000), 128_000)
+            .forced()
+            .meta(meta.clone())
+            .compress()
+            .await
+            .expect("a forced pass must degrade instead of failing");
+        assert!(view.removed_count > 0);
+        let summary = view.summary.expect("a degraded pass reports a summary");
+        assert!(
+            summary.contains("No model summary was generated"),
+            "{summary}"
+        );
+        assert!(summary.contains("keep the pending migration"), "{summary}");
+        assert!(!summary.contains("private"), "{summary}");
+        assert!(view.messages.iter().any(|message| message.blocks.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text.starts_with("auto_compact:\n"))
+        )));
+        // The original task message is never a candidate.
+        assert_eq!(
+            view.messages[0].blocks,
+            ChatMessage::user("original task").blocks
+        );
+        assert_eq!(view.updated_meta.last_compact_turn, Some(4));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_candidate_window_still_reports_forced_insufficiency() {
+    let provider = SummaryProvider::scripted(true, Vec::new());
+    let error = Run::new(provider.clone(), vec![ChatMessage::user("only")], 128_000)
+        .forced()
+        .compress()
         .await
         .unwrap_err();
-    assert!(!error.to_string().contains("private"));
+    assert!(
+        error.to_string().contains("no compactable history"),
+        "{error}"
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+/// Degrading would drop history for nothing, so the error surfaces.
+#[tokio::test]
+async fn invalid_summary_is_reported_in_both_modes_when_the_request_still_fits() {
+    // 16k history tokens inside a 19.5k input budget: AutoCompact, sendable.
+    for json in [false, true] {
+        let provider = SummaryProvider::scripted(
+            json,
+            vec![(agent_types::StopReason::EndTurn, "not JSON".into())],
+        );
+        let overrides = CompactOverrides {
+            summary_llm_max_tokens: Some(512),
+            ..Default::default()
+        };
+        let error = Run::new(provider.clone(), history(40, 1600), 20_000)
+            .overrides(overrides)
+            .compress()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("summary parse failed"),
+            "{error}"
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn compression_errors_exclude_provider_details() {
     let error = agent_contracts::CompressionError::from(crate::CompactError::Llm(
         LlmError::ApiError("private".into()),
     ));
@@ -272,38 +522,26 @@ async fn summary_errors_exclude_response_and_provider_details() {
 }
 
 #[tokio::test]
-async fn summary_without_json_mode_accepts_plain_and_fenced_json() {
-    for text in [
-        r#"{"previous_context":[],"new_context":["Keep concrete decisions."]}"#,
-        "```json\n{\"previous_context\":[],\"new_context\":[\"Keep concrete decisions.\"]}\n```",
+async fn summary_format_is_kept_with_and_without_json_mode() {
+    let plain = valid_summary();
+    let fenced = format!("```json\n{plain}\n```");
+    for (json, text) in [
+        (false, plain.as_str()),
+        (false, fenced.as_str()),
+        (true, plain.as_str()),
     ] {
-        let view = compact_with_capability(false, text).await.unwrap();
+        let view = compact_with_capability(json, text).await.unwrap();
         assert!(view.removed_count > 0);
-        assert!(view.summary.unwrap().contains("Keep concrete decisions."));
+        let summary = view.summary.unwrap();
+        assert!(summary.starts_with("Conversation summary:\n"), "{summary}");
+        assert!(summary.contains("Keep concrete decisions."), "{summary}");
         assert_eq!(
             view.messages[0].blocks,
             ChatMessage::user("original task").blocks
         );
-    }
-}
-
-#[tokio::test]
-async fn summary_with_json_mode_keeps_existing_format() {
-    let view = compact_with_capability(
-        true,
-        r#"{"previous_context":[],"new_context":["Keep concrete decisions."]}"#,
-    )
-    .await
-    .unwrap();
-    assert!(view.summary.unwrap().starts_with("Conversation summary:\n"));
-    assert!(view.messages.iter().any(|message| message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("auto_compact:\n")))));
-}
-
-#[tokio::test]
-async fn invalid_summary_is_rejected_in_both_modes() {
-    for json in [false, true] {
-        let error = compact_with_capability(json, "not JSON").await.unwrap_err();
-        assert!(error.to_string().contains("summary parse failed"));
+        assert!(view.messages.iter().any(|message| message.blocks.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text.starts_with("auto_compact:\n"))
+        )));
     }
 }
 
@@ -364,43 +602,45 @@ fn zero_attempt_timeout_is_rejected() {
     );
 }
 
-/// A stalled summary provider surfaces the timeout hint: the `llm error:`
-/// prefix, the retry-exhausted source, and the `[compact]` knob.
-#[tokio::test(start_paused = true)]
-async fn stalled_summary_provider_surfaces_timeout_hint() {
-    struct StalledProvider;
+struct StalledProvider;
 
-    #[async_trait]
-    impl LlmProvider for StalledProvider {
-        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
-            unreachable!("summary must use streaming completion")
-        }
-
-        async fn complete_stream(
-            &self,
-            _: &LlmRequest,
-            _: &(dyn Fn(StreamChunk) + Send + Sync),
-        ) -> Result<LlmResponse, LlmError> {
-            std::future::pending().await
-        }
-
-        fn capabilities(&self) -> &ProviderCapabilities {
-            static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
-            CAPS.get_or_init(|| ProviderCapabilities {
-                supports_streaming: true,
-                supports_tool_calls: false,
-                supports_json_mode: false,
-                max_context_window: 4096,
-                model_name: "stalled".into(),
-            })
-        }
+#[async_trait]
+impl LlmProvider for StalledProvider {
+    async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        unreachable!("summary must use streaming completion")
     }
 
+    async fn complete_stream(
+        &self,
+        _: &LlmRequest,
+        _: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<LlmResponse, LlmError> {
+        std::future::pending().await
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| ProviderCapabilities {
+            supports_streaming: true,
+            supports_tool_calls: false,
+            supports_json_mode: false,
+            max_context_window: 128_000,
+            model_name: "stalled".into(),
+        })
+    }
+}
+
+/// The timeout hint without degrading, the categorical reason with it.
+#[tokio::test(start_paused = true)]
+async fn stalled_summary_provider_surfaces_timeout_hint() {
     let overrides = CompactOverrides {
         summary_llm_attempt_timeout_secs: Some(1),
+        summary_llm_max_tokens: Some(512),
         ..Default::default()
     };
-    let error = compact_with_provider(Arc::new(StalledProvider), Some(&overrides))
+    let error = Run::new(Arc::new(StalledProvider), history(40, 1600), 20_000)
+        .overrides(overrides.clone())
+        .compress()
         .await
         .unwrap_err();
     let text = error.to_string();
@@ -413,4 +653,12 @@ async fn stalled_summary_provider_surfaces_timeout_hint() {
         text.contains("[compact] summary_llm_attempt_timeout_secs"),
         "{text}"
     );
+
+    let view = Run::new(Arc::new(StalledProvider), history(10, 7000), 128_000)
+        .overrides(overrides)
+        .forced()
+        .compress()
+        .await
+        .expect("a forced pass must degrade instead of failing");
+    assert!(view.summary.unwrap().contains("summary request timed out"));
 }

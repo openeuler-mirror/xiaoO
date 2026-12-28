@@ -450,12 +450,7 @@ fn loop_stop_rule_matches_only_configured_successful_tool() {
         tool_name: "todo_write".to_string(),
     }]);
     let estimator = UnifiedTokenEstimator::new();
-    let ctx = loop_context(
-        runtime.snapshot(),
-        &mut loop_state,
-        input,
-        &estimator,
-    );
+    let ctx = loop_context(runtime.snapshot(), &mut loop_state, input, &estimator);
     let result = ToolExecutionResult::Completed {
         final_call: agent_types::tool::FinalToolCall {
             call_id: "call_1".to_string(),
@@ -683,30 +678,43 @@ async fn cancel_before_stream_starts_yields_cancelled_without_partial() {
 #[tokio::test]
 async fn retry_exhaustion_ends_turn_until_new_user_input() {
     struct FailingThenHealthyProvider {
-        calls: std::sync::atomic::AtomicUsize, healthy: StreamingTestProvider,
+        calls: std::sync::atomic::AtomicUsize,
+        healthy: StreamingTestProvider,
     }
     #[async_trait]
     impl LlmProvider for FailingThenHealthyProvider {
-        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> { unreachable!() }
-        async fn complete_stream(&self, request: &LlmRequest,
-            on_chunk: &(dyn Fn(StreamChunk) + Send + Sync)) -> Result<LlmResponse, LlmError> {
+        async fn complete(&self, _: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            unreachable!()
+        }
+        async fn complete_stream(
+            &self,
+            request: &LlmRequest,
+            on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+        ) -> Result<LlmResponse, LlmError> {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4 {
                 return Err(LlmError::Timeout);
             }
             self.healthy.complete_stream(request, on_chunk).await
         }
-        fn capabilities(&self) -> &ProviderCapabilities { self.healthy.capabilities() }
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.healthy.capabilities()
+        }
     }
     let raw = Arc::new(FailingThenHealthyProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0), healthy: StreamingTestProvider::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        healthy: StreamingTestProvider::new(),
     });
     let runtime = test_runtime(wrapped(raw.clone()));
     let mut state = LoopState::new(uuid::Uuid::new_v4().to_string());
     let error = run_agent_loop(&runtime, &mut state, AgentLoopInput::new("first"))
-        .await.err().expect("turn must fail");
+        .await
+        .err()
+        .expect("turn must fail");
     assert!(error.to_string().contains("4 attempts"));
     assert_eq!(raw.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
-    run_agent_loop(&runtime, &mut state, AgentLoopInput::new("try again")).await.unwrap();
+    run_agent_loop(&runtime, &mut state, AgentLoopInput::new("try again"))
+        .await
+        .unwrap();
     assert_eq!(raw.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
@@ -965,74 +973,136 @@ impl LlmProvider for CompactSummaryProvider {
     }
 }
 
-#[tokio::test]
-async fn failed_summary_preserves_history_and_only_defers_automatic_warnings() {
-    let warning = 1400;
-    for (trigger, size, cancelled, changed) in [
-        (CompressionTrigger::Automatic, warning, false, false),
-        (CompressionTrigger::Automatic, warning, false, true),
-        (CompressionTrigger::Automatic, warning, true, false),
-        (CompressionTrigger::Automatic, 1600, false, false),
-        (CompressionTrigger::PreCheckExceeded, warning, false, false),
-        (CompressionTrigger::ContextLimitRetry, warning, false, false),
-    ] {
-        let model = Arc::new(CompactSummaryProvider::new(true));
-        let provider = wrapped(model.clone());
-        let mut snapshot = test_runtime(provider.clone()).snapshot();
-        snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
-        let estimator = UnifiedTokenEstimator::new();
-        let mut state = LoopState::new("history".into());
-        let mut original = vec![ChatMessage::user("x".repeat(size)); 8];
-        *state.messages.write() = original.clone();
-        state.compression_meta.compact_summary = Some("previous".into());
-        let meta = state.compression_meta.clone();
-        let input = AgentLoopInput::new("next");
-        let mut ctx = loop_context(snapshot, &mut state, input, &estimator);
-        if cancelled {
-            ctx.state.cancel.cancel();
-        }
-        let result = compress(&mut ctx, trigger).await;
-        let error = if !cancelled && !trigger.is_forced() && size == warning {
-            result.unwrap();
-            if changed {
-                original[1] = ChatMessage::user("y".repeat(size));
-                ctx.state.messages.write()[1] = original[1].clone();
-            }
-            ctx.snapshot.system_prompt = Arc::from("s".repeat(4096));
-            ctx.turn.request_estimate = Some(RequestEstimate {
-                system_tokens: estimator.estimate_text_tokens(&ctx.snapshot.system_prompt),
-                history_tokens: estimator.estimate_messages_tokens(&ctx.state.messages.read()),
-                ..RequestEstimate::default()
-            });
-            pre_check_token_budget(&mut ctx)
-                .await
-                .unwrap_err()
-        } else {
-            result.unwrap_err()
-        };
-        assert_eq!(*model.calls.lock().unwrap(), if changed { 4 } else { 2 });
-        assert!(matches!(error, AgentError::Compression(_)));
-        assert!(error.to_string().contains("truncated"));
-        assert!(!error.to_string().contains("private"));
-        assert_eq!(*ctx.state.messages.read(), original);
-        assert_eq!(ctx.state.compression_meta, meta);
-    }
-}
-
-#[tokio::test]
-async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
-    let provider = wrapped(Arc::new(CompactSummaryProvider::new(false)));
-    let runtime = test_runtime(provider.clone());
-    let mut snapshot = runtime.snapshot();
+/// A snapshot whose real `ContextManager` runs against `total_budget`.
+fn compression_snapshot(provider: Arc<LlmProviderWrapper>, total_budget: usize) -> RuntimeSnapshot {
+    let mut snapshot = test_runtime(provider.clone()).snapshot();
     snapshot.compression_pipeline = compact::build_context_manager(None, provider).unwrap();
     let budget = TokenBudgetConfig {
-        total_budget: 20_000,
+        total_budget,
         reserved_for_output: 512,
         reserved_for_system: 256,
         hard_limit_ratio: 1.0,
     };
     snapshot.token_budget_config = budget.clone();
     snapshot.token_budget_policy = Arc::new(FixedBudgetPolicy::new(budget));
+    snapshot
+}
+
+fn request_estimate_for(
+    ctx: &LoopContext<'_>,
+    estimator: &UnifiedTokenEstimator,
+) -> RequestEstimate {
+    RequestEstimate {
+        system_tokens: estimator.estimate_text_tokens(ctx.snapshot.system_prompt.as_ref()),
+        history_tokens: estimator.estimate_messages_tokens(&ctx.state.messages.read()),
+        ..RequestEstimate::default()
+    }
+}
+
+/// A real `ContextManager` over 8 user messages of `size` chars, with a
+/// failing summary.
+fn failing_summary_context<'a>(
+    state: &'a mut LoopState,
+    estimator: &'a UnifiedTokenEstimator,
+    size: usize,
+) -> (Arc<CompactSummaryProvider>, LoopContext<'a>) {
+    let model = Arc::new(CompactSummaryProvider::new(true));
+    *state.messages.write() = vec![ChatMessage::user("x".repeat(size)); 8];
+    state.compression_meta.compact_summary = Some("previous".into());
+    let ctx = loop_context(
+        compression_snapshot(wrapped(model.clone()), 20_000),
+        state,
+        AgentLoopInput::new("next"),
+        estimator,
+    );
+    (model, ctx)
+}
+
+#[tokio::test]
+async fn a_failed_summary_degrades_instead_of_failing_the_turn() {
+    let estimator = UnifiedTokenEstimator::new();
+    // 8 x 3004 tokens against a 19.5k input budget: Blocking, unsendable.
+    for trigger in [
+        CompressionTrigger::Automatic,
+        CompressionTrigger::PreCheckExceeded,
+        CompressionTrigger::ContextLimitRetry,
+    ] {
+        let mut state = LoopState::new("history".into());
+        let (model, mut ctx) = failing_summary_context(&mut state, &estimator, 12_000);
+
+        let compacted = compress(&mut ctx, trigger)
+            .await
+            .expect("a summary failure must not fail a pass whose request cannot be sent as-is");
+        assert!(compacted, "{} must rewrite history", trigger.as_str());
+        assert!(ctx.turn.compacted_this_turn);
+
+        let summary = ctx
+            .state
+            .compression_meta
+            .compact_summary
+            .clone()
+            .expect("a degraded pass keeps a summary");
+        // The previous summary text survives the dropped window.
+        assert!(summary.contains("previous"), "{summary}");
+        assert!(
+            summary.contains("No model summary was generated"),
+            "{summary}"
+        );
+        assert!(!summary.contains("private"), "{summary}");
+        // The model sees the same text.
+        assert!(ctx
+            .state
+            .messages
+            .read()
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .any(|block| matches!(block, ContentBlock::Text { text }
+                if text.starts_with("auto_compact:\n")
+                    && text.contains("No model summary was generated"))));
+
+        // The turn keeps running: the pre-check no longer hard-fails.
+        ctx.turn.request_estimate = Some(request_estimate_for(&ctx, &estimator));
+        pre_check_token_budget(&mut ctx)
+            .await
+            .expect("the pre-check must not hard-fail on a summary error");
+        assert_eq!(
+            *model.calls.lock().unwrap(),
+            2,
+            "the summary was attempted once"
+        );
+    }
+}
+
+/// Degrading would drop history for nothing, so the failure surfaces.
+#[tokio::test]
+async fn a_failed_summary_defers_only_when_the_request_still_fits() {
+    let estimator = UnifiedTokenEstimator::new();
+    let mut state = LoopState::new("history".into());
+    // 8 x 2004 tokens: AutoCompact inside a 19.5k input budget, still sendable.
+    let (model, mut ctx) = failing_summary_context(&mut state, &estimator, 8_000);
+    let original = ctx.state.messages.read().clone();
+    let meta = ctx.state.compression_meta.clone();
+
+    let compacted = compress(&mut ctx, CompressionTrigger::Automatic)
+        .await
+        .expect("a sendable turn defers its failed compression");
+    assert!(!compacted);
+    assert_eq!(*ctx.state.messages.read(), original);
+    assert_eq!(ctx.state.compression_meta, meta);
+    assert_eq!(*model.calls.lock().unwrap(), 2);
+
+    ctx.turn.request_estimate = Some(request_estimate_for(&ctx, &estimator));
+    pre_check_token_budget(&mut ctx)
+        .await
+        .expect("a sendable turn continues with unchanged history");
+    assert_eq!(*ctx.state.messages.read(), original);
+    assert_eq!(ctx.state.compression_meta, meta);
+}
+
+#[tokio::test]
+async fn real_summary_compaction_keeps_format_and_refreshes_retained_caches() {
+    let provider = wrapped(Arc::new(CompactSummaryProvider::new(false)));
+    let snapshot = compression_snapshot(provider, 20_000);
     let estimator = UnifiedTokenEstimator::new();
     let mut state = LoopState::new("summary-session".into());
     let mut messages = vec![ChatMessage::user("original task")];

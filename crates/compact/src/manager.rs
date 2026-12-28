@@ -18,11 +18,21 @@ use crate::{
         apply_candidate_replacement, candidate_indexes, discover_boundary, CompactionBoundary,
         CompactionResult,
     },
+    defaults::SUMMARY_INPUT_SAFETY_RATIO,
     envelope::ContextEnvelope,
     policy::{analysis, CompactionPolicy, CompactionPolicyService, ContextThresholds},
-    summary::{summarize_messages_with_previous, SummaryCompressionBudget},
+    summary::{
+        degraded_hint, degraded_reason, degraded_summary, summarize_messages_with_previous,
+        SummaryCompressionBudget, SummaryRequestLimit,
+    },
     CompactError, CompactResult,
 };
+
+/// Per-pass inputs `auto_compact` needs beyond the history itself.
+struct CompactionPlan {
+    summary_limit: SummaryRequestLimit,
+    allow_degraded: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct ContextManagerConfig {
@@ -112,9 +122,9 @@ impl ContextManager {
     fn resolve_candidates(
         &self,
         messages: &[ChatMessage],
-        preserve_tail_messages: usize,
         boundary: Option<CompactionBoundary>,
     ) -> CompactResult<(Option<CompactionBoundary>, Vec<usize>)> {
+        let preserve_tail_messages = self.config.summary_budget.preserve_tail_messages;
         let effective_boundary =
             boundary.or_else(|| discover_boundary(messages, preserve_tail_messages));
         let candidates = candidate_indexes(
@@ -125,15 +135,40 @@ impl ContextManager {
         Ok((effective_boundary, candidates))
     }
 
+    /// Ceiling for the summary request's own input: min(caller window, provider
+    /// window) minus the output reserve and a safety share.
+    fn summary_request_limit(
+        &self,
+        budget: &TokenBudgetConfig,
+        calibration_factor: f64,
+    ) -> SummaryRequestLimit {
+        let provider_window = self.summary_provider.capabilities().max_context_window;
+        let window = if provider_window > 0 {
+            budget.total_budget.min(provider_window)
+        } else {
+            budget.total_budget
+        };
+        let output_reserve = self
+            .summary_provider
+            .request_policy()
+            .and_then(|policy| policy.background_max_tokens)
+            .unwrap_or(self.summary_request.max_tokens);
+        let safety = ((window as f64) * SUMMARY_INPUT_SAFETY_RATIO) as usize;
+
+        SummaryRequestLimit {
+            input_ceiling: window.saturating_sub(output_reserve).saturating_sub(safety),
+            calibration_factor: calibration_factor.max(1.0),
+        }
+    }
+
     async fn auto_compact(
         &self,
         messages: &[ChatMessage],
         meta: &CompressionMeta,
         boundary: Option<CompactionBoundary>,
-        preserve_tail_messages: usize,
+        plan: &CompactionPlan,
     ) -> CompactResult<CompactionResult> {
-        let (boundary, candidates) =
-            self.resolve_candidates(messages, preserve_tail_messages, boundary)?;
+        let (boundary, candidates) = self.resolve_candidates(messages, boundary)?;
 
         if candidates.is_empty() {
             // All messages are protected (first user + tail) — nothing to compact.
@@ -143,6 +178,8 @@ impl ContextManager {
                 boundary,
                 updated_meta: meta.clone(),
                 estimated_tokens: self.estimator.estimate_messages_tokens(messages),
+                degraded: None,
+                degraded_hint: None,
             });
         }
 
@@ -154,23 +191,56 @@ impl ContextManager {
             meta.compact_summary.as_deref()
         };
 
-        let summary = summarize_messages_with_previous(
+        let (text, degraded, hint) = match summarize_messages_with_previous(
             candidate_messages(),
             previous_summary,
             self.estimator.as_ref(),
             &self.config.summary_budget,
             self.summary_provider.as_ref(),
             &self.summary_request,
+            Some(&plan.summary_limit),
         )
-        .await?;
-        let inherited_message_id =
-            candidate_messages().find_map(|message| message.message_id.clone());
+        .await
+        {
+            Ok(summary) => (summary.summary, None, None),
+            Err(error)
+                if plan.allow_degraded
+                    || matches!(error, CompactError::SummaryInputTooLarge { .. }) =>
+            {
+                let Some(reason) = degraded_reason(&error) else {
+                    return Err(error);
+                };
+                let hint = degraded_hint(&error);
+                // Raw provider diagnostics stay out of warn: opt in with RUST_LOG=compact=debug.
+                tracing::debug!(error = %error, reason, "summary unavailable (raw diagnostics)");
+                let sanitized = CompressionError::from(error);
+                tracing::warn!(
+                    error = %sanitized,
+                    reason,
+                    candidates = candidates.len(),
+                    "summary unavailable; compacting without a model summary"
+                );
+                (
+                    degraded_summary(
+                        meta.compact_summary.as_deref(),
+                        candidates.len(),
+                        reason,
+                        self.estimator.as_ref(),
+                        self.config.summary_budget.max_summary_tokens,
+                    ),
+                    Some(reason.to_string()),
+                    hint,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+
         let summary_message = ChatMessage::new(
             MessageRole::Assistant,
             vec![ContentBlock::Text {
-                text: format!("auto_compact:\n{}", summary.summary),
+                text: format!("auto_compact:\n{text}"),
             }],
-            inherited_message_id,
+            candidate_messages().find_map(|message| message.message_id.clone()),
             candidate_messages()
                 .next_back()
                 .map(|message| message.timestamp_ms)
@@ -180,15 +250,17 @@ impl ContextManager {
         let compacted_messages =
             apply_candidate_replacement(messages, &candidates, Some(summary_message));
         let mut updated_meta = meta.clone();
-        updated_meta.compact_summary = Some(summary.summary.clone());
+        updated_meta.compact_summary = Some(text.clone());
         updated_meta.last_compact_turn = Some(meta.last_compact_turn.unwrap_or_default() + 1);
 
         Ok(CompactionResult {
             estimated_tokens: self.estimator.estimate_messages_tokens(&compacted_messages),
             messages: compacted_messages,
-            summary: Some(summary.summary),
+            summary: Some(text),
             boundary,
             updated_meta,
+            degraded,
+            degraded_hint: hint,
         })
     }
 }
@@ -250,19 +322,25 @@ impl CompressionPipeline for ContextManager {
             });
         }
 
+        // The pipeline measures history unanchored; apply the caller's calibration.
+        let calibration_factor = request.map_or(1.0, |request| request.calibration_factor);
+
+        // A summary failure is only absorbed when the request cannot be sent as-is.
+        let unsendable = analysis.severity == ContextSeverity::Blocking
+            || analysis.estimated_tokens > analysis.input_budget;
+        let plan = CompactionPlan {
+            summary_limit: self.summary_request_limit(&budget, calibration_factor),
+            allow_degraded: force || unsendable,
+        };
+
         // The first user message (original task instructions) is never a
         // compaction candidate — see `candidate_indexes`.
         let result = self
-            .auto_compact(
-                messages,
-                meta,
-                None,
-                self.config.summary_budget.preserve_tail_messages,
-            )
+            .auto_compact(messages, meta, None, &plan)
             .await
             .map_err(CompressionError::from)?;
 
-        // `last_compact_turn` advances only on a real summary.
+        // `last_compact_turn` advances only on a real rewrite.
         let compacted = result.updated_meta.last_compact_turn != meta.last_compact_turn;
         if force && !compacted {
             return Err(CompressionError::ForcedCompactionInsufficient(format!(
@@ -272,8 +350,6 @@ impl CompressionPipeline for ContextManager {
             )));
         }
 
-        // The pipeline measures history unanchored; apply the caller's calibration.
-        let calibration_factor = request.map_or(1.0, |request| request.calibration_factor);
         let history_after = scale_tokens(result.estimated_tokens, calibration_factor);
 
         // Controlled sessions use stdout for protocol traffic: numeric measurements only.
@@ -295,6 +371,8 @@ impl CompressionPipeline for ContextManager {
                 "calibration_factor": calibration_factor,
                 "estimate_source": request
                     .map_or(EstimateSource::Estimate, |request| request.estimate_source),
+                "degraded": result.degraded,
+                "degraded_hint": result.degraded_hint,
             });
             let _ = writeln!(std::io::stderr().lock(), "{event}");
         }

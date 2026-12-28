@@ -643,7 +643,7 @@ fn compression_failures_expose_only_recognized_causes() {
 }
 
 #[tokio::test]
-async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
+async fn parent_join_reports_a_refused_summary_without_leaking_details() {
     use crate::gateway::tool_assembly::{build_tool_registry, ToolAssemblyInput};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -670,12 +670,7 @@ async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
                 })
             });
             if is_summary {
-                assert_eq!(request.max_tokens, Some(4096));
                 self.summaries.fetch_add(1, Ordering::Relaxed);
-                let mut response = reply_response();
-                response.message.text = Some(r#"{"previous_context":["private summary"#.into());
-                response.message.stop_reason = StopReason::MaxTokens;
-                return Ok(response);
             }
             let turn = self.turns.fetch_add(1, Ordering::Relaxed);
             let mut response = reply_response();
@@ -791,12 +786,14 @@ async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
     };
     assert_eq!(terminal.status, subagent::SubagentTerminalKind::Failed);
     let reason = terminal.error.unwrap();
-    assert!(
-        reason.contains("compression") && reason.contains("truncated"),
-        "{reason}"
+    // The child's 4096-token window leaves no room for a summary request.
+    assert!(reason.contains("compression"), "{reason}");
+    assert!(!reason.contains("private"), "{reason}");
+    assert_eq!(
+        model.summaries.load(Ordering::Relaxed),
+        0,
+        "a summary request that cannot fit the window must never be sent"
     );
-    assert!(!reason.contains("private"));
-    assert_eq!(model.summaries.load(Ordering::Relaxed), 2);
     let history = state.agents[&child.0].loop_state.as_ref().unwrap();
     assert!(Arc::ptr_eq(
         &history.messages,
@@ -806,12 +803,16 @@ async fn parent_join_reports_summary_truncation_and_keeps_child_history() {
             .unwrap()
             .messages,
     ));
-    assert!(history.compression_meta.compact_summary.is_none());
+    let summary = history
+        .compression_meta
+        .compact_summary
+        .as_ref()
+        .expect("a degraded pass still records a placeholder summary");
     assert!(
-        text_blocks(&history.messages, agent_types::MessageRole::Assistant)
-            .iter()
-            .any(|text| text.contains("private findings"))
+        summary.contains("No model summary was generated"),
+        "{summary}"
     );
+    assert!(!summary.contains("private"), "{summary}");
     supervisor.force_close().await;
 }
 
