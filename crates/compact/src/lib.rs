@@ -33,6 +33,10 @@ pub enum CompactError {
     SummaryParse { message: String },
     #[error("summary truncated after compact retry")]
     SummaryTruncated,
+    #[error(
+        "summary input too large: {estimated} estimated tokens exceeds the {ceiling} token ceiling"
+    )]
+    SummaryInputTooLarge { estimated: usize, ceiling: usize },
     #[error("compaction boundary not found: {pivot_message_id}")]
     BoundaryNotFound { pivot_message_id: String },
     #[error(transparent)]
@@ -63,6 +67,15 @@ impl From<CompactError> for CompressionError {
             CompactError::Llm(error) if error.is_timeout() => CompressionError::Failed(
                 "llm error: summary model request timeout inside an attempt: a streaming read deadline may have fired; raise XIAOO_LLM_STREAM_FIRST_CHUNK_TIMEOUT_SECS / XIAOO_LLM_STREAM_IDLE_TIMEOUT_SECS, or [compact] summary_llm_attempt_timeout_secs if the whole attempt ran out".into(),
             ),
+            CompactError::Llm(LlmError::ConfigError(_)) => {
+                CompressionError::Failed("summary provider configuration error".into())
+            }
+            CompactError::Llm(LlmError::AuthError { .. }) => {
+                CompressionError::Failed("summary provider authentication failed".into())
+            }
+            CompactError::Llm(LlmError::ModelNotFound { .. } | LlmError::ProviderNotFound(_)) => {
+                CompressionError::Failed("summary provider or model not found".into())
+            }
             CompactError::Llm(_) => CompressionError::Failed("summary model request failed".into()),
             CompactError::BoundaryNotFound { .. } => {
                 CompressionError::Failed("compaction boundary not found".into())

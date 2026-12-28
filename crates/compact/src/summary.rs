@@ -2,16 +2,22 @@ use std::collections::BTreeSet;
 
 use agent_contracts::TokenEstimator;
 use agent_llm::{ChatMessageExt, CompletionConfigExt, LlmRequestExt, MessageRoleExt};
+use agent_types::context::budget::scale_tokens;
 use agent_types::{
     ChatMessage, CompletionConfig, ContentBlock, LlmError, LlmRequest, ResponseFormat, StopReason,
 };
 use llm_client::{BackgroundStreamBudget, LlmProviderWrapper};
 use serde::{Deserialize, Serialize};
 
+use crate::defaults::{SUMMARY_INPUT_SHRINK_ROUNDS, SUMMARY_MIN_LINE_TOKENS};
 use crate::{CompactError, CompactResult};
 
 /// Floor for the timeout hint's suggested value.
 const MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS: u64 = 300;
+
+/// Placeholder prefix; such a line describes one pass only and must never
+/// re-enter `previous_lines`.
+const DEGRADED_PLACEHOLDER_PREFIX: &str = "No model summary was generated";
 
 fn map_summary_llm_error(error: LlmError, timeout_secs: u64) -> CompactError {
     match error {
@@ -40,6 +46,15 @@ pub struct SummaryCompressionBudget {
     /// Per-attempt timeout for the streamed summary LLM call.
     #[serde(default = "crate::defaults::default_summary_llm_attempt_timeout_secs")]
     pub llm_attempt_timeout_secs: u64,
+}
+
+/// Ceiling for the summary request's own input: output reserve and safety
+/// margin already subtracted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SummaryRequestLimit {
+    pub input_ceiling: usize,
+    /// Real-over-estimated ratio; scales up only.
+    pub calibration_factor: f64,
 }
 
 impl SummaryCompressionBudget {
@@ -99,17 +114,6 @@ struct SummaryLine {
     kind: SummaryLineKind,
 }
 
-pub async fn summarize_messages(
-    messages: &[ChatMessage],
-    estimator: &dyn TokenEstimator,
-    budget: &SummaryCompressionBudget,
-    provider: &LlmProviderWrapper,
-    request_config: &CompletionConfig,
-) -> CompactResult<SummaryCompressionResult> {
-    summarize_messages_with_previous(messages, None, estimator, budget, provider, request_config)
-        .await
-}
-
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 struct CompactSummarySource {
     covered_message_count: usize,
@@ -130,6 +134,7 @@ pub async fn summarize_messages_with_previous<'a>(
     budget: &SummaryCompressionBudget,
     provider: &LlmProviderWrapper,
     request_config: &CompletionConfig,
+    limit: Option<&SummaryRequestLimit>,
 ) -> CompactResult<SummaryCompressionResult> {
     let stream_budget = budget.stream_budget()?;
     request_config
@@ -138,46 +143,59 @@ pub async fn summarize_messages_with_previous<'a>(
             message: error.to_string(),
         })?;
 
-    let rendered_new_lines = messages
-        .into_iter()
-        .map(|message| render_message_line(message, estimator, budget.max_summary_tokens))
-        .collect::<Vec<_>>();
-    let covered_message_count = rendered_new_lines.len();
-    let (new_lines, new_duplicate_lines) = normalize_and_dedupe_lines(rendered_new_lines);
-    let (previous_lines, previous_duplicate_lines) =
-        extract_previous_summary_lines(previous_summary);
-    let removed_duplicate_lines = new_duplicate_lines + previous_duplicate_lines;
-
-    if new_lines.is_empty() {
-        return Err(CompactError::SummaryBudgetExhausted {
-            message: format!(
-                "max_summary_tokens={} is too small to fit the first message summary",
-                budget.max_summary_tokens
-            ),
-        });
-    }
-
-    let source = CompactSummarySource {
-        covered_message_count,
-        previous_context: previous_lines,
-        new_context: new_lines,
-    };
     let target = budget.max_summary_tokens.min(
         provider
             .request_policy()
             .and_then(|p| p.background_max_tokens)
             .unwrap_or(request_config.max_tokens),
     );
+    let supports_json_mode = provider.capabilities().supports_json_mode;
+
+    // Render, measure the request as sent, shrink the per-message cap until it fits.
+    let candidates = messages.into_iter().collect::<Vec<_>>();
+    let covered_message_count = candidates.len();
+    let (previous_lines, previous_duplicate_lines) =
+        extract_previous_summary_lines(previous_summary);
+    let mut line_cap = budget.max_summary_tokens;
+    let mut shrink_rounds = 0usize;
+    let (source, removed_duplicate_lines, measured_request) = loop {
+        let (new_lines, new_duplicate_lines) = normalize_and_dedupe_lines(
+            candidates
+                .iter()
+                .map(|message| render_message_line(message, estimator, line_cap))
+                .collect(),
+        );
+        if new_lines.is_empty() {
+            return Err(budget_exhausted(budget.max_summary_tokens));
+        }
+
+        let source = CompactSummarySource {
+            covered_message_count,
+            previous_context: previous_lines.clone(),
+            new_context: new_lines,
+        };
+        let removed_duplicate_lines = new_duplicate_lines + previous_duplicate_lines;
+
+        let Some(limit) = limit else {
+            break (source, removed_duplicate_lines, None);
+        };
+
+        let request =
+            build_summary_request(&source, request_config, supports_json_mode, target, false)?;
+        let estimated = measured_input(&request, estimator, limit);
+        if estimated <= limit.input_ceiling {
+            break (source, removed_duplicate_lines, Some(request));
+        }
+        if line_cap <= SUMMARY_MIN_LINE_TOKENS || shrink_rounds >= SUMMARY_INPUT_SHRINK_ROUNDS {
+            return Err(input_too_large(estimated, limit));
+        }
+        line_cap = shrink_line_cap(line_cap, estimated, limit.input_ceiling);
+        shrink_rounds += 1;
+    };
+
     // Retry only incomplete output, from the original source. Transport
     // failures and malformed but complete JSON are not truncation.
-    let generate = async |retry| {
-        let request = build_summary_request(
-            &source,
-            request_config,
-            provider.capabilities().supports_json_mode,
-            target,
-            retry,
-        )?;
+    let generate = async |request: LlmRequest| {
         let response = provider
             .complete_stream_background(
                 &request,
@@ -192,8 +210,24 @@ pub async fn summarize_messages_with_previous<'a>(
         }
         parse_compact_summary_response(response.message.text.as_deref())
     };
-    let compact_summary = match generate(false).await {
-        Err(CompactError::SummaryTruncated) => generate(true).await?,
+    let first_request = match measured_request {
+        Some(request) => request,
+        None => build_summary_request(&source, request_config, supports_json_mode, target, false)?,
+    };
+    let compact_summary = match generate(first_request).await {
+        // The retry halves the target and reworded the priority.
+        Err(CompactError::SummaryTruncated) => {
+            let retry_request =
+                build_summary_request(&source, request_config, supports_json_mode, target, true)?;
+            // The retry reworded the prompt, so it must clear the same gate.
+            if let Some(limit) = limit {
+                let estimated = measured_input(&retry_request, estimator, limit);
+                if estimated > limit.input_ceiling {
+                    return Err(input_too_large(estimated, limit));
+                }
+            }
+            generate(retry_request).await?
+        }
         result => result?,
     };
     let merged_lines = build_summary_lines(
@@ -201,9 +235,80 @@ pub async fn summarize_messages_with_previous<'a>(
         &normalize_model_lines(compact_summary.previous_context),
         &normalize_model_lines(compact_summary.new_context),
     );
-    let mut compressed_lines =
-        select_summary_lines(&merged_lines, estimator, budget.max_summary_tokens);
+    let (compressed_lines, omitted_line_count) =
+        cap_summary_lines(merged_lines, estimator, budget.max_summary_tokens);
 
+    if !has_new_detail(&compressed_lines) {
+        return Err(budget_exhausted(budget.max_summary_tokens));
+    }
+
+    let summary = join_summary_lines(&compressed_lines);
+    let estimated_tokens = estimator.estimate_text_tokens(&summary);
+
+    Ok(SummaryCompressionResult {
+        summary,
+        covered_message_count,
+        estimated_tokens,
+        compressed_line_count: compressed_lines.len(),
+        removed_duplicate_lines,
+        omitted_line_count,
+    })
+}
+
+/// Estimated input tokens of a request as sent, under the caller's caliber.
+fn measured_input(
+    request: &LlmRequest,
+    estimator: &dyn TokenEstimator,
+    limit: &SummaryRequestLimit,
+) -> usize {
+    scale_tokens(
+        estimator.estimate_request(request).total_tokens(),
+        limit.calibration_factor,
+    )
+}
+
+fn input_too_large(estimated: usize, limit: &SummaryRequestLimit) -> CompactError {
+    CompactError::SummaryInputTooLarge {
+        estimated,
+        ceiling: limit.input_ceiling,
+    }
+}
+
+fn budget_exhausted(max_summary_tokens: usize) -> CompactError {
+    CompactError::SummaryBudgetExhausted {
+        message: format!(
+            "max_summary_tokens={max_summary_tokens} is too small to fit the first message summary"
+        ),
+    }
+}
+
+fn has_new_detail(lines: &[SummaryLine]) -> bool {
+    lines
+        .iter()
+        .any(|line| matches!(line.kind, SummaryLineKind::NewDetail))
+}
+
+fn join_summary_lines(lines: &[SummaryLine]) -> String {
+    lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Next per-message cap: proportional, with headroom so a second round converges.
+fn shrink_line_cap(cap: usize, estimated: usize, ceiling: usize) -> usize {
+    let scaled = (cap as u128 * ceiling as u128 / estimated.max(1) as u128) as usize;
+    (scaled - scaled / 10).clamp(SUMMARY_MIN_LINE_TOKENS.min(cap), cap)
+}
+
+/// Applies the per-summary token cap, appending the omission notice when it fits.
+fn cap_summary_lines(
+    merged_lines: Vec<SummaryLine>,
+    estimator: &dyn TokenEstimator,
+    max_summary_tokens: usize,
+) -> (Vec<SummaryLine>, usize) {
+    let mut compressed_lines = select_summary_lines(&merged_lines, estimator, max_summary_tokens);
     let omitted_line_count = merged_lines.len().saturating_sub(compressed_lines.len());
     if omitted_line_count > 0 {
         let omission_notice = SummaryLine {
@@ -218,39 +323,94 @@ pub async fn summarize_messages_with_previous<'a>(
                 .collect::<Vec<_>>()
                 .as_slice(),
             estimator,
-            budget.max_summary_tokens,
+            max_summary_tokens,
         ) {
             compressed_lines.push(omission_notice);
         }
     }
 
-    if !compressed_lines
+    (compressed_lines, omitted_line_count)
+}
+
+/// Drops `new_lines` that repeat a previous line, case-insensitively.
+fn dedupe_against(previous_lines: &[String], new_lines: Vec<String>) -> Vec<String> {
+    let seen = previous_lines
         .iter()
-        .any(|line| matches!(line.kind, SummaryLineKind::NewDetail))
-    {
-        return Err(CompactError::SummaryBudgetExhausted {
-            message: format!(
-                "max_summary_tokens={} is too small to fit the first message summary",
-                budget.max_summary_tokens
-            ),
-        });
+        .map(|line| normalize_line(line).to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+
+    new_lines
+        .into_iter()
+        .filter(|line| !seen.contains(&normalize_line(line).to_ascii_lowercase()))
+        .collect()
+}
+
+/// Placeholder summary for a pass without a model summary: same round-trippable
+/// format and token cap as a real one, over the previous body.
+pub(crate) fn degraded_summary(
+    previous_summary: Option<&str>,
+    covered: usize,
+    reason: &str,
+    estimator: &dyn TokenEstimator,
+    max_summary_tokens: usize,
+) -> String {
+    let (previous_lines, _) = extract_previous_summary_lines(previous_summary);
+    let new_lines = dedupe_against(
+        &previous_lines,
+        vec![format!(
+            "{DEGRADED_PLACEHOLDER_PREFIX} ({reason}); re-derive the pending work from files, tool state and the active plan."
+        )],
+    );
+    let (mut selected, _) = cap_summary_lines(
+        build_summary_lines(covered, &previous_lines, &new_lines),
+        estimator,
+        max_summary_tokens,
+    );
+    if !has_new_detail(&selected) {
+        // Degrading must not fail: drop the previous body, keep the placeholder.
+        selected = build_summary_lines(covered, &[], &new_lines);
     }
 
-    let summary = compressed_lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let estimated_tokens = estimator.estimate_text_tokens(&summary);
+    join_summary_lines(&selected)
+}
 
-    Ok(SummaryCompressionResult {
-        summary,
-        covered_message_count,
-        estimated_tokens,
-        compressed_line_count: compressed_lines.len(),
-        removed_duplicate_lines,
-        omitted_line_count,
+/// Categorical reason for a degraded compaction, so provider diagnostics never
+/// reach the history. `None` marks a failure that must fail fast.
+pub(crate) fn degraded_reason(error: &CompactError) -> Option<&'static str> {
+    Some(match error {
+        CompactError::SummaryInputTooLarge { .. } => "summary input exceeds the model window",
+        CompactError::SummaryLlmTimeout { .. } => "summary request timed out",
+        // The background call has no cancel token today.
+        CompactError::Llm(LlmError::Cancelled) => return None,
+        // A misconfigured or unauthenticated provider fails every pass.
+        CompactError::Llm(
+            LlmError::ConfigError(_)
+            | LlmError::AuthError { .. }
+            | LlmError::ModelNotFound { .. }
+            | LlmError::ProviderNotFound(_),
+        ) => return None,
+        CompactError::Llm(_) => "summary request failed",
+        CompactError::SummaryParse { .. } | CompactError::SummaryTruncated => {
+            "summary output was unusable"
+        }
+        CompactError::SummaryBudgetExhausted { .. } => "summary budget exhausted",
+        CompactError::InvalidConfiguration { .. }
+        | CompactError::InvalidBudget(_)
+        | CompactError::Io(_)
+        | CompactError::BoundaryNotFound { .. } => return None,
     })
+}
+
+/// Operator-facing tuning hint: fixed wording plus numbers only.
+pub(crate) fn degraded_hint(error: &CompactError) -> Option<String> {
+    match error {
+        CompactError::SummaryLlmTimeout { .. } => Some(error.to_string()),
+        CompactError::SummaryInputTooLarge { estimated, ceiling } => Some(format!(
+            "summary input {estimated} estimated tokens exceeds the {ceiling} token ceiling; \
+             raise the model context window or lower [compact] summary_max_tokens"
+        )),
+        _ => None,
+    }
 }
 
 fn build_summary_request(
@@ -347,6 +507,7 @@ fn extract_previous_summary_lines(previous_summary: Option<&str>) -> (Vec<String
                 || normalized == "- Previously compacted context:"
                 || normalized == "- Newly compacted context:"
                 || normalized.starts_with("- Additional detail lines omitted:")
+                || strip_bullet_prefix(&normalized).starts_with(DEGRADED_PLACEHOLDER_PREFIX)
             {
                 return None;
             }

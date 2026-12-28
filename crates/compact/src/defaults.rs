@@ -46,6 +46,15 @@ pub const DEFAULT_SUMMARY_PRESERVE_TAIL: usize = 4;
 pub const DEFAULT_SUMMARY_LLM_MAX_TOKENS: usize = 4096;
 pub const DEFAULT_SUMMARY_TEMPERATURE: f64 = 0.2;
 
+/// Share of the window held back from the summary request's input.
+pub const SUMMARY_INPUT_SAFETY_RATIO: f64 = 0.10;
+
+/// Floor for the per-message cap while the source shrinks to fit.
+pub const SUMMARY_MIN_LINE_TOKENS: usize = 128;
+
+/// Rounds the source may shrink before the request is refused.
+pub const SUMMARY_INPUT_SHRINK_ROUNDS: usize = 2;
+
 /// Default per-attempt timeout for the streamed summary LLM call.
 pub fn default_summary_llm_attempt_timeout_secs() -> u64 {
     BackgroundStreamBudget::default_attempt_timeout().as_secs()
