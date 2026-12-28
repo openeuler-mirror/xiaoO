@@ -288,20 +288,52 @@ impl LocalBackendPolicy {
         };
         let parent = normalize_for_write(parent)?;
         let entry = parent.join(name);
-        if config
-            .readable_roots
-            .iter()
-            .any(|root| path_is_within(entry.as_path(), root.as_path()))
-            || self.is_granted(entry.as_path(), SandboxPermissionCapability::Read)?
-        {
+        // A resolvable final symlink is authorized by its target, matching the
+        // read policy that grants are pinned to (the lstat result still uses
+        // `entry`). A denial therefore carries the canonical target, which
+        // `grant` accepts and a retry can match.
+        if let Ok(target) = std::fs::canonicalize(entry.as_path()) {
+            let target = normalize_absolute_host_path(target.as_path())?;
+            if self.read_path_allowed(target.as_path(), &config)? {
+                return Ok(entry);
+            }
+            return Err(sandbox_denial(
+                isolation_name,
+                operation,
+                SandboxPermissionCapability::Read,
+                target.as_path(),
+            ));
+        }
+        // The final entry is missing, dangling, looping or otherwise not
+        // resolvable. lstat does not follow it, so the parent chain is enough.
+        if self.read_path_allowed(entry.as_path(), &config)? {
             return Ok(entry);
         }
+        let denial_path = match normalize_for_write(entry.as_path()) {
+            Ok(candidate) if candidate == entry => entry,
+            _ => parent,
+        };
         Err(sandbox_denial(
             isolation_name,
             operation,
             SandboxPermissionCapability::Read,
-            entry.as_path(),
+            denial_path.as_path(),
         ))
+    }
+
+    fn read_path_allowed(
+        &self,
+        path: &Path,
+        config: &PathIsolationConfig,
+    ) -> Result<bool, OperationError> {
+        if config
+            .readable_roots
+            .iter()
+            .any(|root| path_is_within(path, root.as_path()))
+        {
+            return Ok(true);
+        }
+        self.is_granted(path, SandboxPermissionCapability::Read)
     }
 
     pub(crate) fn sandbox_denial_for_path(

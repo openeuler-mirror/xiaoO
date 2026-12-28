@@ -923,3 +923,46 @@ fn check_read_resolves_missing_leaf_through_symlinked_ancestor() {
         Ok(None)
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn stat_denial_for_outside_symlink_is_grantable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(workspace.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let target = outside.join("real.txt");
+    std::fs::write(target.as_path(), b"secret").unwrap();
+    let link = outside.join("link.txt");
+    std::os::unix::fs::symlink(target.as_path(), link.as_path()).unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_bubblewrap",
+        vec![workspace.clone()],
+        vec![workspace],
+        false,
+    );
+
+    let OperationError::SandboxPolicyDenied { denial } =
+        policy.check_stat(link.as_path(), "stat").unwrap_err()
+    else {
+        panic!("expected a sandbox denial for an outside symlink");
+    };
+    assert_eq!(denial.path, target.display().to_string());
+
+    let id = policy
+        .grant(grant_request(
+            SandboxPermissionCapability::Read,
+            denial.path.as_str(),
+            SandboxPermissionScope::Once,
+        ))
+        .expect("the canonical target denial must be grantable");
+    policy
+        .check_stat(link.as_path(), "stat")
+        .expect("stat retry must succeed after approving the target");
+    policy
+        .check_read(link.as_path(), "file_read")
+        .expect("read retry must succeed after approving the target");
+    policy.revoke(id).unwrap();
+}
