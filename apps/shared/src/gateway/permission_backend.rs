@@ -895,6 +895,13 @@ async fn runtime_exec_denial(
 fn runtime_seatbelt_denial(result: &ExecResult) -> Option<SandboxPolicyDenial> {
     let stderr = String::from_utf8_lossy(result.stderr.as_slice());
     let path = denied_path_from_stderr(stderr.as_ref())?;
+    // Seatbelt reports the path exactly as the command spelled it, which can
+    // contain symlinked ancestors (e.g. macOS `/tmp` -> `/private/tmp`). Grant
+    // now requires a canonical denial path, so normalize before publishing the
+    // denial instead of failing the approval later.
+    let path = normalize_for_write(Path::new(path.as_str()))
+        .map(|normalized| normalized.to_string_lossy().into_owned())
+        .unwrap_or(path);
     Some(SandboxPolicyDenial {
         backend_id: "local".to_string(),
         isolation: "macos_seatbelt".to_string(),

@@ -271,6 +271,39 @@ impl LocalBackendPolicy {
         ))
     }
 
+    /// Authorize a directory-entry metadata lookup while preserving lstat
+    /// semantics: resolve the parent chain, but never follow the final entry.
+    pub(crate) fn check_stat(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
+        let Some((isolation_name, config)) = self.active_path_isolation() else {
+            return Ok(path.to_path_buf());
+        };
+        let normalized = normalize_absolute_host_path(path)?;
+        let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) else {
+            // Filesystem root has no parent entry; authorize it as a read path.
+            return self.check_read(normalized.as_path(), operation);
+        };
+        let parent = normalize_for_write(parent)?;
+        let entry = parent.join(name);
+        if config
+            .readable_roots
+            .iter()
+            .any(|root| path_is_within(entry.as_path(), root.as_path()))
+            || self.is_granted(entry.as_path(), SandboxPermissionCapability::Read)?
+        {
+            return Ok(entry);
+        }
+        Err(sandbox_denial(
+            isolation_name,
+            operation,
+            SandboxPermissionCapability::Read,
+            entry.as_path(),
+        ))
+    }
+
     pub(crate) fn sandbox_denial_for_path(
         &self,
         path: &Path,
@@ -856,7 +889,13 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
     match std::fs::canonicalize(normalized.as_path()) {
         Ok(canonical) => normalize_absolute_host_path(canonical.as_path()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(normalized),
+        // A missing leaf can still sit behind a symlinked ancestor that points
+        // outside the readable roots. Resolve the deepest existing ancestor and
+        // re-append the missing tail instead of returning the lexical path;
+        // dangling symlinks fail closed in normalize_for_write.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            normalize_for_write(normalized.as_path())
+        }
         Err(error) => Err(OperationError::InvalidPath {
             message: format!("cannot resolve path {}: {error}", normalized.display()),
         }),
@@ -954,8 +993,8 @@ fn sandbox_denial_from_result(
         Ok(()) => Ok(None),
         Err(OperationError::SandboxPolicyDenied { denial }) => Ok(Some(denial)),
         // A path that cannot be resolved cannot have its sandbox denial
-        // confirmed here. Report "no denial" instead of surfacing InvalidPath
-        // so the approval probing callers do not silently drop the request.
+        // confirmed here. Report "no denial" instead of surfacing InvalidPath,
+        // so callers treat it as an ordinary non-denial rather than an error.
         Err(OperationError::InvalidPath { .. }) => Ok(None),
         Err(error) => Err(error),
     }

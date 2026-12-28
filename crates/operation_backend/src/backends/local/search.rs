@@ -297,7 +297,10 @@ fn collect_paths(
     } else {
         match check_walk_entry(state, current, "glob")? {
             Some(checked) => checked,
-            None => return Ok(()),
+            None => {
+                *truncated = true;
+                return Ok(());
+            }
         }
     };
     let reader = match std::fs::read_dir(checked_current.as_path()) {
@@ -308,6 +311,7 @@ fn collect_paths(
                 %error,
                 "skipping search directory that cannot be read"
             );
+            *truncated = true;
             return Ok(());
         }
         Err(error) => return Err(io_error_for_path(current, error)),
@@ -322,6 +326,7 @@ fn collect_paths(
         // policy-checked resolution is used for filesystem I/O and recursion.
         let logical = current.join(entry.file_name());
         let Some(checked) = check_walk_entry(state, logical.as_path(), "glob")? else {
+            *truncated = true;
             continue;
         };
         let relative = logical
@@ -367,7 +372,10 @@ fn collect_files(
     } else {
         match check_walk_entry(state, current, "grep")? {
             Some(checked) => checked,
-            None => return Ok(()),
+            None => {
+                *truncated = true;
+                return Ok(());
+            }
         }
     };
     let reader = match std::fs::read_dir(checked_current.as_path()) {
@@ -378,6 +386,7 @@ fn collect_files(
                 %error,
                 "skipping search directory that cannot be read"
             );
+            *truncated = true;
             return Ok(());
         }
         Err(error) => return Err(io_error_for_path(current, error)),
@@ -390,6 +399,7 @@ fn collect_files(
         }
         let logical = current.join(entry.file_name());
         let Some(checked) = check_walk_entry(state, logical.as_path(), "grep")? else {
+            *truncated = true;
             continue;
         };
         if checked.is_dir() {

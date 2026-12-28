@@ -7,6 +7,8 @@ fn search(root: &Path) -> LocalSearch {
     let workspace = root.join("workspace");
     let temp = workspace.join("tmp");
     std::fs::create_dir_all(temp.as_path()).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let temp = temp.canonicalize().unwrap();
     LocalSearch::new(Arc::new(LocalBackendState {
         backend_id: "local-test".to_string(),
         workspace_root: BackendPath::from_raw(workspace.display().to_string()),
@@ -130,11 +132,8 @@ fn collect_paths_stops_recursion_at_budget_and_reports_truncated() {
 #[cfg(unix)]
 #[test]
 fn glob_matches_symlink_by_its_visible_name() {
-    let root = std::env::temp_dir().join(format!(
-        "xiaoo-local-search-glob-symlink-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(root.as_path());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     let logs = root.join("workspace").join("logs");
     let archive = logs.join("archive");
     std::fs::create_dir_all(archive.as_path()).unwrap();
@@ -163,17 +162,13 @@ fn glob_matches_symlink_by_its_visible_name() {
         vec![link.display().to_string()],
         "glob must report the symlink entry under its visible name"
     );
-    let _ = std::fs::remove_dir_all(root.as_path());
 }
 
 #[cfg(unix)]
 #[test]
 fn grep_reports_and_filters_symlink_by_its_visible_name() {
-    let root = std::env::temp_dir().join(format!(
-        "xiaoo-local-search-grep-symlink-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(root.as_path());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     let logs = root.join("workspace").join("logs");
     let archive = logs.join("archive");
     std::fs::create_dir_all(archive.as_path()).unwrap();
@@ -196,14 +191,13 @@ fn grep_reports_and_filters_symlink_by_its_visible_name() {
 
     assert!(!result.truncated);
     assert_eq!(result.entries, vec![link.display().to_string()]);
-    let _ = std::fs::remove_dir_all(root.as_path());
 }
 
 #[cfg(unix)]
 #[test]
 fn walk_skips_unresolvable_entries_instead_of_aborting() {
-    let root = std::env::temp_dir().join(format!("xiaoo-local-search-loop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(root.as_path());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     let workspace = root.join("workspace");
     std::fs::create_dir_all(workspace.join("tmp")).unwrap();
     let file = workspace.join("ok.txt");
@@ -228,6 +222,7 @@ fn walk_skips_unresolvable_entries_instead_of_aborting() {
         vec![file.display().to_string()],
         "a symlink loop entry must be skipped, not abort the walk"
     );
+    assert!(glob.truncated, "skipped entries make the result partial");
 
     let grep = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -241,5 +236,63 @@ fn walk_skips_unresolvable_entries_instead_of_aborting() {
         }))
         .unwrap();
     assert_eq!(grep.entries, vec![file.display().to_string()]);
-    let _ = std::fs::remove_dir_all(root.as_path());
+    assert!(grep.truncated, "skipped entries make the result partial");
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_marks_truncated_when_skipping_unreadable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("locked").as_path()).unwrap();
+    let ok = workspace.join("ok.txt");
+    std::fs::write(ok.as_path(), b"needle").unwrap();
+    let locked = workspace.join("locked");
+    std::fs::set_permissions(locked.as_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = std::fs::read_dir(&locked).is_err();
+    let search = search(root.as_path());
+
+    let glob = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.glob(GlobRequest {
+            pattern: "*.txt".to_string(),
+            base_dir: Some(BackendPath::from_raw(workspace.display().to_string())),
+            limit: None,
+        }))
+        .unwrap();
+    let grep = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(search.grep(GrepRequest {
+            base_dir: BackendPath::from_raw(workspace.display().to_string()),
+            query: "needle".to_string(),
+            mode: GrepMode::FilesWithMatches,
+            include: Some("*.txt".to_string()),
+            head_limit: None,
+        }))
+        .unwrap();
+
+    if blocked {
+        assert!(
+            glob.truncated,
+            "an unreadable directory must mark glob results as partial"
+        );
+        assert_eq!(
+            glob.entries
+                .iter()
+                .map(|path| path.native().to_string())
+                .collect::<Vec<_>>(),
+            vec![ok.display().to_string()]
+        );
+        assert!(
+            grep.truncated,
+            "an unreadable directory must mark grep results as partial"
+        );
+        assert_eq!(grep.entries, vec![ok.display().to_string()]);
+    }
+    std::fs::set_permissions(locked.as_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 }

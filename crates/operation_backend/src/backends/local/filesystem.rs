@@ -93,10 +93,11 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(path)?;
         let state = Arc::clone(&self._state);
         tokio::task::spawn_blocking(move || {
-            // Authorize the resolved target, but keep lstat semantics for the
-            // requested entry so a symlink still reports itself as a symlink.
-            state.policy.check_read(host_path.as_path(), "stat")?;
-            state.stat_for_path(host_path.as_path())
+            // Authorize the parent chain and lstat the entry itself, so a
+            // symlink (including a dangling link or a loop) still reports
+            // itself as a symlink without following its target.
+            let entry = state.policy.check_stat(host_path.as_path(), "stat")?;
+            state.stat_for_path(entry.as_path())
         })
         .await
         .map_err(|join_error| OperationError::Transport {

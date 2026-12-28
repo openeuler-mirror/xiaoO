@@ -867,3 +867,59 @@ fn permission_denied_paths_skip_denial_probe() {
 
     std::fs::set_permissions(locked.as_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn check_read_resolves_missing_leaf_through_symlinked_ancestor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(workspace.as_path()).unwrap();
+    std::fs::create_dir_all(outside.as_path()).unwrap();
+    let link = workspace.join("link");
+    std::os::unix::fs::symlink(outside.as_path(), link.as_path()).unwrap();
+    let policy = LocalBackendPolicy::test_isolated(
+        "linux_dynsandbox",
+        vec![workspace.clone()],
+        vec![workspace.clone()],
+        false,
+    );
+
+    let escaped = link.join("missing.txt");
+    assert!(matches!(
+        policy.check_read(escaped.as_path(), "file_read"),
+        Err(OperationError::SandboxPolicyDenied { .. })
+    ));
+    assert!(matches!(
+        policy.check_stat(escaped.as_path(), "stat"),
+        Err(OperationError::SandboxPolicyDenied { .. })
+    ));
+
+    let dangling = workspace.join("dangling");
+    std::os::unix::fs::symlink(outside.join("missing.txt"), dangling.as_path()).unwrap();
+    assert_eq!(
+        policy.check_stat(dangling.as_path(), "stat").unwrap(),
+        dangling
+    );
+    assert!(matches!(
+        policy.check_read(dangling.as_path(), "file_read"),
+        Err(OperationError::InvalidPath { .. })
+    ));
+
+    let notdir = workspace.join("notdir");
+    std::fs::write(notdir.as_path(), b"file").unwrap();
+    let through_file = notdir.join("child");
+    assert!(matches!(
+        policy.check_read(through_file.as_path(), "file_read"),
+        Err(OperationError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        policy.sandbox_denial_for_path(
+            through_file.as_path(),
+            SandboxPermissionCapability::Read,
+            "bash"
+        ),
+        Ok(None)
+    ));
+}
