@@ -194,9 +194,16 @@ impl LocalBackendPolicy {
         }
     }
 
-    pub(crate) fn check_read(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
+    /// Return the normalized path so the caller performs I/O on the same
+    /// resolution that passed the policy check instead of re-resolving the
+    /// original path (which could be swapped to a symlink after the check).
+    pub(crate) fn check_read(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_read(path)?;
         if config
@@ -205,7 +212,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::Read)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -215,9 +222,16 @@ impl LocalBackendPolicy {
         ))
     }
 
-    pub(crate) fn check_write(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
+    /// Return the normalized path so the caller performs I/O on the same
+    /// resolution that passed the policy check instead of re-resolving the
+    /// original path (which could be swapped to a symlink after the check).
+    pub(crate) fn check_write(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_write(path)?;
         if config
@@ -226,7 +240,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::Write)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -236,9 +250,9 @@ impl LocalBackendPolicy {
         ))
     }
 
-    pub(crate) fn check_exec_cwd(&self, path: &Path) -> Result<(), OperationError> {
+    pub(crate) fn check_exec_cwd(&self, path: &Path) -> Result<PathBuf, OperationError> {
         let Some((isolation_name, config)) = self.active_path_isolation() else {
-            return Ok(());
+            return Ok(path.to_path_buf());
         };
         let path = normalize_for_read(path)?;
         if config
@@ -247,7 +261,7 @@ impl LocalBackendPolicy {
             .any(|root| path_is_within(path.as_path(), root.as_path()))
             || self.is_granted(path.as_path(), SandboxPermissionCapability::ExecCwd)?
         {
-            return Ok(());
+            return Ok(path);
         }
         Err(sandbox_denial(
             isolation_name,
@@ -255,6 +269,71 @@ impl LocalBackendPolicy {
             SandboxPermissionCapability::ExecCwd,
             path.as_path(),
         ))
+    }
+
+    /// Authorize a directory-entry metadata lookup while preserving lstat
+    /// semantics: resolve the parent chain, but never follow the final entry.
+    pub(crate) fn check_stat(
+        &self,
+        path: &Path,
+        operation: &str,
+    ) -> Result<PathBuf, OperationError> {
+        let Some((isolation_name, config)) = self.active_path_isolation() else {
+            return Ok(path.to_path_buf());
+        };
+        let normalized = normalize_absolute_host_path(path)?;
+        let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) else {
+            // Filesystem root has no parent entry; authorize it as a read path.
+            return self.check_read(normalized.as_path(), operation);
+        };
+        let parent = normalize_for_write(parent)?;
+        let entry = parent.join(name);
+        // A resolvable final symlink is authorized by its target, matching the
+        // read policy that grants are pinned to (the lstat result still uses
+        // `entry`). A denial therefore carries the canonical target, which
+        // `grant` accepts and a retry can match.
+        if let Ok(target) = std::fs::canonicalize(entry.as_path()) {
+            let target = normalize_absolute_host_path(target.as_path())?;
+            if self.read_path_allowed(target.as_path(), &config)? {
+                return Ok(entry);
+            }
+            return Err(sandbox_denial(
+                isolation_name,
+                operation,
+                SandboxPermissionCapability::Read,
+                target.as_path(),
+            ));
+        }
+        // The final entry is missing, dangling, looping or otherwise not
+        // resolvable. lstat does not follow it, so the parent chain is enough.
+        if self.read_path_allowed(entry.as_path(), &config)? {
+            return Ok(entry);
+        }
+        let denial_path = match normalize_for_write(entry.as_path()) {
+            Ok(candidate) if candidate == entry => entry,
+            _ => parent,
+        };
+        Err(sandbox_denial(
+            isolation_name,
+            operation,
+            SandboxPermissionCapability::Read,
+            denial_path.as_path(),
+        ))
+    }
+
+    fn read_path_allowed(
+        &self,
+        path: &Path,
+        config: &PathIsolationConfig,
+    ) -> Result<bool, OperationError> {
+        if config
+            .readable_roots
+            .iter()
+            .any(|root| path_is_within(path, root.as_path()))
+        {
+            return Ok(true);
+        }
+        self.is_granted(path, SandboxPermissionCapability::Read)
     }
 
     pub(crate) fn sandbox_denial_for_path(
@@ -265,25 +344,31 @@ impl LocalBackendPolicy {
     ) -> Result<Option<SandboxPolicyDenial>, OperationError> {
         match capability {
             SandboxPermissionCapability::Read => {
-                let path = normalize_for_read(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_read)? else {
+                    return Ok(None);
+                };
                 if !path.exists() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_read(path.as_path(), operation))
+                sandbox_denial_from_result(self.check_read(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::Write => {
-                let path = normalize_for_write(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_write)? else {
+                    return Ok(None);
+                };
                 if !is_authorizable_write_target(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_write(path.as_path(), operation))
+                sandbox_denial_from_result(self.check_write(path.as_path(), operation).map(|_| ()))
             }
             SandboxPermissionCapability::ExecCwd => {
-                let path = normalize_for_read(path)?;
+                let Some(path) = resolve_for_denial(path, normalize_for_read)? else {
+                    return Ok(None);
+                };
                 if !path.is_dir() || is_filesystem_root(path.as_path()) {
                     return Ok(None);
                 }
-                sandbox_denial_from_result(self.check_exec_cwd(path.as_path()))
+                sandbox_denial_from_result(self.check_exec_cwd(path.as_path()).map(|_| ()))
             }
             SandboxPermissionCapability::ExecRuntime => Ok(None),
         }
@@ -383,19 +468,47 @@ impl LocalBackendPolicy {
             });
         }
 
+        // The grant is pinned to the path the operator was shown, but it must
+        // still be canonical: check_* compares canonical request paths against
+        // `grant.path`, so a lexical path containing a symlinked ancestor would
+        // produce a grant that can never match. Reject non-canonical denial
+        // paths explicitly instead of storing a silently useless grant; a path
+        // swapped for a symlink after the denial also fails this check.
         let path = match request.denial.capability {
-            SandboxPermissionCapability::Read | SandboxPermissionCapability::ExecCwd => {
-                normalize_for_read(Path::new(request.denial.path.as_str()))?
-            }
             SandboxPermissionCapability::ExecRuntime => PathBuf::new(),
-            SandboxPermissionCapability::Write => {
-                let path = normalize_for_write(Path::new(request.denial.path.as_str()))?;
-                if is_filesystem_root(path.as_path()) {
+            SandboxPermissionCapability::Read | SandboxPermissionCapability::ExecCwd => {
+                let requested = Path::new(request.denial.path.as_str());
+                let lexical = normalize_absolute_host_path(requested)?;
+                if normalize_for_write(lexical.as_path())? != lexical {
                     return Err(OperationError::InvalidPath {
-                        message: format!("refusing to grant filesystem root: {}", path.display()),
+                        message: format!(
+                            "refusing to grant non-canonical denial path: {}",
+                            lexical.display()
+                        ),
                     });
                 }
-                write_grant_root(path.as_path())
+                lexical
+            }
+            SandboxPermissionCapability::Write => {
+                let requested = Path::new(request.denial.path.as_str());
+                let lexical = normalize_absolute_host_path(requested)?;
+                if normalize_for_write(lexical.as_path())? != lexical {
+                    return Err(OperationError::InvalidPath {
+                        message: format!(
+                            "refusing to grant non-canonical denial path: {}",
+                            lexical.display()
+                        ),
+                    });
+                }
+                if is_filesystem_root(lexical.as_path()) {
+                    return Err(OperationError::InvalidPath {
+                        message: format!(
+                            "refusing to grant filesystem root: {}",
+                            lexical.display()
+                        ),
+                    });
+                }
+                write_grant_root(lexical.as_path())
             }
         };
         let mut store = self.lock_grants()?;
@@ -428,10 +541,17 @@ impl LocalBackendPolicy {
     }
 
     fn active_grants(&self) -> Vec<SandboxPermissionGrant> {
-        self.grants
+        let grants = self
+            .grants
             .lock()
             .map(|store| store.grants.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Validate outside the lock: resolving each grant hits the filesystem
+        // and must not block grant/revoke/is_granted on a slow or network mount.
+        grants
+            .into_iter()
+            .filter(|grant| grant_path_still_pinned(grant))
+            .collect()
     }
 
     fn lock_grants(&self) -> Result<std::sync::MutexGuard<'_, GrantStore>, OperationError> {
@@ -458,6 +578,35 @@ impl SandboxPermissionGrant {
             (SandboxPermissionCapability::Write, SandboxPermissionCapability::Read) => true,
             (SandboxPermissionCapability::ExecCwd, SandboxPermissionCapability::Read) => true,
             (granted, requested) => granted == requested,
+        }
+    }
+}
+
+/// Keep a grant only while its path still resolves to the location approved at
+/// grant time. Sandbox profiles and mount arguments consume the grant path
+/// directly, so a path replaced by a symlink after approval would otherwise let
+/// the sandbox mount a directory the operator never approved.
+fn grant_path_still_pinned(grant: &SandboxPermissionGrant) -> bool {
+    if grant.capability == SandboxPermissionCapability::ExecRuntime {
+        return true;
+    }
+    match normalize_for_write(grant.path.as_path()) {
+        Ok(current) if current == grant.path => true,
+        Ok(current) => {
+            tracing::warn!(
+                path = %grant.path.display(),
+                resolved = %current.display(),
+                "discarding sandbox grant whose path no longer resolves to the approved location"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %grant.path.display(),
+                %error,
+                "discarding sandbox grant whose path cannot be resolved"
+            );
+            false
         }
     }
 }
@@ -772,7 +921,16 @@ fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
     let normalized = normalize_absolute_host_path(path)?;
     match std::fs::canonicalize(normalized.as_path()) {
         Ok(canonical) => normalize_absolute_host_path(canonical.as_path()),
-        Err(_) => Ok(normalized),
+        // A missing leaf can still sit behind a symlinked ancestor that points
+        // outside the readable roots. Resolve the deepest existing ancestor and
+        // re-append the missing tail instead of returning the lexical path;
+        // dangling symlinks fail closed in normalize_for_write.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            normalize_for_write(normalized.as_path())
+        }
+        Err(error) => Err(OperationError::InvalidPath {
+            message: format!("cannot resolve path {}: {error}", normalized.display()),
+        }),
     }
 }
 
@@ -866,6 +1024,32 @@ fn sandbox_denial_from_result(
     match result {
         Ok(()) => Ok(None),
         Err(OperationError::SandboxPolicyDenied { denial }) => Ok(Some(denial)),
+        // A path that cannot be resolved cannot have its sandbox denial
+        // confirmed here. Report "no denial" instead of surfacing InvalidPath,
+        // so callers treat it as an ordinary non-denial rather than an error.
+        Err(OperationError::InvalidPath { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve a path for denial probing. Resolution failures are reported as
+/// "no denial" (rather than an error) so one unresolvable path cannot break
+/// the permission-approval chain; direct I/O paths keep their fail-closed
+/// `InvalidPath` behavior.
+fn resolve_for_denial(
+    path: &Path,
+    resolve: fn(&Path) -> Result<PathBuf, OperationError>,
+) -> Result<Option<PathBuf>, OperationError> {
+    match resolve(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(OperationError::InvalidPath { message }) => {
+            tracing::debug!(
+                path = %path.display(),
+                %message,
+                "no sandbox denial for unresolvable path"
+            );
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }

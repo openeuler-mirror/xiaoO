@@ -56,6 +56,32 @@ fn runtime_denial_uses_write_grant_to_cover_unknown_path_access() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_seatbelt_denial_normalizes_symlinked_paths() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().canonicalize().expect("canonical tempdir");
+    let real = root.join("real");
+    std::fs::create_dir_all(real.as_path()).expect("real dir");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(real.as_path(), link.as_path()).expect("symlink");
+    let requested = link.join("probe.txt");
+    let result = ExecResult {
+        stdout: vec![],
+        stderr: format!("touch: {}: Operation not permitted\n", requested.display()).into_bytes(),
+        exit_code: Some(1),
+        timed_out: false,
+        ..Default::default()
+    };
+
+    let denial = runtime_seatbelt_denial(&result).expect("seatbelt denial");
+    assert_eq!(
+        denial.path,
+        real.join("probe.txt").display().to_string(),
+        "the denial must carry the canonical path the grant validator will accept"
+    );
+}
+
 #[test]
 fn bubblewrap_candidates_parse_read_write_and_quoted_paths() {
     // Missing-file stderr plus the original command reveal the path the

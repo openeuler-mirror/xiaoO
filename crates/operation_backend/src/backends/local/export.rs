@@ -31,12 +31,13 @@ impl ExportedFileHandle for LocalExportedFileHandle {
     }
 
     async fn open_read(&self) -> Result<ExportedFileReader, OperationError> {
-        self.state
+        let host_path = self
+            .state
             .policy
             .check_read(self.host_path.as_path(), "export")?;
-        let file = tokio::fs::File::open(self.host_path.as_path())
+        let file = tokio::fs::File::open(host_path.as_path())
             .await
-            .map_err(|error| io_error_for_path(self.host_path.as_path(), error))?;
+            .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
         Ok(Box::new(file))
     }
 }
@@ -47,16 +48,17 @@ impl OperationExport for LocalExport {
         &self,
         request: ExportFileRequest,
     ) -> Result<SharedExportedFileHandle, OperationError> {
-        let host_path = self._state.backend_path_to_host(&request.path)?;
-        self._state
+        let requested_host_path = self._state.backend_path_to_host(&request.path)?;
+        let host_path = self
+            ._state
             .policy
-            .check_read(host_path.as_path(), "export")?;
+            .check_read(requested_host_path.as_path(), "export")?;
         self._state.ensure_file(host_path.as_path())?;
         let metadata = std::fs::metadata(host_path.as_path())
             .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
         let file_name = match request.preferred_name {
             Some(name) => name,
-            None => file_name_string(host_path.as_path())?,
+            None => file_name_string(requested_host_path.as_path())?,
         };
 
         Ok(Arc::new(LocalExportedFileHandle {

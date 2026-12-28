@@ -14,7 +14,7 @@ fn test_root() -> PathBuf {
     let _ = std::fs::remove_dir_all(root.as_path());
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     std::fs::create_dir_all(root.join("outside")).unwrap();
-    root
+    root.canonicalize().unwrap()
 }
 
 fn filesystem(root: &Path) -> LocalFileSystem {
@@ -76,6 +76,51 @@ fn write_outside_writable_root_is_denied() {
         result,
         Err(OperationError::SandboxPolicyDenied { .. })
     ));
+    let _ = std::fs::remove_dir_all(root.as_path());
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_keeps_symlink_entry_semantics() {
+    let root = test_root();
+    let workspace = root.join("workspace");
+    let target = workspace.join("target.txt");
+    std::fs::write(target.as_path(), b"target").unwrap();
+    let link = workspace.join("link.txt");
+    std::os::unix::fs::symlink(target.as_path(), link.as_path()).unwrap();
+    let fs = filesystem(root.as_path());
+
+    let stat = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.stat(&BackendPath::from_raw(link.display().to_string())))
+        .unwrap();
+
+    assert_eq!(stat.kind, Some(agent_contracts::backend::PathKind::Symlink));
+
+    let loop_link = workspace.join("loop.txt");
+    std::os::unix::fs::symlink("loop.txt", loop_link.as_path()).unwrap();
+    let loop_stat = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.stat(&BackendPath::from_raw(loop_link.display().to_string())))
+        .expect("a symlink loop is still a stat-able entry");
+    assert_eq!(
+        loop_stat.kind,
+        Some(agent_contracts::backend::PathKind::Symlink)
+    );
+
+    let dangling = workspace.join("dangling.txt");
+    std::os::unix::fs::symlink(workspace.join("missing.txt"), dangling.as_path()).unwrap();
+    let dangling_stat = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fs.stat(&BackendPath::from_raw(dangling.display().to_string())))
+        .expect("a dangling symlink is still a stat-able entry");
+    assert_eq!(
+        dangling_stat.kind,
+        Some(agent_contracts::backend::PathKind::Symlink)
+    );
     let _ = std::fs::remove_dir_all(root.as_path());
 }
 

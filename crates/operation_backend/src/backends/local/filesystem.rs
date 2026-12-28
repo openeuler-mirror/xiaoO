@@ -93,8 +93,11 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(path)?;
         let state = Arc::clone(&self._state);
         tokio::task::spawn_blocking(move || {
-            state.policy.check_read(host_path.as_path(), "stat")?;
-            state.stat_for_path(host_path.as_path())
+            // Authorize the parent chain and lstat the entry itself, so a
+            // symlink (including a dangling link or a loop) still reports
+            // itself as a symlink without following its target.
+            let entry = state.policy.check_stat(host_path.as_path(), "stat")?;
+            state.stat_for_path(entry.as_path())
         })
         .await
         .map_err(|join_error| OperationError::Transport {
@@ -106,7 +109,7 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(&request.path)?;
         let state = Arc::clone(&self._state);
         tokio::task::spawn_blocking(move || {
-            state.policy.check_read(host_path.as_path(), "file_read")?;
+            let host_path = state.policy.check_read(host_path.as_path(), "file_read")?;
             state.ensure_file(host_path.as_path())?;
             std::fs::read(host_path.as_path())
                 .map_err(|error| io_error_for_path(host_path.as_path(), error))
@@ -124,7 +127,7 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(&request.path)?;
         let state = Arc::clone(&self._state);
         tokio::task::spawn_blocking(move || {
-            state.policy.check_read(host_path.as_path(), "file_read")?;
+            let host_path = state.policy.check_read(host_path.as_path(), "file_read")?;
             state.ensure_file(host_path.as_path())?;
             let mut file = std::fs::File::open(host_path.as_path())
                 .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
@@ -157,7 +160,7 @@ impl OperationFileSystem for LocalFileSystem {
         let returned_path = request.path;
         process_coordination::write_blocking(
             move || -> Result<WriteBytesOutcome, OperationError> {
-                state
+                let host_path = state
                     .policy
                     .check_write(host_path.as_path(), "file_write")?;
                 let parent = host_path
@@ -168,8 +171,8 @@ impl OperationFileSystem for LocalFileSystem {
                             host_path.display()
                         ),
                     })?;
-                state.policy.check_write(parent, "file_write")?;
-                state.ensure_directory(parent)?;
+                let parent = state.policy.check_write(parent, "file_write")?;
+                state.ensure_directory(parent.as_path())?;
                 let existed = host_path.exists();
 
                 match mode {
@@ -199,8 +202,9 @@ impl OperationFileSystem for LocalFileSystem {
                         })?;
                     }
                     WriteMode::AtomicOverwrite => {
-                        let temp_path = atomic_write_temp_path(parent, host_path.as_path())?;
-                        state
+                        let temp_path =
+                            atomic_write_temp_path(parent.as_path(), host_path.as_path())?;
+                        let temp_path = state
                             .policy
                             .check_write(temp_path.as_path(), "file_write")?;
                         let mut file = OpenOptions::new()
@@ -237,7 +241,7 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(path)?;
         let state = Arc::clone(&self._state);
         tokio::task::spawn_blocking(move || {
-            state
+            let host_path = state
                 .policy
                 .check_write(host_path.as_path(), "create_dir_all")?;
             std::fs::create_dir_all(host_path.as_path())
@@ -273,11 +277,11 @@ impl OperationFileSystem for LocalFileSystem {
         let suffix = request.suffix.unwrap_or_default();
         let kind = request.kind;
         let task = move || -> Result<BackendPath, OperationError> {
-            state.policy.check_write(parent.as_path(), "temp_path")?;
+            let parent = state.policy.check_write(parent.as_path(), "temp_path")?;
             state.ensure_directory(parent.as_path())?;
 
             let generated = temp_entry_path(parent.as_path(), prefix.as_str(), suffix.as_str())?;
-            state.policy.check_write(generated.as_path(), "temp_path")?;
+            let generated = state.policy.check_write(generated.as_path(), "temp_path")?;
 
             match kind {
                 TempPathKind::File => {
