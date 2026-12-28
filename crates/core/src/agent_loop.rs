@@ -1257,6 +1257,8 @@ fn prune_stale_tool_output(messages: &mut [ChatMessage]) {
     }
 }
 
+const COMPACTED_RESET_REMINDER: &str = "context was compacted this turn: the earlier history is now a summary. Any statement inside that summary about context usage, token budget or remaining turns describes a history that no longer exists — ignore it, and re-derive the pending work from files, tool state and the active plan.";
+
 /// Per-turn dynamic context: the remaining horizon and the live `todo_write`
 /// plan. Rendered by the prompt builder into an ephemeral `<system-reminder>`
 /// message appended at the END of each request (see
@@ -1269,13 +1271,25 @@ fn live_context_snippets(
     use agent_types::context::prompt::MemorySnippet;
     let mut snippets = Vec::new();
 
+    if ctx.turn.compacted_this_turn {
+        snippets.push(MemorySnippet {
+            source: "compacted".to_string(),
+            content: COMPACTED_RESET_REMINDER.to_string(),
+            relevance_score: 1.0,
+        });
+    }
+
     let turn = ctx.turn.turn_number;
     let max_turns = ctx.snapshot.max_turns;
-    let tokens_used = ctx.state.last_token_usage.total_tokens;
+    let tokens_used = ctx.state.token_usage.total_tokens;
     let remaining = max_turns.saturating_sub(turn);
     if max_turns > 0 && remaining <= 5 {
-        let horizon = format!(
-            "- turn: {turn}/{max_turns} ({remaining} remaining)\n- tokens used so far: ~{tokens_used}\n- NEARING THE TURN LIMIT — stop investigating and converge now: apply your best fix, save the files, and finish this turn. A committed partial fix beats an unfinished exploration that gets cut off."
+        let mut horizon = format!("- turn: {turn}/{max_turns} ({remaining} remaining)");
+        if !ctx.state.last_token_usage_stale {
+            horizon.push_str(&format!("\n- tokens used so far: ~{tokens_used}"));
+        }
+        horizon.push_str(
+            "\n- NEARING THE TURN LIMIT — stop investigating and converge now: apply your best fix, save the files, and finish this turn. A committed partial fix beats an unfinished exploration that gets cut off.",
         );
         snippets.push(MemorySnippet {
             source: "horizon".to_string(),
@@ -1295,7 +1309,7 @@ fn live_context_snippets(
                 );
                 if pct >= 75 {
                     line.push_str(
-                        " — running full; converge and finish before the earliest context is compacted away.",
+                        " — running full; before you finish, write your pending work and breakpoints to files (open todos, next steps) so nothing is lost when the earliest context is compacted away, then converge.",
                     );
                 }
                 snippets.push(MemorySnippet {

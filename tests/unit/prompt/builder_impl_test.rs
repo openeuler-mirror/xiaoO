@@ -184,6 +184,47 @@ fn build_appends_volatile_context_as_trailing_reminder_message() {
 }
 
 #[test]
+fn build_renders_compaction_reset_notice_in_its_own_reminder_section() {
+    let builder = PromptBuilderImpl;
+    let input = build_input(
+        "You are a coding agent.",
+        vec![ChatMessage::user("hello")],
+        vec![
+            MemorySnippet {
+                source: "compacted".to_string(),
+                content: "context was compacted this turn: the earlier history is now a summary."
+                    .to_string(),
+                relevance_score: 1.0,
+            },
+            MemorySnippet {
+                source: "memory".to_string(),
+                content: "remember this".to_string(),
+                relevance_score: 0.9,
+            },
+        ],
+    );
+
+    let result = futures::executor::block_on(builder.build(input)).unwrap();
+    let reminder_text = result
+        .request
+        .messages
+        .last()
+        .unwrap()
+        .text_content()
+        .unwrap();
+
+    assert!(reminder_text.contains("## Context reset"));
+    assert!(reminder_text.contains("context was compacted this turn"));
+    assert!(
+        !reminder_text.contains("[compacted]"),
+        "the reset notice must not render as recalled memory"
+    );
+    assert!(reminder_text.contains("[memory] remember this"));
+    let reset_index = reminder_text.find("## Context reset").unwrap();
+    assert!(reset_index < reminder_text.find("## Memory").unwrap());
+}
+
+#[test]
 fn build_fails_fast_when_budget_is_zero() {
     let builder = PromptBuilderImpl;
     let mut input = build_input(

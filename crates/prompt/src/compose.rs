@@ -77,6 +77,9 @@ pub(crate) fn compose_system_sections(base_system: &str, context: &PromptContext
 /// hitting provider prefix caches.
 pub(crate) fn compose_turn_context_reminder(context: &PromptContext) -> Option<String> {
     let mut blocks = Vec::new();
+    if let Some(section) = compose_compaction_section(context) {
+        blocks.push(section);
+    }
     if let Some(section) = compose_progress_section(context) {
         blocks.push(section);
     }
@@ -97,6 +100,18 @@ pub(crate) fn compose_turn_context_reminder(context: &PromptContext) -> Option<S
             blocks.join("\n\n")
         ))
     }
+}
+
+fn compose_compaction_section(context: &PromptContext) -> Option<String> {
+    let snippet = context
+        .memory_snippets
+        .iter()
+        .find(|snippet| snippet.source == "compacted")?;
+    let content = snippet.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    Some(format!("## Context reset\n{}", content))
 }
 
 /// Remaining-horizon notice: turns and tokens consumed so far, with a wrap-up
@@ -254,12 +269,15 @@ fn compose_environment_section(context: &PromptContext) -> Option<String> {
 }
 
 /// Recalled memory: facts the agent loop pins into context, re-surfaced every
-/// turn. Excludes the `horizon`/`plan` snippets, which render in their own sections.
+/// turn. Excludes the `horizon`/`plan`/`compacted` snippets, which render in
+/// their own sections.
 fn compose_memory_section(context: &PromptContext) -> Option<String> {
     let lines: Vec<String> = context
         .memory_snippets
         .iter()
-        .filter(|snippet| snippet.source != "horizon" && snippet.source != "plan")
+        .filter(|snippet| {
+            snippet.source != "horizon" && snippet.source != "plan" && snippet.source != "compacted"
+        })
         .filter(|snippet| !snippet.content.trim().is_empty())
         .map(|snippet| {
             let label = snippet.source.trim().replace(':', "/");
