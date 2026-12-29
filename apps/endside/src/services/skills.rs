@@ -1,12 +1,13 @@
 use std::fmt::Write as _;
+use std::path::Path;
 
 use xiaoo_api::skills::{FileSkillRegistry, SkillRegistry};
 use xiaoo_shared::skills_support::SkillsConfig;
 
 use crate::config::Config;
 
-pub fn render_skills_overview(config: &Config) -> String {
-    render_skills_overview_with_config(&config.resolve_skills_config())
+pub fn render_skills_overview(config: &Config, workspace: &Path) -> String {
+    render_skills_overview_with_config(&config.resolve_skills_config(workspace))
 }
 
 pub fn render_skills_overview_with_config(skills_config: &SkillsConfig) -> String {

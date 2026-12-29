@@ -1,6 +1,6 @@
 use super::{
-    resolve_skills_config, SkillsSection, DEFAULT_MAX_LISTING_DESCRIPTION_CHARS,
-    PROJECT_SKILLS_DIR, SYSTEM_SKILLS_DIR,
+    resolve_configured_skill_dirs, resolve_skills_config, SkillsSection,
+    DEFAULT_MAX_LISTING_DESCRIPTION_CHARS, PROJECT_SKILLS_DIR, SYSTEM_SKILLS_DIR,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,53 @@ fn configured_dir_ending_with_dot_xiaoo_skills_is_not_dropped() {
     let config = resolve_skills_config(Some(&section), Path::new(WORKSPACE), Some(Path::new(HOME)));
 
     assert!(config.skills_dirs.contains(&PathBuf::from(custom_dir)));
+}
+
+#[test]
+fn configured_dirs_survive_project_user_identity_collision() {
+    let home = Path::new(HOME);
+    let custom_dir = "/opt/custom-skills";
+    let section = SkillsSection {
+        dirs: Some(vec![custom_dir.to_string()]),
+        ..SkillsSection::default()
+    };
+
+    let configured = resolve_configured_skill_dirs(Some(&section), home, Some(home));
+    let config = resolve_skills_config(Some(&section), home, Some(home));
+
+    assert_eq!(configured, vec![PathBuf::from(custom_dir)]);
+    assert_eq!(
+        config.skills_dirs,
+        vec![
+            home.join(PROJECT_SKILLS_DIR),
+            PathBuf::from(custom_dir),
+            PathBuf::from(SYSTEM_SKILLS_DIR),
+        ]
+    );
+}
+
+#[test]
+fn configured_dirs_survive_project_system_identity_collision() {
+    let workspace = Path::new("/usr/lib");
+    let custom_dir = "/opt/custom-skills";
+    let section = SkillsSection {
+        dirs: Some(vec![custom_dir.to_string()]),
+        ..SkillsSection::default()
+    };
+
+    let configured =
+        resolve_configured_skill_dirs(Some(&section), workspace, Some(Path::new(HOME)));
+    let config = resolve_skills_config(Some(&section), workspace, Some(Path::new(HOME)));
+
+    assert_eq!(configured, vec![PathBuf::from(custom_dir)]);
+    assert_eq!(
+        config.skills_dirs,
+        vec![
+            workspace.join(PROJECT_SKILLS_DIR),
+            PathBuf::from(custom_dir),
+            PathBuf::from(HOME).join(".xiaoo/skills"),
+        ]
+    );
 }
 
 #[test]

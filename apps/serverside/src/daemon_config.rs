@@ -11,19 +11,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xiaoo_api::chat::HookerRegistryConfig;
-use xiaoo_api::llm::{apply_global_settings, CompactOverrides, LlmModelEntry, RateLimitSection};
+use xiaoo_api::llm::{apply_global_settings, LlmModelEntry, RateLimitSection};
 use xiaoo_shared::backend::GatewayBackendConfig;
-use xiaoo_shared::builtin_agent_roles::{PLAN_AGENT_DESCRIPTION, PLAN_AGENT_ID, PLAN_AGENT_PROMPT};
+pub use xiaoo_shared::config::defaults::{
+    DEFAULT_MCP_IDLE_TIMEOUT_SECS as MCP_TIMEOUT_DEFAULT_SECS,
+    DEFAULT_MCP_REAPER_INTERVAL_SECS as MCP_REAPER_INTERVAL_DEFAULT_SECS,
+    DEFAULT_MCP_TIMEOUT_FLOOR_SECS as MCP_TIMEOUT_FLOOR_SECS,
+};
+use xiaoo_shared::config::{defaults, read_config_file};
+pub use xiaoo_shared::config_sections::{
+    install_builtin_agent_roles, AgentRoleConfig, AgentsConfig, CompactSection as CompactConfig,
+    CronSection as CronSectionRaw, ExtraServerConfig, LspConfig, SubagentRoleConfig,
+};
 use xiaoo_shared::cron::{CronExpression, CronJobConfig};
 pub use xiaoo_shared::gateway::llm_assembly::config::LlmProfileConfig;
 use xiaoo_shared::gateway::llm_assembly::config::{require_model, UserLlmConfig};
 use xiaoo_shared::gateway::MemoryAutomationConfig;
 use xiaoo_shared::lsp_support::LspServiceRegistry;
-use xiaoo_shared::mcp_support::{
-    load_json_servers, merge_server_configs, resolve_json_config_path, McpSection,
-};
-use xiaoo_shared::skills_support::SkillsConfig;
+use xiaoo_shared::mcp_support::{load_merged_mcp_servers, McpSection};
 pub use xiaoo_shared::skills_support::SkillsSection;
+use xiaoo_shared::skills_support::{resolve_skills_config, SkillsConfig};
 use xiaoo_shared::toml_errors::locate_toml_error;
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/default_system_prompt.txt");
@@ -258,52 +265,6 @@ impl DashboardConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct AgentsConfig {
-    #[serde(default)]
-    pub default_agent_id: Option<String>,
-    #[serde(default)]
-    pub list: Vec<AgentConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentConfig {
-    pub id: String,
-    #[serde(default)]
-    pub default: bool,
-    #[serde(default)]
-    pub workspace: Option<PathBuf>,
-    #[serde(default)]
-    pub profile_id: Option<String>,
-    #[serde(default)]
-    pub system_prompt: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct AgentRoleConfig {
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub description: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, bool>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SubagentRoleConfig {
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, bool>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PathsConfig {
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
@@ -375,90 +336,6 @@ pub struct TraceConfig {
     pub db_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CompactConfig {
-    #[serde(default)]
-    pub auto_compact_ratio: Option<f64>,
-    #[serde(default)]
-    pub blocking_ratio: Option<f64>,
-    #[serde(default)]
-    pub summary_max_tokens: Option<usize>,
-    #[serde(default)]
-    pub summary_preserve_tail: Option<usize>,
-    #[serde(default)]
-    pub summary_llm_max_tokens: Option<usize>,
-    #[serde(default)]
-    pub summary_llm_attempt_timeout_secs: Option<u64>,
-}
-
-/// Maps `[compact]` onto the shared override struct.
-impl From<&CompactConfig> for CompactOverrides {
-    fn from(config: &CompactConfig) -> Self {
-        Self {
-            auto_compact_ratio: config.auto_compact_ratio,
-            blocking_ratio: config.blocking_ratio,
-            summary_max_tokens: config.summary_max_tokens,
-            summary_preserve_tail: config.summary_preserve_tail,
-            summary_llm_max_tokens: config.summary_llm_max_tokens,
-            summary_llm_attempt_timeout_secs: config.summary_llm_attempt_timeout_secs,
-        }
-    }
-}
-
-/// Top-level `[lsp]` section.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct LspConfig {
-    /// Set to true to enable the LSP service and the `lsp` tool.
-    #[serde(default)]
-    pub enabled: bool,
-
-    /// Server IDs to disable (e.g. ["pyright"] to turn off the built-in pyright).
-    #[serde(default)]
-    pub disabled_servers: Vec<String>,
-
-    /// Extra language servers not covered by the built-in list.
-    #[serde(default)]
-    pub extra_servers: Vec<ExtraServerConfig>,
-}
-
-/// A user-defined language server entry under `[[lsp.extra_servers]]`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ExtraServerConfig {
-    pub id: String,
-    pub extensions: Vec<String>,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub root_markers: Vec<String>,
-    pub language_id: String,
-}
-
-impl xiaoo_shared::lsp_support::ExtraServerConfigView for ExtraServerConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn extensions(&self) -> &[String] {
-        &self.extensions
-    }
-
-    fn command(&self) -> &str {
-        &self.command
-    }
-
-    fn args(&self) -> &[String] {
-        &self.args
-    }
-
-    fn root_markers(&self) -> &[String] {
-        &self.root_markers
-    }
-
-    fn language_id(&self) -> &str {
-        &self.language_id
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedAgentConfig {
     pub id: String,
@@ -484,8 +361,8 @@ impl DaemonConfig {
     /// `/api/v1/health` (see `ConfigFileIdentity::from_loaded_content`).
     fn load_from_with_content(path: impl AsRef<Path>) -> Result<(Self, String)> {
         let config_path = path.as_ref().to_path_buf();
-        let content = fs::read_to_string(&config_path)
-            .with_context(|| format!("failed to read config {}", config_path.display()))?;
+        let content = read_config_file(&config_path)?
+            .ok_or_else(|| anyhow::anyhow!("config file not found: {}", config_path.display()))?;
         let mut app: AppConfig = toml::from_str(&content).map_err(|error| {
             anyhow::anyhow!(
                 "invalid TOML or config fields in {}{}",
@@ -528,36 +405,19 @@ impl DaemonConfig {
         home: Option<&Path>,
     ) -> Result<(Self, String)> {
         let (mut config, content) = Self::load_from_with_content(path)?;
-        let json_source = resolve_json_config_path(explicit_path, workspace, home);
-        let json_servers = load_json_servers(explicit_path, workspace, home)
-            .context("failed to load MCP JSON config")?;
-        let fallback_json_source = workspace.join(".mcp.json");
-        config.app.mcp.servers = merge_server_configs(
-            std::mem::take(&mut config.app.mcp.servers),
-            json_servers,
+        config.app.mcp.servers = load_merged_mcp_servers(
+            &std::mem::take(&mut config.app.mcp.servers),
+            explicit_path,
+            workspace,
+            home,
             &config.config_path,
-            json_source.as_deref().unwrap_or(&fallback_json_source),
         )
-        .context("failed to merge MCP server configs")?;
+        .context("failed to load MCP config")?;
         Ok((config, content))
     }
 
     pub fn resolve_agent(&self) -> Result<ResolvedAgentConfig> {
-        let default_agent_id = self
-            .app
-            .agents
-            .default_agent_id
-            .clone()
-            .or_else(|| {
-                self.app
-                    .agents
-                    .list
-                    .iter()
-                    .find(|agent| agent.default)
-                    .map(|agent| agent.id.clone())
-            })
-            .or_else(|| self.app.agents.list.first().map(|agent| agent.id.clone()))
-            .unwrap_or_else(|| "main".to_string());
+        let default_agent_id = self.app.agents.resolve_default_agent_id();
 
         self.resolve_agent_by_id(&default_agent_id)
     }
@@ -622,7 +482,10 @@ impl DaemonConfig {
     }
 
     pub fn interaction_timeout_secs(&self) -> u64 {
-        self.app.channels.interaction_timeout_secs.unwrap_or(600)
+        self.app
+            .channels
+            .interaction_timeout_secs
+            .unwrap_or(defaults::DEFAULT_INTERACTION_TIMEOUT_SECS)
     }
 
     pub fn server_operation_backend(&self) -> Option<GatewayBackendConfig> {
@@ -645,9 +508,9 @@ impl DaemonConfig {
         }
 
         let chatbot_token_env = normalize_optional_string(config.chatbot.bearer_token_env.clone())
-            .unwrap_or_else(|| "XIAOO_MCP_CHATBOT_TOKEN".to_string());
+            .unwrap_or_else(|| defaults::DEFAULT_MCP_CHATBOT_BEARER_TOKEN_ENV.to_string());
         let agent_token_env = normalize_optional_string(config.agent.bearer_token_env.clone())
-            .unwrap_or_else(|| "XIAOO_MCP_AGENT_TOKEN".to_string());
+            .unwrap_or_else(|| defaults::DEFAULT_MCP_AGENT_BEARER_TOKEN_ENV.to_string());
         let agent_role = normalize_optional_string(config.agent.agent_role.clone());
         if let Some(role_id) = agent_role.as_deref() {
             if !self.app.agent.contains_key(role_id) {
@@ -668,7 +531,7 @@ impl DaemonConfig {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("~/.xiaoo/mcp-chatbot-empty");
+            .unwrap_or(defaults::DEFAULT_MCP_CHATBOT_WORKSPACE);
         let workspace = PathBuf::from(shellexpand::tilde(workspace).into_owned());
         fs::create_dir_all(&workspace).with_context(|| {
             format!(
@@ -810,7 +673,7 @@ impl DaemonConfig {
                     .as_ref()
                     .and_then(|d| d.host.clone())
             })
-            .unwrap_or_else(|| "127.0.0.1".to_string())
+            .unwrap_or_else(|| defaults::DEFAULT_DASHBOARD_HOST.to_string())
     }
 
     /// Resolves the requested dashboard port. CLI `--dashboard-port` (passed
@@ -827,7 +690,7 @@ impl DaemonConfig {
         Some(
             cli_port
                 .or_else(|| dashboard.and_then(|d| d.port))
-                .unwrap_or(28_081),
+                .unwrap_or(defaults::DEFAULT_DASHBOARD_PORT),
         )
     }
 
@@ -859,7 +722,7 @@ impl DaemonConfig {
         let base_url = feishu
             .base_url
             .clone()
-            .unwrap_or_else(|| "https://open.feishu.cn".to_string());
+            .unwrap_or_else(|| defaults::DEFAULT_FEISHU_BASE_URL.to_string());
 
         Ok(Some(FeishuConfig {
             channel_instance_id: normalize_optional_string(feishu.channel_instance_id.clone()),
@@ -896,9 +759,13 @@ impl DaemonConfig {
             base_url: telegram
                 .base_url
                 .clone()
-                .unwrap_or_else(|| "https://api.telegram.org".to_string()),
-            polling_timeout_secs: telegram.polling_timeout_secs.unwrap_or(50),
-            polling_limit: telegram.polling_limit.unwrap_or(100),
+                .unwrap_or_else(|| defaults::DEFAULT_TELEGRAM_BASE_URL.to_string()),
+            polling_timeout_secs: telegram
+                .polling_timeout_secs
+                .unwrap_or(defaults::DEFAULT_TELEGRAM_POLLING_TIMEOUT_SECS),
+            polling_limit: telegram
+                .polling_limit
+                .unwrap_or(defaults::DEFAULT_TELEGRAM_POLLING_LIMIT),
         }))
     }
 
@@ -917,48 +784,12 @@ impl DaemonConfig {
         Ok(runtimes)
     }
 
-    pub fn resolve_skills_config(&self) -> SkillsConfig {
-        let mut skills_dirs = Vec::new();
-
-        // Priority 1: Project level (highest)
-        skills_dirs.push(PathBuf::from(".xiaoo/skills"));
-
-        // Priority 2: Config file user dirs (medium)
-        if let Some(skills) = self.app.skills.as_ref() {
-            if let Some(extra_dirs) = skills.dirs.as_ref() {
-                for dir in extra_dirs {
-                    skills_dirs.push(PathBuf::from(dir));
-                }
-            }
-        }
-
-        // Priority 3: User level
-        if let Some(home) = dirs::home_dir() {
-            skills_dirs.push(home.join(".xiaoo").join("skills"));
-        }
-
-        // Priority 4: System level (lowest) - for built-in skills like xiaoo-guardian
-        skills_dirs.push(PathBuf::from("/usr/lib/.xiaoo/skills"));
-
-        SkillsConfig {
-            skills_dirs,
-            allow_scripts: self
-                .app
-                .skills
-                .as_ref()
-                .and_then(|skills| skills.allow_scripts)
-                .unwrap_or(false),
-            disabled: self
-                .app
-                .skills
-                .as_ref()
-                .map(|skills| skills.disabled.iter().cloned().collect())
-                .unwrap_or_default(),
-            max_listing_description_chars: SkillsSection::resolve_listing_limit(
-                self.app.skills.as_ref(),
-            ),
-            ..SkillsConfig::default()
-        }
+    pub fn resolve_skills_config(&self, workspace: &Path) -> SkillsConfig {
+        resolve_skills_config(
+            self.app.skills.as_ref(),
+            workspace,
+            dirs::home_dir().as_deref(),
+        )
     }
 
     pub fn resolve_trace_config(&self) -> serde_json::Value {
@@ -1023,7 +854,7 @@ impl DaemonConfig {
             None => return Ok(Vec::new()),
         };
 
-        let jobs_dir = shellexpand::tilde(&global.jobs_dir).into_owned();
+        let jobs_dir = shellexpand::tilde(&global.resolve_jobs_dir()?).into_owned();
         let jobs_file = Path::new(&jobs_dir).join("jobs.toml");
 
         if !jobs_file.exists() {
@@ -1063,10 +894,6 @@ impl DaemonConfig {
     }
 }
 
-pub(crate) const MCP_TIMEOUT_DEFAULT_SECS: u64 = 600;
-pub(crate) const MCP_TIMEOUT_FLOOR_SECS: u64 = 300;
-pub(crate) const MCP_REAPER_INTERVAL_DEFAULT_SECS: u64 = 30;
-
 pub(crate) fn mcp_timeout_secs(raw: Option<u64>, field: &str) -> Result<u64> {
     match raw {
         None => Ok(MCP_TIMEOUT_DEFAULT_SECS),
@@ -1092,81 +919,18 @@ pub(crate) fn resolve_mcp_session_keepalive(
 }
 
 fn validate_agents(app: &AppConfig) -> Result<()> {
-    let mut ids = std::collections::HashSet::new();
+    app.agents.validate()?;
     for agent in &app.agents.list {
-        if agent.id.is_empty()
-            || !agent
-                .id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-        {
-            bail!(
-                "agent id '{}' must use letters, numbers, '_' or '-'",
-                agent.id
-            );
-        }
-        if !ids.insert(agent.id.as_str()) {
-            bail!("duplicate agent id '{}'", agent.id);
-        }
         if let Some(profile_id) = agent.profile_id.as_deref() {
             app.llm.profile(profile_id)?;
         }
     }
-    if let Some(default_id) = app.agents.default_agent_id.as_deref() {
-        if !app.agents.list.iter().any(|agent| agent.id == default_id) {
-            bail!("agents.default_agent_id '{}' does not exist", default_id);
-        }
-    }
-    if app.agents.list.iter().filter(|agent| agent.default).count() > 1 {
-        bail!("only one agents.list item may set default=true");
-    }
     Ok(())
 }
 
-fn install_builtin_agent_roles(agent_roles: &mut BTreeMap<String, AgentRoleConfig>) -> Result<()> {
-    if agent_roles.contains_key(PLAN_AGENT_ID) {
-        bail!("agent role `{PLAN_AGENT_ID}` is builtin and cannot be overridden in config");
-    }
-
-    agent_roles.insert(
-        PLAN_AGENT_ID.to_string(),
-        AgentRoleConfig {
-            description: PLAN_AGENT_DESCRIPTION.to_string(),
-            prompt: Some(PLAN_AGENT_PROMPT.to_string()),
-            max_turns: None,
-            tools: BTreeMap::from([
-                ("bash".to_string(), false),
-                ("file_edit".to_string(), false),
-                ("file_write".to_string(), false),
-                ("send_file".to_string(), false),
-                ("spawn_subagent".to_string(), false),
-            ]),
-        },
-    );
-
-    Ok(())
-}
-
+/// Unified path resolution (`--config` > `XIAOO_CONFIG` > platform default).
 pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-
-    if let Ok(path) = env::var("XIAOO_CONFIG") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-
-    if let Some(home) = home_dir() {
-        let xdg = home.join(".config/xiaoo/config.toml");
-        if xdg.exists() {
-            return Ok(xdg);
-        }
-    }
-
-    Ok(PathBuf::from("config.toml"))
+    Ok(xiaoo_shared::config::resolve_config_path(explicit.as_deref())?.path)
 }
 
 fn required_field(field_name: &str, value: Option<&str>) -> Result<String> {
@@ -1209,21 +973,6 @@ fn default_user_workspace_dir(agent_id: &str) -> PathBuf {
         .join(agent_id)
 }
 
-// ── Cron types ──────────────────────────────────────────────────
-
-/// Mirror of `config.toml`'s `[cron]` section.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CronSectionRaw {
-    #[serde(default = "default_cron_jobs_dir")]
-    pub jobs_dir: String,
-
-    #[serde(default = "default_max_concurrent")]
-    pub max_concurrent_jobs: usize,
-
-    #[serde(default = "default_cron_timeout")]
-    pub default_timeout_secs: u64,
-}
-
 /// Top-level structure of `jobs.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CronJobsFileRaw {
@@ -1261,27 +1010,12 @@ pub struct CronJobRaw {
 
 // ── Default helpers ─────────────────────────────────────────────
 
-fn default_cron_jobs_dir() -> String {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config/xiaoo/cron")
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn default_max_concurrent() -> usize {
-    3
-}
-
-fn default_cron_timeout() -> u64 {
-    3600
-}
-
 fn default_true() -> bool {
     true
 }
 
 fn default_retry_delay() -> u64 {
-    60
+    defaults::DEFAULT_CRON_RETRY_DELAY_SECS
 }
 
 #[cfg(test)]

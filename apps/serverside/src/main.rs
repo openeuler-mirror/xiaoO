@@ -52,6 +52,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use xiaoo_shared::backend::{BackendManager, ProcessGroupCleanupGuard};
+use xiaoo_shared::config::defaults;
 use xiaoo_shared::gateway::{
     AppBootstrap, InMemorySessionStore, McpMemoryAutomation, ReaperPolicy, SessionStore,
 };
@@ -896,7 +897,7 @@ async fn spawn_dashboard_server(
     };
     let host = config.dashboard_host(cli_host);
 
-    let max_attempts: u16 = 100;
+    let max_attempts: u16 = defaults::DEFAULT_DASHBOARD_PORT_CONFLICT_ATTEMPTS;
     let mut current_port = requested_port;
     let listener = loop {
         let Ok(addr) = format!("{host}:{current_port}").parse::<SocketAddr>() else {
@@ -1183,8 +1184,8 @@ impl Cli {
     {
         let mut config = None;
         let mut mcp_config = None;
-        let mut host = "127.0.0.1".to_string();
-        let mut port = 18080_u16;
+        let mut host = defaults::DEFAULT_DAEMON_HOST.to_string();
+        let mut port = defaults::DEFAULT_DAEMON_PORT;
         let mut dashboard_host: Option<String> = None;
         let mut dashboard_port: Option<u16> = None;
         let mut no_dashboard = false;
@@ -1480,10 +1481,16 @@ fn print_usage() {
          \x20     xiaoo-daemon config cron [--config <path>]\n\n\
          \x20     xiaoo-daemon config render-cron < draft.json\n\n\
          \x20     xiaoo-daemon protocol schema\n\n\
-         Defaults: --host 127.0.0.1 --port 18080\n\
-         \x20         --dashboard-host 127.0.0.1 --dashboard-port 28081\n\n\
-         Dashboard port auto-increments on conflict (28081, 28082, ...).\n\
-         --log-file enables file logging and MCP request/response access logging."
+         Defaults: --host {} --port {}\n\
+         \x20         --dashboard-host {} --dashboard-port {}\n\n\
+         Dashboard port auto-increments on conflict ({}, {}, ...).\n\
+         --log-file enables file logging and MCP request/response access logging.",
+        defaults::DEFAULT_DAEMON_HOST,
+        defaults::DEFAULT_DAEMON_PORT,
+        defaults::DEFAULT_DASHBOARD_HOST,
+        defaults::DEFAULT_DASHBOARD_PORT,
+        defaults::DEFAULT_DASHBOARD_PORT,
+        defaults::DEFAULT_DASHBOARD_PORT.wrapping_add(1),
     );
 }
 
@@ -1509,7 +1516,8 @@ fn ensure_external_bind_is_authenticated(
          reachable without authentication on {listen_addr}. Configure \
          [http].bearer_token or [http].bearer_token_env (or pass \
          --bearer-token-env <NAME>), or bind a loopback address such as \
-         --host 127.0.0.1."
+         --host {}.",
+        defaults::DEFAULT_DAEMON_HOST
     );
 }
 

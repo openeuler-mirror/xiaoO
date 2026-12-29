@@ -49,7 +49,6 @@ pub(crate) use support::debug_log;
 pub(crate) use support::error_log;
 pub(crate) use support::provider_defaults;
 
-const CONFIG_ENV_VAR: &str = "XIAOO_CONFIG";
 const CLI_SWITCH: &str = "--cli";
 
 #[tokio::main]
@@ -186,28 +185,11 @@ where
         }
     }
 
-    if let Some(path) = cli_path {
-        return Ok(ConfigArg {
-            path,
-            explicit: true,
-            mcp_config,
-        });
-    }
-
-    if let Some(path) = std::env::var_os(CONFIG_ENV_VAR)
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        return Ok(ConfigArg {
-            path,
-            explicit: true,
-            mcp_config,
-        });
-    }
-
+    let resolved = xiaoo_shared::config::resolve_config_path(cli_path.as_deref())?;
+    let explicit = resolved.is_explicit();
     Ok(ConfigArg {
-        path: default_config_path()?,
-        explicit: false,
+        path: resolved.path,
+        explicit,
         mcp_config,
     })
 }
@@ -231,30 +213,6 @@ fn print_usage(program: &std::ffi::OsStr) {
         "Usage: {} [--config <path>] [--mcp-config <path>]\n\nConfig lookup order: --config > XIAOO_CONFIG > platform default.\nMCP lookup order: --mcp-config > XIAOO_MCP_CONFIG > workspace .mcp.json > ~/.config/xiaoo/mcp.json.\nLaunch the TUI binary directly.",
         PathBuf::from(program).display()
     );
-}
-
-fn default_config_path() -> Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        dirs::home_dir()
-            .map(|home| home.join(".config").join("xiaoo").join("config.toml"))
-            .ok_or_else(|| anyhow::anyhow!("unable to resolve ~/.config/xiaoo/config.toml"))
-    }
-
-    #[cfg(windows)]
-    {
-        return std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .map(|dir| dir.join("xiaoo").join("config.toml"))
-            .ok_or_else(|| anyhow::anyhow!("unable to resolve %APPDATA%\\xiaoo\\config.toml"));
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        return dirs::config_dir()
-            .map(|dir| dir.join("xiaoo").join("config.toml"))
-            .ok_or_else(|| anyhow::anyhow!("unable to resolve platform config path"));
-    }
 }
 
 async fn run_tui(

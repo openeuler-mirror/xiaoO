@@ -110,7 +110,14 @@ fn ollama_accepts_file_turn_budget_but_rejects_an_explicit_ceiling() {
         "[llm]\nprovider = 'ollama'\nmodel = 'llama3'\nmax_tokens = 8192\n",
     )
     .unwrap();
-    let file = FileConfig::try_load_from_path(file.path(), false).unwrap();
+    let file = FileConfig::try_load_resolved(
+        &xiaoo_shared::config::ResolvedConfigPath {
+            path: file.path().to_path_buf(),
+            source: xiaoo_shared::config::ConfigPathSource::Default,
+        },
+        false,
+    )
+    .unwrap();
     let (llm, _) = resolve_model(file.llm.unwrap(), None, None, None, None).unwrap();
     let mut config = test_config();
     config.provider = llm.provider.unwrap();

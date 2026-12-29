@@ -21,6 +21,7 @@ use clap::Parser;
 use serde_json::Value;
 use xiaoo_api::events::LoopEventSink;
 use xiaoo_shared::backend::{reap_process_groups_within, ProcessGroupCleanupGuard};
+use xiaoo_shared::config::ResolvedConfigPath;
 use xiaoo_shared::gateway::{
     session_record::SubagentRoleRecord, AppBootstrap, AppTurnRequest, GatewayEntryContext,
     HostedSessionRuntimeConfig, HostedSessionRuntimeResolver, InMemorySessionStore,
@@ -35,7 +36,8 @@ use xiaoo_api::chat::ReasoningEffort;
 use xiaoo_api::chat::{HookerDefaultMode, HookerRegistryConfig};
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompts/cli_default_system_prompt.txt");
-
+/// Default max turns for one `xiaoo --cli run` invocation.
+const DEFAULT_MAX_TURNS: u32 = 10;
 #[derive(Parser)]
 #[command(name = "xiaoo --cli", about = "XiaoO AgentLoop CLI")]
 struct Args {
@@ -99,7 +101,7 @@ enum Command {
         system: String,
 
         /// Max turns per agent loop invocation
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = DEFAULT_MAX_TURNS)]
         max_turns: u32,
 
         /// Context window in tokens (overrides [llm].context_window)
@@ -149,11 +151,11 @@ enum Command {
     /// Start a local daemon server
     Serve {
         /// Port to listen on
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT)]
         port: u16,
 
         /// Hostname to bind
-        #[arg(long, default_value_t = String::from("127.0.0.1"))]
+        #[arg(long, default_value = xiaoo_shared::config::defaults::DEFAULT_DAEMON_HOST)]
         hostname: String,
     },
     /// Export a session transcript from a running daemon
@@ -161,7 +163,7 @@ enum Command {
         /// ID of the session to export
         session_id: String,
         /// Port of the running daemon
-        #[arg(long, default_value = "4096")]
+        #[arg(long, default_value_t = xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT)]
         port: u16,
         /// Optional client id for lease verification (when the daemon enforces session leases)
         #[arg(long)]
@@ -207,13 +209,23 @@ where
 
     let args = Args::parse_from(args);
     let debug = args.debug;
-    let config_path = FileConfig::resolve_path(args.config.as_deref());
-    let mcp_config_path = args.mcp_config;
 
     if args.version {
         crate::build_identity::print_version(false);
         std::process::exit(0);
     }
+
+    let config_path = match FileConfig::resolve_path(args.config.as_deref()) {
+        Ok(resolved) => Some(resolved),
+        Err(error) => {
+            // `resolve_config_path` only fails after `--config` and
+            // `XIAOO_CONFIG` were absent and no platform config directory can
+            // be resolved. Pure-argument CLI invocations must still work.
+            eprintln!("[config] {error}");
+            None
+        }
+    };
+    let mcp_config_path = args.mcp_config;
 
     match args.command {
         None => {
@@ -271,27 +283,26 @@ where
                     format,
                     session_title,
                     target,
-                    config_path.as_deref(),
+                    config_path.as_ref().map(|resolved| resolved.path.as_path()),
                 )
                 .await;
                 return;
             }
-            if let Some(path) = config_path.as_ref() {
-                if let Err(error) = xiaoo_shared::llm_secrets::init_llm_secrets(path) {
+            if let Some(resolved) = config_path.as_ref() {
+                if let Err(error) = xiaoo_shared::llm_secrets::init_llm_secrets(&resolved.path) {
                     eprintln!(
                         "Failed to initialize LLM secrets from {}: {}",
-                        path.display(),
+                        resolved.path.display(),
                         error
                     );
                     std::process::exit(1);
                 }
             }
-            let mut file_cfg = config_path
-                .as_ref()
-                .map(|path| FileConfig::try_load_from_path(path, debug))
-                .transpose()
-                .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json))
-                .unwrap_or_default();
+            let mut file_cfg = match config_path.as_ref() {
+                Some(resolved) => FileConfig::try_load_resolved(resolved, debug)
+                    .unwrap_or_else(|error| exit_run_error(error, format == OutputFormat::Json)),
+                None => FileConfig::default(),
+            };
             let (llm, api_key) = resolve_model(
                 file_cfg.llm.take().unwrap_or_default(),
                 provider,
@@ -304,14 +315,17 @@ where
                 xiaoo_api::llm::apply_global_settings(limit.settings.into());
             }
 
-            let skills_config = resolve_skills_config_from_file(&file_cfg);
             let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let default_toml_source = Path::new("config.toml");
+            let skills_config = resolve_skills_config_from_file(&file_cfg, &workspace);
+            let toml_source = config_path
+                .as_ref()
+                .map(|resolved| resolved.path.as_path())
+                .unwrap_or_else(|| Path::new("config.toml"));
             let mcp_servers = match file_cfg.resolve_mcp_servers(
                 mcp_config_path.as_deref(),
                 &workspace,
                 dirs::home_dir().as_deref(),
-                config_path.as_deref().unwrap_or(default_toml_source),
+                toml_source,
             ) {
                 Ok(servers) => servers,
                 Err(error) => {
@@ -363,12 +377,18 @@ where
                 format,
                 session_title,
                 target,
-                config_path.as_deref().unwrap_or(default_toml_source),
+                toml_source,
             )
             .await;
         }
         Some(Command::Serve { port, hostname }) => {
-            handle_serve_command(port, hostname).await;
+            handle_serve_command(
+                port,
+                hostname,
+                config_path.as_ref(),
+                mcp_config_path.as_deref(),
+            )
+            .await;
         }
         Some(Command::Export {
             session_id,
@@ -381,7 +401,7 @@ where
             handle_debug_command(command, config_path.as_ref(), debug);
         }
         Some(Command::Skill { command }) => {
-            handle_skill_command(command);
+            handle_skill_command(command, config_path.as_ref());
         }
     }
 }
@@ -828,17 +848,16 @@ fn generate_title_from_prompt(prompt: &str) -> Option<String> {
     }
 }
 
-async fn handle_serve_command(port: u16, hostname: String) {
+async fn handle_serve_command(
+    port: u16,
+    hostname: String,
+    config_path: Option<&ResolvedConfigPath>,
+    mcp_config_path: Option<&Path>,
+) {
     eprintln!("Starting xiaoo daemon server on {}:{}", hostname, port);
     eprintln!("Use 'xiaoo-daemon' binary directly for full daemon functionality");
-    let status =
-        xiaoo_shared::process_support::status(std::process::Command::new("xiaoo-daemon").args([
-            "--port",
-            &port.to_string(),
-            "--host",
-            &hostname,
-        ]))
-        .await;
+    let mut command = daemon_serve_command(port, &hostname, config_path, mcp_config_path);
+    let status = xiaoo_shared::process_support::status(&mut command).await;
 
     match status {
         Ok(s) if s.success() => std::process::exit(0),
@@ -854,14 +873,39 @@ async fn handle_serve_command(port: u16, hostname: String) {
     }
 }
 
-fn handle_debug_command(command: DebugCommands, config_path: Option<&PathBuf>, debug: bool) {
+fn daemon_serve_command(
+    port: u16,
+    hostname: &str,
+    config_path: Option<&ResolvedConfigPath>,
+    mcp_config_path: Option<&Path>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("xiaoo-daemon");
+    command
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--host")
+        .arg(hostname);
+    if let Some(config_path) = config_path {
+        command.arg("--config").arg(&config_path.path);
+    }
+    if let Some(mcp_config_path) = mcp_config_path {
+        command.arg("--mcp-config").arg(mcp_config_path);
+    }
+    command
+}
+
+fn handle_debug_command(
+    command: DebugCommands,
+    config_path: Option<&ResolvedConfigPath>,
+    debug: bool,
+) {
     match command {
         DebugCommands::Config => {
-            let file_cfg = config_path
-                .map(|path| FileConfig::try_load_from_path(path, debug))
-                .transpose()
-                .unwrap_or_else(|error| exit_run_error(error, false))
-                .unwrap_or_default();
+            let file_cfg = match config_path {
+                Some(config_path) => FileConfig::try_load_resolved(config_path, debug)
+                    .unwrap_or_else(|error| exit_run_error(error, false)),
+                None => FileConfig::default(),
+            };
 
             let mut config_json = serde_json::Map::new();
             config_json.insert(

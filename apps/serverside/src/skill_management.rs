@@ -1,6 +1,6 @@
 use crate::daemon_config::DaemonConfig;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use xiaoo_api::skills::{FileSkillRegistry, SkillRegistry};
 
 #[derive(Debug, Serialize)]
@@ -34,12 +34,7 @@ pub struct SkillSummary {
 }
 
 pub fn skill_catalog(config: &DaemonConfig, workspace: &Path) -> SkillCatalogReport {
-    let mut skills_config = config.resolve_skills_config();
-    skills_config.skills_dirs = skills_config
-        .skills_dirs
-        .into_iter()
-        .map(|path| resolve_directory(path, workspace))
-        .collect();
+    let skills_config = config.resolve_skills_config(workspace);
     let disabled = skills_config.disabled.clone();
     let mut discovery_config = skills_config.clone();
     discovery_config.disabled.clear();
@@ -78,14 +73,6 @@ pub fn skill_catalog(config: &DaemonConfig, workspace: &Path) -> SkillCatalogRep
             })
             .collect(),
         skills,
-    }
-}
-
-fn resolve_directory(path: PathBuf, workspace: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        workspace.join(path)
     }
 }
 

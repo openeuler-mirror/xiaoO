@@ -516,7 +516,7 @@ default = true                        # Optional, mark as default agent
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `agents.default_agent_id` | string | unset | Sender id the TUI reports for root-agent turns. When the key is absent (or left blank), the `default = true` entry is used, else the first `[[agents.list]]` entry, else `"main"` — the same fallback chain as the daemon (`resolve_default_agent_id`, `apps/endside/src/support/config.rs`, mirroring `DaemonConfig::resolve_agent`). Note the daemon rejects an explicit-but-blank `default_agent_id = ""` at startup, so the key-absent spelling is the only reachable "unset" in remote mode. |
+| `agents.default_agent_id` | string | unset | Sender id the TUI reports for root-agent turns. When the key is absent (or left blank), the `default = true` entry is used, else the first `[[agents.list]]` entry, else `"main"` — the same fallback chain as the daemon (`resolve_default_agent_id`, `apps/endside/src/support/config.rs`, mirroring `DaemonConfig::resolve_agent`). Both entry points treat an explicit blank value as unset through the shared agents resolver. |
 | `agents.list[].id` | string | — (required) | An agent identity entry. The whole list may be omitted: no validation happens and the default stays `"main"`. |
 | `agents.list[].default` | bool | `false` | Marks the entry as the default agent. At most one entry may set it (validated by both the TUI bootstrap and the daemon's startup). |
 | `agents.list[].workspace` / `.profile_id` / `.system_prompt` | string | — | Daemon-side fields. The TUI parses and preserves them (see note below) but does not consume them. |

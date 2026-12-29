@@ -1,6 +1,47 @@
 use super::{resolve_config_path, AppConfig, DaemonConfig};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
+use xiaoo_shared::skills_support::PROJECT_SKILLS_DIR;
+
+static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ConfigEnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    home: Option<OsString>,
+    config: Option<OsString>,
+}
+
+impl ConfigEnvGuard {
+    fn set(home: &Path) -> Self {
+        let lock = CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous_home = std::env::var_os("HOME");
+        let previous_config = std::env::var_os("XIAOO_CONFIG");
+        std::env::set_var("HOME", home);
+        std::env::remove_var("XIAOO_CONFIG");
+        Self {
+            _lock: lock,
+            home: previous_home,
+            config: previous_config,
+        }
+    }
+}
+
+impl Drop for ConfigEnvGuard {
+    fn drop(&mut self) {
+        match self.home.as_ref() {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        match self.config.as_ref() {
+            Some(config) => std::env::set_var("XIAOO_CONFIG", config),
+            None => std::env::remove_var("XIAOO_CONFIG"),
+        }
+    }
+}
 
 fn daemon_from_toml(content: &str) -> DaemonConfig {
     DaemonConfig {
@@ -95,6 +136,50 @@ id = "main"
     .expect("config");
     let error = DaemonConfig::load_from(&config_path).expect_err("invalid agents");
     assert!(error.to_string().contains("invalid agents config"));
+}
+
+#[test]
+fn blank_default_agent_id_is_treated_as_unset() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config_path = temp.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[llm]
+provider = "openrouter"
+model = "z-ai/glm-5"
+
+[agents]
+default_agent_id = ""
+
+[[agents.list]]
+id = "main"
+"#,
+    )
+    .expect("write config");
+
+    let config =
+        DaemonConfig::load_from(&config_path).expect("blank default_agent_id should be accepted");
+    assert_eq!(config.resolve_agent().expect("resolve agent").id, "main");
+}
+
+#[test]
+fn skills_resolution_uses_the_explicit_workspace() {
+    let config = daemon_from_toml(
+        r#"
+[llm]
+provider = "openrouter"
+model = "z-ai/glm-5"
+"#,
+    );
+    let workspace = TempDir::new().expect("tempdir").path().join("workspace");
+
+    let resolved = config.resolve_skills_config(&workspace);
+
+    assert_eq!(
+        resolved.skills_dirs.first(),
+        Some(&workspace.join(PROJECT_SKILLS_DIR))
+    );
 }
 
 #[test]
@@ -354,14 +439,8 @@ fn resolves_xdg_config_when_present() {
     let config_path = xdg_dir.join("config.toml");
     std::fs::write(&config_path, "").expect("write config");
 
-    let previous_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", temp.path());
+    let _env = ConfigEnvGuard::set(temp.path());
     let resolved = resolve_config_path(None).expect("resolve path");
-    if let Some(home) = previous_home {
-        std::env::set_var("HOME", home);
-    } else {
-        std::env::remove_var("HOME");
-    }
 
     assert_eq!(resolved, config_path);
 }

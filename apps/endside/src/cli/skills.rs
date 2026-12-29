@@ -1,9 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::config::FileConfig;
 use xiaoo_api::skills::SkillRegistry;
 use xiaoo_api::skills::{audit_skill_directory, FileSkillRegistry, SkillAuditOptions};
-use xiaoo_shared::skills_support::{SkillsConfig, SkillsSection};
+use xiaoo_shared::config::ResolvedConfigPath;
+use xiaoo_shared::skills_support::{
+    resolve_configured_skill_dirs, resolve_skills_config, SkillsConfig, PROJECT_SKILLS_DIR,
+    SYSTEM_SKILLS_DIR,
+};
 
 #[derive(clap::Subcommand)]
 pub(super) enum SkillCommands {
@@ -19,81 +23,81 @@ pub(super) enum SkillCommands {
     Remove { name: String },
 }
 
-pub(super) fn resolve_skills_config_from_file(file_cfg: &FileConfig) -> SkillsConfig {
-    let mut skills_dirs = Vec::new();
+pub(super) fn resolve_skills_config_from_file(
+    file_cfg: &FileConfig,
+    workspace: &Path,
+) -> SkillsConfig {
+    resolve_skills_config(
+        file_cfg.skills.as_ref(),
+        workspace,
+        dirs::home_dir().as_deref(),
+    )
+}
 
-    // Priority 1: Project level (highest)
-    skills_dirs.push(PathBuf::from(".xiaoo/skills"));
-
-    // Priority 2: Config file user dirs (medium)
-    if let Some(skills_section) = file_cfg.skills.as_ref() {
-        if let Some(extra_dirs) = skills_section.dirs.as_ref() {
-            for dir in extra_dirs {
-                let path = PathBuf::from(dir);
-                // Avoid duplicates with default dirs
-                let dir_str = path.to_string_lossy();
-                if dir_str != ".xiaoo/skills"
-                    && !dir_str.ends_with("/.xiaoo/skills")
-                    && !dir_str.ends_with("\\.xiaoo\\skills")
-                    && dir_str != "/usr/lib/.xiaoo/skills"
-                {
-                    skills_dirs.push(path);
-                }
-            }
-        }
-    }
-
-    // Priority 3: User level
-    if let Some(home) = dirs::home_dir() {
-        skills_dirs.push(home.join(".xiaoo").join("skills"));
-    }
-
-    // Priority 4: System level (lowest) - for built-in skills like xiaoo-guardian
-    skills_dirs.push(PathBuf::from("/usr/lib/.xiaoo/skills"));
-
-    SkillsConfig {
-        skills_dirs,
-        allow_scripts: file_cfg
-            .skills
-            .as_ref()
-            .and_then(|s| s.allow_scripts)
-            .unwrap_or(false),
-        disabled: file_cfg
-            .skills
-            .as_ref()
-            .map(|skills| skills.disabled.iter().cloned().collect())
-            .unwrap_or_default(),
-        max_listing_description_chars: SkillsSection::resolve_listing_limit(
-            file_cfg.skills.as_ref(),
-        ),
-        ..SkillsConfig::default()
+fn try_load_skill_config(config_path: Option<&ResolvedConfigPath>) -> Result<FileConfig, String> {
+    match config_path {
+        Some(resolved) => FileConfig::try_load_resolved(resolved, false),
+        None => Ok(FileConfig::default()),
     }
 }
 
-fn default_skills_config() -> SkillsConfig {
-    // `skill list` / `skill show` 等管理与运行时入口（entry.rs）读同一份
-    // config.toml、同一套解析（含 max-listing-description-chars）——目录
-    // 装配不允许静默回退默认值。展示文本走 spec 访问器取全文，不受清单
-    // 截断影响
-    resolve_skills_config_from_file(&FileConfig::load(None, false))
+fn load_skill_config(config_path: Option<&ResolvedConfigPath>) -> FileConfig {
+    try_load_skill_config(config_path).unwrap_or_else(|error| {
+        eprintln!("[config] {error}");
+        std::process::exit(1);
+    })
 }
 
-fn project_skills_dir() -> PathBuf {
-    PathBuf::from(".xiaoo/skills")
+struct SkillCommandContext {
+    workspace: PathBuf,
+    skills_config: SkillsConfig,
+    configured_dirs: Vec<PathBuf>,
+}
+
+fn build_skill_context(
+    file_cfg: &FileConfig,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> SkillCommandContext {
+    let section = file_cfg.skills.as_ref();
+    SkillCommandContext {
+        workspace: workspace.to_path_buf(),
+        skills_config: resolve_skills_config(section, workspace, home),
+        configured_dirs: resolve_configured_skill_dirs(section, workspace, home),
+    }
+}
+
+fn load_skill_context(config_path: Option<&ResolvedConfigPath>) -> SkillCommandContext {
+    let file_cfg = load_skill_config(config_path);
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = dirs::home_dir();
+    build_skill_context(&file_cfg, &workspace, home.as_deref())
+}
+
+fn resolved_project_dir(skills_config: &SkillsConfig, workspace: &Path) -> PathBuf {
+    skills_config
+        .skills_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| workspace.join(PROJECT_SKILLS_DIR))
 }
 
 fn user_skills_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".xiaoo").join("skills"))
+    xiaoo_shared::skills_support::user_skills_dir()
 }
 
 fn system_skills_dir() -> PathBuf {
-    PathBuf::from("/usr/lib/.xiaoo/skills")
+    PathBuf::from(SYSTEM_SKILLS_DIR)
 }
 
-pub(super) fn handle_skill_command(command: SkillCommands) {
+pub(super) fn handle_skill_command(
+    command: SkillCommands,
+    config_path: Option<&ResolvedConfigPath>,
+) {
     match command {
         SkillCommands::List => {
-            let skills_config = default_skills_config();
+            let context = load_skill_context(config_path);
+            let skills_config = context.skills_config;
             let registry = FileSkillRegistry::new(&skills_config);
             let skills = registry.list_skills();
             if skills.is_empty() {
@@ -118,7 +122,9 @@ pub(super) fn handle_skill_command(command: SkillCommands) {
             println!("\n{} skill(s) found.", skills.len());
         }
         SkillCommands::Show { name } => {
-            let registry = FileSkillRegistry::new(&default_skills_config());
+            let context = load_skill_context(config_path);
+            let skills_config = context.skills_config;
+            let registry = FileSkillRegistry::new(&skills_config);
             match registry.get_skill(&name) {
                 Some(spec) => {
                     println!("Skill: {}", spec.skill_id());
@@ -162,6 +168,12 @@ pub(super) fn handle_skill_command(command: SkillCommands) {
             }
         }
         SkillCommands::Install { source } => {
+            // Skill management and the runtime must resolve the same config
+            // path: explicit `--config`/`XIAOO_CONFIG` missing files are
+            // errors here too.
+            let context = load_skill_context(config_path);
+            let workspace = context.workspace;
+            let skills_config = context.skills_config;
             let is_git = source.ends_with(".git")
                 || source.starts_with("https://")
                 || source.starts_with("http://")
@@ -186,23 +198,17 @@ pub(super) fn handle_skill_command(command: SkillCommands) {
                 std::process::exit(1);
             }
 
-            let project_dest = project_skills_dir().join(&skill_name);
-            let user_dest = user_skills_dir().as_ref().map(|d| d.join(&skill_name));
-            let system_dest = system_skills_dir().join(&skill_name);
-
-            let config_dests = {
-                let file_cfg = FileConfig::load(None, false);
-                file_cfg
-                    .skills
-                    .as_ref()
-                    .and_then(|s| s.dirs.as_ref())
-                    .map(|dirs| {
-                        dirs.iter()
-                            .map(|d| PathBuf::from(d).join(&skill_name))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
+            let project_dir = resolved_project_dir(&skills_config, &workspace);
+            let project_dest = project_dir.join(&skill_name);
+            let user_root = user_skills_dir();
+            let user_dest = user_root.as_ref().map(|d| d.join(&skill_name));
+            let system_root = system_skills_dir();
+            let system_dest = system_root.join(&skill_name);
+            let config_dests = context
+                .configured_dirs
+                .into_iter()
+                .map(|dir| dir.join(&skill_name))
+                .collect::<Vec<_>>();
 
             if project_dest.exists() {
                 eprintln!(
@@ -294,7 +300,7 @@ pub(super) fn handle_skill_command(command: SkillCommands) {
             // Install to user directory by default
             // Users can manually copy to project level or config directories to override
             // System level (/usr/lib/.xiaoo/skills) is reserved for built-in skills only
-            let dest = user_dest.unwrap_or_else(|| project_skills_dir().join(&skill_name));
+            let dest = user_dest.unwrap_or_else(|| project_dir.join(&skill_name));
 
             // Audit is currently disabled by default; use `xiaoo skill audit <path>` for manual checks.
 
@@ -311,29 +317,25 @@ pub(super) fn handle_skill_command(command: SkillCommands) {
             println!("Installed skill '{}' to {}", skill_name, dest.display());
         }
         SkillCommands::Remove { name } => {
+            let context = load_skill_context(config_path);
+            let workspace = context.workspace;
+            let skills_config = context.skills_config;
             if name.contains("..") || name.contains('/') || name.contains('\\') {
                 eprintln!("Invalid skill name: {}", name);
                 std::process::exit(1);
             }
 
-            let project_dir = project_skills_dir().join(&name);
-            let user_dir = user_skills_dir().as_ref().map(|d| d.join(&name));
-            let system_dir = system_skills_dir().join(&name);
-
-            // Get config file directories
-            let config_dirs = {
-                let file_cfg = FileConfig::load(None, false);
-                file_cfg
-                    .skills
-                    .as_ref()
-                    .and_then(|s| s.dirs.as_ref())
-                    .map(|dirs| {
-                        dirs.iter()
-                            .map(|d| PathBuf::from(d).join(&name))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
+            let project_root = resolved_project_dir(&skills_config, &workspace);
+            let project_dir = project_root.join(&name);
+            let user_root = user_skills_dir();
+            let user_dir = user_root.as_ref().map(|d| d.join(&name));
+            let system_root = system_skills_dir();
+            let system_dir = system_root.join(&name);
+            let config_dirs = context
+                .configured_dirs
+                .into_iter()
+                .map(|dir| dir.join(&name))
+                .collect::<Vec<_>>();
 
             // Priority: remove from highest priority level first
             // 1. Project level (highest)

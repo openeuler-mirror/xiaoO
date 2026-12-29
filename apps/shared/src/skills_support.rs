@@ -77,6 +77,45 @@ pub fn resolve_skills_config(
     workspace: &Path,
     home: Option<&Path>,
 ) -> SkillsConfig {
+    let directories = resolve_skill_directories(section, workspace, home);
+
+    SkillsConfig {
+        skills_dirs: directories.all,
+        allow_scripts: section
+            .and_then(|skills| skills.allow_scripts)
+            .unwrap_or(false),
+        disabled: section
+            .map(|skills| skills.disabled.iter().cloned().collect())
+            .unwrap_or_default(),
+        max_listing_description_chars: SkillsSection::resolve_listing_limit(section),
+        ..SkillsConfig::default()
+    }
+}
+
+/// Returns the `[skills].dirs` entries that survive default-directory
+/// filtering and identity deduplication, in runtime scan order.
+///
+/// Unlike deriving these from [`SkillsConfig::skills_dirs`], this keeps the
+/// configured entries when the project/user/system defaults collapse onto the
+/// same physical directory.
+pub fn resolve_configured_skill_dirs(
+    section: Option<&SkillsSection>,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    resolve_skill_directories(section, workspace, home).configured
+}
+
+struct ResolvedSkillDirectories {
+    configured: Vec<PathBuf>,
+    all: Vec<PathBuf>,
+}
+
+fn resolve_skill_directories(
+    section: Option<&SkillsSection>,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> ResolvedSkillDirectories {
     let project_dir = normalize_path(&workspace.join(PROJECT_SKILLS_DIR));
     let user_dir = home.map(|home| normalize_path(&user_skills_dir_for(home)));
     let system_dir = normalize_path(Path::new(SYSTEM_SKILLS_DIR));
@@ -85,6 +124,7 @@ pub fn resolve_skills_config(
     let system_identity = path_identity(&system_dir);
     let mut seen = HashSet::from([project_identity.clone()]);
     let mut skills_dirs = vec![project_dir];
+    let mut configured_dirs = Vec::new();
 
     if let Some(extra_dirs) = section.and_then(|skills| skills.dirs.as_ref()) {
         for dir in extra_dirs {
@@ -101,13 +141,14 @@ pub fn resolve_skills_config(
                 continue;
             }
             if seen.insert(identity) {
+                configured_dirs.push(path.clone());
                 skills_dirs.push(path);
             }
         }
     }
-    if let (Some(user_dir), Some(user_identity)) = (user_dir, user_identity) {
-        if seen.insert(user_identity) {
-            skills_dirs.push(user_dir);
+    if let (Some(user_dir), Some(user_identity)) = (user_dir.as_ref(), user_identity.as_ref()) {
+        if seen.insert(user_identity.clone()) {
+            skills_dirs.push(user_dir.clone());
         }
     }
     // Priority 4: System level (lowest) - for built-in skills like xiaoo-guardian
@@ -115,16 +156,9 @@ pub fn resolve_skills_config(
         skills_dirs.push(system_dir);
     }
 
-    SkillsConfig {
-        skills_dirs,
-        allow_scripts: section
-            .and_then(|skills| skills.allow_scripts)
-            .unwrap_or(false),
-        disabled: section
-            .map(|skills| skills.disabled.iter().cloned().collect())
-            .unwrap_or_default(),
-        max_listing_description_chars: SkillsSection::resolve_listing_limit(section),
-        ..SkillsConfig::default()
+    ResolvedSkillDirectories {
+        configured: configured_dirs,
+        all: skills_dirs,
     }
 }
 

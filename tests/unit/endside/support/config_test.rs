@@ -2,6 +2,9 @@ use super::{require_tui_bootstrap_config, resolve_context_window, Config, LlmCon
 use anyhow::{Context, Result};
 use std::path::Path;
 use tempfile::tempdir;
+use xiaoo_shared::builtin_agent_roles::PLAN_AGENT_ID;
+use xiaoo_shared::config_sections::AgentConfig;
+use xiaoo_shared::skills_support::PROJECT_SKILLS_DIR;
 
 impl LlmConfig {
     /// Flat keys next to the array would self-conflict on reload; legacy
@@ -30,10 +33,10 @@ impl Config {
         Self::ensure_config_parent_dir(path)?;
         let _lock = Self::acquire_lock_or_warn(path);
         let mut persisted = self.clone();
-        persisted.agent.remove(super::PLAN_AGENT_ID);
+        persisted.agent.remove(PLAN_AGENT_ID);
         persisted.llm.clear_flat_connection_fields();
         let content = toml::to_string_pretty(&persisted).context("failed to serialize config")?;
-        super::write_config_atomically(path, &content)?;
+        xiaoo_shared::config::write_config_atomically(path, &content)?;
         // Written bytes let the caller refresh the identity snapshot.
         Ok(content)
     }
@@ -45,6 +48,19 @@ fn valid_config() -> Config {
     config.llm.model = "gpt-4o".to_string();
     config.llm.max_tokens = Some(128000);
     config
+}
+
+#[test]
+fn resolve_skills_config_uses_the_explicit_workspace() {
+    let workspace = tempdir().unwrap().path().join("workspace");
+    let config = Config::default();
+
+    let resolved = config.resolve_skills_config(&workspace);
+
+    assert_eq!(
+        resolved.skills_dirs.first(),
+        Some(&workspace.join(PROJECT_SKILLS_DIR))
+    );
 }
 
 #[test]
@@ -165,9 +181,9 @@ allowed_agent_roles = ["main", "researcher"]
 fn tui_bootstrap_requires_default_agent_id_in_agents_list() {
     let mut config = valid_config();
     config.agents.default_agent_id = Some("missing".to_string());
-    config.agents.list.push(super::AgentConfig {
+    config.agents.list.push(AgentConfig {
         id: "main".to_string(),
-        ..super::AgentConfig::default()
+        ..AgentConfig::default()
     });
 
     let error = require_tui_bootstrap_config(Some(config), Path::new("/tmp/config.toml"))
@@ -191,14 +207,14 @@ fn resolves_default_agent_from_default_true_entry() {
     let mut config = valid_config();
     config.agents.default_agent_id = None;
     config.agents.list = vec![
-        super::AgentConfig {
+        AgentConfig {
             id: "main".to_string(),
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
-        super::AgentConfig {
+        AgentConfig {
             id: "Review".to_string(),
             default: true,
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
     ];
 
@@ -213,36 +229,36 @@ fn explicit_default_agent_id_wins_over_default_true_entry() {
     let mut config = valid_config();
     config.agents.default_agent_id = Some("main".to_string());
     config.agents.list = vec![
-        super::AgentConfig {
+        AgentConfig {
             id: "main".to_string(),
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
-        super::AgentConfig {
+        AgentConfig {
             id: "review".to_string(),
             default: true,
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
     ];
 
     assert_eq!(config.resolve_default_agent_id(), "main");
 }
 
-/// A blank `default_agent_id = ""` is treated as unset (walk the chain):
-/// this is the TUI's historical local-mode behavior, and the daemon
-/// rejects that spelling at startup so it cannot fork remote mode.
+/// A blank `default_agent_id = ""` is treated as unset by both the TUI and
+/// the daemon through the shared agents resolver, so the written spelling
+/// cannot select a different root agent between the two entry points.
 #[test]
 fn blank_default_agent_id_treated_as_unset() {
     let mut config = valid_config();
     config.agents.default_agent_id = Some(String::new());
     config.agents.list = vec![
-        super::AgentConfig {
+        AgentConfig {
             id: "main".to_string(),
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
-        super::AgentConfig {
+        AgentConfig {
             id: "review".to_string(),
             default: true,
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
     ];
 
@@ -254,13 +270,13 @@ fn first_entry_fallback_when_no_default_true() {
     let mut config = valid_config();
     config.agents.default_agent_id = None;
     config.agents.list = vec![
-        super::AgentConfig {
+        AgentConfig {
             id: "main".to_string(),
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
-        super::AgentConfig {
+        AgentConfig {
             id: "review".to_string(),
-            ..super::AgentConfig::default()
+            ..AgentConfig::default()
         },
     ];
 
@@ -273,10 +289,8 @@ fn first_entry_fallback_when_no_default_true() {
 /// `system_prompt`) or materialize the `default_agent_id` key, or the
 /// daemon's startup validation / root-agent resolution break on reload.
 ///
-/// The input uses the daemon's standard "unset" spelling: the
-/// `default_agent_id` key is ABSENT (a blank `default_agent_id = ""` is
-/// rejected by the daemon's `validate_agents` at startup, so it is not a
-/// reachable shared-config spelling).
+/// The input uses the shared "unset" spelling: the `default_agent_id` key is
+/// ABSENT (a blank value is also treated as unset by both entry points).
 #[test]
 fn save_preserves_daemon_owned_agents_list_fields() {
     let temp = tempdir().expect("tempdir");
