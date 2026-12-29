@@ -545,6 +545,75 @@ async fn summary_format_is_kept_with_and_without_json_mode() {
     }
 }
 
+/// Budget statements never survive into history, unless they are all we have.
+#[tokio::test]
+async fn context_budget_statements_never_freeze_into_history() {
+    for (response, all_budget_lines) in [
+        (
+            r#"{"previous_context":[],"new_context":["the context window is 86% used, so the token budget is nearly gone","Keep concrete decisions."]}"#,
+            false,
+        ),
+        (
+            r#"{"previous_context":[],"new_context":["the context window is 86% used","only 2 remaining turns"]}"#,
+            true,
+        ),
+    ] {
+        let provider = SummaryProvider::scripted(
+            true,
+            vec![(agent_types::StopReason::EndTurn, response.into())],
+        );
+        let view = Run::new(provider.clone(), history(10, 7000), 20_000)
+            .compress()
+            .await
+            .unwrap();
+        let summary = view.summary.expect("a summary");
+        assert_eq!(summary.contains("86% used"), all_budget_lines, "{summary}");
+        assert_eq!(
+            summary.contains("Keep concrete decisions."),
+            !all_budget_lines,
+            "{summary}"
+        );
+        assert!(summary.contains("- Framework note:"), "{summary}");
+
+        let requests = provider.requests.lock().unwrap();
+        let ContentBlock::Text { text } = &requests[0].messages[0].blocks[0] else {
+            panic!("the summary request must open with a system message")
+        };
+        assert!(
+            text.contains("Never state, infer or preserve context usage"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_framework_note_is_not_fed_back_as_previous_context() {
+    let meta = CompressionMeta {
+        last_compact_turn: Some(1),
+        compact_summary: Some(
+            "Conversation summary:\n- Framework note: synthetic note.\n- Scope: 1 compacted message(s).\n- Newly compacted context:\n  - keep the pending migration"
+                .to_string(),
+        ),
+    };
+    let provider = SummaryProvider::scripted(
+        true,
+        vec![(agent_types::StopReason::EndTurn, valid_summary())],
+    );
+    let view = Run::new(provider.clone(), history(10, 7000), 20_000)
+        .meta(meta)
+        .compress()
+        .await
+        .unwrap();
+    let summary = view.summary.expect("a summary");
+    assert_eq!(summary.matches("- Framework note:").count(), 1, "{summary}");
+
+    let requests = provider.requests.lock().unwrap();
+    let ContentBlock::Text { text } = &requests[0].messages[1].blocks[0] else {
+        panic!("the summary request must carry a user message")
+    };
+    assert!(!text.contains("Framework note"), "{text}");
+}
+
 #[tokio::test]
 async fn invalid_history_budget_surfaces_through_the_compression_pipeline() {
     let pipeline = build_context_manager(None, wrapper()).unwrap();

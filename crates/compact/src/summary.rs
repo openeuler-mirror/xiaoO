@@ -19,6 +19,44 @@ const MIN_SUGGESTED_ATTEMPT_TIMEOUT_SECS: u64 = 300;
 /// re-enter `previous_lines`.
 const DEGRADED_PLACEHOLDER_PREFIX: &str = "No model summary was generated";
 
+const FRAMEWORK_NOTE_PREFIX: &str = "- Framework note:";
+
+const FRAMEWORK_NOTE_BODY: &str = "auto-compaction output, not model-authored; budget statements here are void — see the latest <system-reminder>.";
+
+const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history into structured recall JSON. Use only the supplied source lines. Retain the current role, its responsibilities, and the status of required deliverables. Preserve concrete decisions, current state, failures, corrections, file references, and tool outcomes that still matter. Keep every string concise. Do not add markdown bullets or headings inside field values. Never state, infer or preserve context usage, token budget, window occupancy or remaining turns; the framework re-injects those every turn, so drop such statements from the source lines instead of carrying them over. Return ONLY a valid JSON object, no markdown fences.";
+
+/// Self-subjecting budget phrases: a hit alone marks the line volatile.
+const VOLATILE_BUDGET_NEEDLES: &[&str] = &[
+    "token budget",
+    "tokens used",
+    "tokens remaining",
+    "context usage",
+    "context occupancy",
+    "remaining turn",
+    "token 预算",
+    "剩余回合",
+    "回合上限",
+];
+
+/// Subject + qualifier must both appear, so "disk is 92% used" stays a fact.
+const VOLATILE_BUDGET_PAIRS: &[(&[&str], &[&str])] = &[
+    (
+        &["context window"],
+        &["used", "usage", "occupanc", "full", "remaining", "%"],
+    ),
+    (&["上下文"], &["已用", "占用", "使用率", "剩余"]),
+    (&["预算"], &["已用", "剩余", "上限", "不足"]),
+    (
+        &["context", "token", "window", "上下文", "预算"],
+        &["% used", "percent used"],
+    ),
+];
+
+const VOLATILE_BUDGET_WORD_PAIRS: &[(&[&str], &[&str])] = &[(
+    &["turn", "turns", "回合"],
+    &["remaining", "limit", "剩余", "上限"],
+)];
+
 fn map_summary_llm_error(error: LlmError, timeout_secs: u64) -> CompactError {
     match error {
         LlmError::RetryExhausted {
@@ -106,6 +144,7 @@ enum SummaryLineKind {
     PreviousDetail,
     NewDetail,
     OmissionNotice,
+    FrameworkNote,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,8 +271,8 @@ pub async fn summarize_messages_with_previous<'a>(
     };
     let merged_lines = build_summary_lines(
         covered_message_count,
-        &normalize_model_lines(compact_summary.previous_context),
-        &normalize_model_lines(compact_summary.new_context),
+        &normalize_model_lines(compact_summary.previous_context, false),
+        &normalize_model_lines(compact_summary.new_context, true),
     );
     let (compressed_lines, omitted_line_count) =
         cap_summary_lines(merged_lines, estimator, budget.max_summary_tokens);
@@ -430,9 +469,7 @@ fn build_summary_request(
     };
     let schema_hint = serde_json::to_string(&compact_summary_response_schema()).unwrap_or_default();
     let mut request = LlmRequest::new(vec![
-        ChatMessage::system(
-            "You compress conversation history into structured recall JSON. Use only the supplied source lines. Retain the current role, its responsibilities, and the status of required deliverables. Preserve concrete decisions, current state, failures, corrections, file references, and tool outcomes that still matter. Keep every string concise. Do not add markdown bullets or headings inside field values. Return ONLY a valid JSON object, no markdown fences.",
-        ),
+        ChatMessage::system(SUMMARY_SYSTEM_PROMPT),
         ChatMessage::user(format!(
             "Fit the complete JSON object within {target} tokens, including syntax. Use compact JSON without indentation. {priority}\nSchema:\n{schema_hint}\n\nSource:\n{source_json}"
         )),
@@ -503,6 +540,7 @@ fn extract_previous_summary_lines(previous_summary: Option<&str>) -> (Vec<String
             let normalized = normalize_line(line);
             if normalized.is_empty()
                 || normalized == "Conversation summary:"
+                || normalized.starts_with(FRAMEWORK_NOTE_PREFIX)
                 || normalized.starts_with("- Scope:")
                 || normalized == "- Previously compacted context:"
                 || normalized == "- Newly compacted context:"
@@ -516,7 +554,14 @@ fn extract_previous_summary_lines(previous_summary: Option<&str>) -> (Vec<String
         })
         .collect::<Vec<_>>();
 
-    normalize_and_dedupe_lines(raw_lines)
+    let (normalized, removed_duplicate_lines) = normalize_and_dedupe_lines(raw_lines);
+    (
+        normalized
+            .into_iter()
+            .filter(|line| !is_volatile_budget_line(line))
+            .collect(),
+        removed_duplicate_lines,
+    )
 }
 
 fn build_summary_lines(
@@ -528,6 +573,10 @@ fn build_summary_lines(
         SummaryLine {
             text: "Conversation summary:".to_string(),
             kind: SummaryLineKind::Header,
+        },
+        SummaryLine {
+            text: format!("{FRAMEWORK_NOTE_PREFIX} {FRAMEWORK_NOTE_BODY}"),
+            kind: SummaryLineKind::FrameworkNote,
         },
         SummaryLine {
             text: format!("- Scope: {covered_message_count} compacted message(s)."),
@@ -580,8 +629,8 @@ fn normalize_and_dedupe_lines(lines: Vec<String>) -> (Vec<String>, usize) {
     (normalized, removed_duplicate_lines)
 }
 
-fn normalize_model_lines(lines: Vec<String>) -> Vec<String> {
-    normalize_and_dedupe_lines(
+fn normalize_model_lines(lines: Vec<String>, keep_when_all_volatile: bool) -> Vec<String> {
+    let normalized = normalize_and_dedupe_lines(
         lines
             .into_iter()
             .map(|line| {
@@ -593,7 +642,69 @@ fn normalize_model_lines(lines: Vec<String>) -> Vec<String> {
             })
             .collect(),
     )
-    .0
+    .0;
+    let kept = normalized
+        .iter()
+        .filter(|line| !is_volatile_budget_line(line))
+        .cloned()
+        .collect::<Vec<_>>();
+    if kept.len() == normalized.len() {
+        return normalized;
+    }
+    if kept.is_empty() && keep_when_all_volatile {
+        tracing::warn!(
+            budget_like = normalized.len(),
+            "every model summary line reads as a context-budget statement; keeping them"
+        );
+        return normalized;
+    }
+    tracing::debug!(
+        dropped = normalized.len() - kept.len(),
+        "dropped context-budget statements from the model summary"
+    );
+    kept
+}
+
+fn is_volatile_budget_line(line: &str) -> bool {
+    let lowered = line.to_lowercase();
+    VOLATILE_BUDGET_NEEDLES
+        .iter()
+        .any(|needle| lowered.contains(needle))
+        || VOLATILE_BUDGET_PAIRS.iter().any(|(subjects, qualifiers)| {
+            subjects.iter().any(|subject| lowered.contains(subject))
+                && qualifiers
+                    .iter()
+                    .any(|qualifier| lowered.contains(qualifier))
+        })
+        || VOLATILE_BUDGET_WORD_PAIRS
+            .iter()
+            .any(|(subjects, qualifiers)| {
+                subjects
+                    .iter()
+                    .any(|subject| contains_word(&lowered, subject))
+                    && qualifiers
+                        .iter()
+                        .any(|qualifier| contains_word(&lowered, qualifier))
+            })
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    if !word.is_ascii() {
+        return haystack.contains(word);
+    }
+
+    haystack.match_indices(word).any(|(index, _)| {
+        let before_ok = haystack[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        let after = index + word.len();
+        let after_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        before_ok && after_ok
+    })
 }
 
 fn select_summary_lines(
@@ -603,7 +714,7 @@ fn select_summary_lines(
 ) -> Vec<SummaryLine> {
     let mut selected_indexes = Vec::new();
 
-    for priority in 0..=3 {
+    for priority in 0..=4 {
         for (index, line) in lines.iter().enumerate() {
             if line_priority(line.kind) != priority || selected_indexes.contains(&index) {
                 continue;
@@ -646,6 +757,7 @@ fn line_priority(kind: SummaryLineKind) -> usize {
         SummaryLineKind::NewSectionHeader | SummaryLineKind::NewDetail => 1,
         SummaryLineKind::PreviousSectionHeader | SummaryLineKind::PreviousDetail => 2,
         SummaryLineKind::OmissionNotice => 3,
+        SummaryLineKind::FrameworkNote => 4,
     }
 }
 
