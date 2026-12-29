@@ -900,21 +900,22 @@ fn normalize_build_roots(
         .collect()
 }
 
+/// Resolve a configured root with the same rules `check_*` applies to request
+/// paths. Keeping both sides on one path form is what makes a root reached
+/// through a symlink comparable: falling back to the lexical path when the root
+/// cannot be canonicalized would leave the root behind a symlink while
+/// `normalize_for_write` resolves the request through it, so writes inside the
+/// root would be denied. A root whose chain contains an existing but
+/// unresolvable component (dangling symlink, loop, no search permission) cannot
+/// be pinned to any location, so it fails the build instead of silently
+/// granting nothing.
 fn normalize_build_path(
     field_name: &str,
     path: &Path,
 ) -> Result<PathBuf, OperationBackendBuildError> {
-    normalize_absolute_host_path(path)
-        .and_then(|path| {
-            std::fs::canonicalize(path.as_path())
-                .map_err(|error| OperationError::InvalidPath {
-                    message: format!("{}: {error}", path.display()),
-                })
-                .or(Ok(path))
-        })
-        .map_err(|error| OperationBackendBuildError::InvalidConfig {
-            message: format!("{field_name}: {error}"),
-        })
+    normalize_for_write(path).map_err(|error| OperationBackendBuildError::InvalidConfig {
+        message: format!("{field_name}: {error}"),
+    })
 }
 
 fn normalize_for_read(path: &Path) -> Result<PathBuf, OperationError> {
