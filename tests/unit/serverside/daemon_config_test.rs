@@ -3,6 +3,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
+use xiaoo_shared::config::defaults::{
+    DEFAULT_DASHBOARD_HOST, DEFAULT_DASHBOARD_PORT, DEFAULT_INTERACTION_TIMEOUT_SECS,
+};
 use xiaoo_shared::skills_support::PROJECT_SKILLS_DIR;
 
 static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -55,6 +58,23 @@ fn write_daemon_config(content: &str) -> (TempDir, PathBuf) {
     let config_path = temp.path().join("config.toml");
     std::fs::write(&config_path, content).expect("write config");
     (temp, config_path)
+}
+
+#[test]
+fn daemon_defaults_match_the_shared_defaults() {
+    let daemon = daemon_from_toml(
+        r#"
+[llm]
+provider = "openai"
+model = "gpt-4o"
+"#,
+    );
+    assert_eq!(
+        daemon.interaction_timeout_secs(),
+        DEFAULT_INTERACTION_TIMEOUT_SECS
+    );
+    assert_eq!(daemon.dashboard_host(None), DEFAULT_DASHBOARD_HOST);
+    assert_eq!(daemon.dashboard_port(None), Some(DEFAULT_DASHBOARD_PORT));
 }
 
 #[test]

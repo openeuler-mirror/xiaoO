@@ -173,7 +173,7 @@ limits without an additional flag.
 | Parameter | Description | Default |
 |------|------|--------|
 | `-p, --prompt` | Prompt to send to agent. **Optional and repeatable** (`num_args = 1..`); repeats are joined into one prompt. Piped stdin is appended on a new line | — |
-| `--config` | Configuration file path (also accepts `XIAOO_CONFIG` env var). `global` | `~/.config/xiaoo/config.toml` |
+| `--config` | Configuration file path (also accepts `XIAOO_CONFIG` env var). `global` | Platform default `~/.config/xiaoo/config.toml` (`%APPDATA%\xiaoo\config.toml` on Windows) |
 | `--debug` | Show intermediate process (turns, tool calls, etc.). `global` | false |
 | `--provider` | Override provider in configuration file | - |
 | `--model` | Override model in configuration file | - |
@@ -199,8 +199,10 @@ limits without an additional flag.
 > clap args, so they can appear before or after the `run` subcommand
 > (`apps/endside/src/cli/entry.rs`). The remaining flags are
 > `run`-subcommand options (`entry.rs`). `XIAOO_CONFIG` env var falls
-> back to the default `~/.config/xiaoo/config.toml` when neither `--config` nor
-> the env var is set.
+> back to the platform default when neither `--config` nor the env var is set.
+> A path supplied by `--config` or `XIAOO_CONFIG` must exist; a missing explicit
+> file fails the run instead of silently using empty configuration. Only an
+> absent platform-default file is treated as empty configuration.
 
 > `--provider`, `--model`, `--api-key`, and `--api-base` override only the
 > top-level `[llm]` keys; they are not profile-aware.

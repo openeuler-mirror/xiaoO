@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn serve_and_export_use_the_shared_daemon_defaults() {
+    let defaults = xiaoo_shared::config::defaults::DEFAULT_DAEMON_HOST;
+    let serve = Args::try_parse_from(["xiaoo", "serve"]).unwrap();
+    assert!(matches!(
+        serve.command,
+        Some(Command::Serve { port, hostname })
+            if port == xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT
+                && hostname == defaults
+    ));
+
+    let export = Args::try_parse_from(["xiaoo", "export", "session-id"]).unwrap();
+    assert!(matches!(
+        export.command,
+        Some(Command::Export { port, .. })
+            if port == xiaoo_shared::config::defaults::DEFAULT_DAEMON_PORT
+    ));
+}
+
+#[test]
 fn parses_explicit_mcp_config_path() {
     let args = Args::try_parse_from([
         "xiaoo",

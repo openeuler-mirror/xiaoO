@@ -755,7 +755,11 @@ max-listing-description-chars = 250                    # L1 listing description 
 The file-configurable surface of `[skills]` is exactly these four keys —
 `dirs`, `allow_scripts`, `disabled`, `max-listing-description-chars`
 (`apps/shared/src/skills_support.rs`; the shared `SkillsSection` schema is
-re-exported and parsed identically by the daemon, TUI, and CLI).
+re-exported and parsed identically by the daemon, TUI, and CLI). Directory
+assembly (workspace `.xiaoo/skills`, configured `dirs`, `~/.xiaoo/skills`,
+`/usr/lib/.xiaoo/skills`) also goes through the single shared
+`resolve_skills_config` entry, which deduplicates configured paths against
+the default locations.
 
 `max-listing-description-chars` (default `250`, Unicode scalar count) only
 truncates the skill descriptions rendered into the system prompt's
@@ -991,11 +995,39 @@ use_sdf = false  # false = per-instance key + AES-256-GCM; true = SDF 国密 (Ku
 
 ## Configuration Loading Mechanism
 
+### Unified Configuration Layer
+
+CLI、TUI、Daemon 与 ACP 的用户模型配置共用 `xiaoo_shared::config` 这一套读取入口，
+不再各自解析路径或维护默认值：
+
+- `apps/shared/src/config.rs`：路径查找优先级、配置文件读取与原子写入。
+- `apps/shared/src/config_defaults.rs`：配置默认值常量（超时、端口、输出 token 预算等），
+  daemon 的 `config_schema` 与各入口引用同一份常量。
+- `apps/shared/src/config_sections.rs`：多端共用的配置节 schema（`[compact]`、`[agent.*]`、
+  `[subagent.*]`、`[agents]`、`[lsp]`、`[cron]`），以及统一的 agent id 解析与结构校验。
+- `apps/shared/src/skills_support.rs`：`[skills]` 节 schema 与技能目录装配优先级。
+- `apps/shared/src/mcp_support.rs`：`[mcp]` 与 `.mcp.json` 的合并入口。
+
+ACP 自带的 `--config acp.toml` 是 launcher 专用格式（`[delegation]`、`[models.*]` 等），
+不与应用 `config.toml` 混用；但 ACP 读取用户 `[llm]` 模型时同样走上面的统一路径查找与
+统一配置节解析。
+
 ### File Path Priority
 
-1. `--config <PATH>` command line argument
+1. `--config <PATH>` command line argument（CLI、TUI、Daemon、ACP 用户模型）
 2. `XIAOO_CONFIG` environment variable
-3. `~/.config/xiaoo/config.toml` default path
+3. 平台默认路径：Linux/macOS 为 `~/.config/xiaoo/config.toml`，Windows 为
+   `%APPDATA%\xiaoo\config.toml`
+
+统一规则：
+
+- 空白（空字符串或纯空白）的 `--config` / `XIAOO_CONFIG` 视为未设置，继续向下回退。
+- 非空白路径保持原样，不裁剪路径中的空格。
+- 由 `--config` 或 `XIAOO_CONFIG` 指定的文件必须存在；缺失时 CLI、TUI、Daemon 均报错
+  （`config file not found`），不会静默使用默认配置。
+- 平台默认路径不存在时：CLI 仍可用纯命令行参数运行（空配置）；TUI 与 Daemon 报告配置文件
+  缺失；ACP 报告用户模型配置不可用。
+- Daemon 不再回退到当前目录的 `config.toml`：默认路径固定为平台配置目录。
 
 ### API Key Security Best Practices
 

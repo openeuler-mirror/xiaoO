@@ -217,7 +217,7 @@ scheduler 立即经 control plane 对本轮 session 发起 force close，
 # Cron 全局设置（可选。不存在此段则 daemon 不启动 cron scheduler）
 [cron]
 
-# jobs.toml 所在目录（可选，默认 ~/.config/xiaoo/cron/）
+# jobs.toml 所在目录（可选，默认 <平台配置根>/cron/）
 # 支持 ~ 展开
 jobs_dir = "~/.config/xiaoo/cron"
 
@@ -232,7 +232,8 @@ default_timeout_secs = 3600
 **说明**：
 
 - `[cron]` 段整体可选。如果不存在，daemon 不启动 cron scheduler
-- `jobs_dir` 默认为 `~/.config/xiaoo/cron/`
+- `jobs_dir` 默认为平台配置根下的 `cron/`：Linux/macOS 为 `~/.config/xiaoo/cron/`，
+  Windows 为 `%APPDATA%\xiaoo\cron/`；平台配置根无法解析时会明确报错，不回退到 cwd
 - 如果 `jobs.toml` 文件不存在或为空，scheduler 启动但无任务运行
 
 ### 4.3 `jobs.toml` 文件格式
@@ -307,7 +308,7 @@ enabled = false    # 默认禁用
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `jobs_dir` | string | `"~/.config/xiaoo/cron"` | jobs.toml 所在目录 |
+| `jobs_dir` | string | 平台配置根下 `cron/` | jobs.toml 所在目录 |
 | `max_concurrent_jobs` | usize | `3` | 最大并发数，0 = 无限制 |
 | `default_timeout_secs` | u64 | `3600` | 全局默认超时（秒）|
 
@@ -348,7 +349,7 @@ crates/agent-types/src/
     └── expression.rs                   # CronExpression (包装 cron crate)
 
 apps/serverside/src/
-├── daemon_config.rs                    # CronSectionRaw, CronJobRaw, resolve_cron_jobs()
+├── daemon_config.rs                    # CronSectionRaw (alias of shared CronSection), CronJobRaw, resolve_cron_jobs()
 ├── cron_management.rs                  # CronReport, CronJobsDraft, render_cron_jobs()
 ├── main.rs                             # 集成 CronScheduler
 └── cron/
@@ -504,15 +505,25 @@ pub enum CronError {
 ### 5.5 `daemon_config` 新增类型
 
 ```rust
-// config.toml 中 [cron] 段的反序列化
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CronSectionRaw {
-    #[serde(default = "default_cron_jobs_dir")]
-    pub jobs_dir: String,
-    #[serde(default = "default_max_concurrent")]
+// 共享 schema：apps/shared/src/config_sections.rs
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_dir: Option<String>,
+    #[serde(default = "default_cron_max_concurrent_jobs")]
     pub max_concurrent_jobs: usize,
-    #[serde(default = "default_cron_timeout")]
+    #[serde(default = "default_cron_timeout_secs")]
     pub default_timeout_secs: u64,
+}
+
+impl CronSection {
+    /// 显式 jobs_dir 优先；未设置时从平台配置根解析，失败返回错误
+    pub fn resolve_jobs_dir(&self) -> Result<String> {
+        match self.jobs_dir.as_deref() {
+            Some(dir) => Ok(dir.to_string()),
+            None => xiaoo_shared::config_defaults::default_cron_jobs_dir(),
+        }
+    }
 }
 
 // jobs.toml 顶层结构
@@ -542,19 +553,13 @@ pub struct CronJobRaw {
     pub retry_delay_secs: u64,
 }
 
-fn default_cron_jobs_dir() -> String {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config/xiaoo/cron")
-        .to_string_lossy()
-        .into_owned()
-}
-fn default_max_concurrent() -> usize { 3 }
-fn default_cron_timeout() -> u64 { 3600 }
 fn default_true() -> bool { true }
 fn default_retry_delay() -> u64 { 60 }
 ```
 
-默认值函数位于 `apps/serverside/src/daemon_config.rs`。
+`[cron]` schema 位于 `apps/shared/src/config_sections.rs`，默认目录解析位于
+`apps/shared/src/config_defaults.rs`；daemon 通过 `CronSection` 的别名
+`CronSectionRaw` 引用同一份 schema。
 
 ### 5.6 `DaemonConfig` 新增方法
 
@@ -572,7 +577,7 @@ impl DaemonConfig {
             None => return Ok(Vec::new()),
         };
 
-        let jobs_dir = shellexpand::tilde(&global.jobs_dir).into_owned();
+        let jobs_dir = shellexpand::tilde(&global.resolve_jobs_dir()?).into_owned();
         let jobs_file = Path::new(&jobs_dir).join("jobs.toml");
 
         if !jobs_file.exists() {
@@ -1241,7 +1246,7 @@ cron 在 daemon 的 capability 清单中声明为独立域，支持的操作为
 | `CronExecutionError` | `agent-types::cron::error` | 执行错误 |
 | `CronJobConfig` | `agent-types::cron::config` | 合并后的运行时配置 |
 | `CronGlobalConfig` | `agent-types::cron::config` | 全局设置 |
-| `CronSectionRaw` | `daemon_config` | `[cron]` 段反序列化 |
+| `CronSection` | `xiaoo_shared::config_sections` | `[cron]` 共享 schema（daemon 以 `CronSectionRaw` 导入） |
 | `CronJobsFileRaw` | `daemon_config` | `jobs.toml` 顶层结构 |
 | `CronJobRaw` | `daemon_config` | 单个 `[[job]]` 反序列化 |
 | `CronScheduler` | `app/cron/scheduler` | 调度器 |
