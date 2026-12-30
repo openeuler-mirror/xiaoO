@@ -31,11 +31,11 @@ pub(super) async fn run(ctx: &mut LoopContext<'_>) -> Result<Vec<SuspendedToolCa
         || ctx.input.runtime_view.is_none()
         || ctx.input.agent_id.is_none()
     {
-        append_assistant_to_history(ctx);
+        let _ = append_assistant_to_history(ctx);
         return Ok(Vec::new());
     }
 
-    let calls = process_llm_tool_calls(ctx).await?;
+    let (calls, refused_calls) = process_llm_tool_calls(ctx).await?;
     let filter = tool_filter_from_specs(
         &ctx.input.visible_tools,
         ctx.snapshot.tool_registry.as_ref(),
@@ -72,6 +72,15 @@ pub(super) async fn run(ctx: &mut LoopContext<'_>) -> Result<Vec<SuspendedToolCa
     if ctx.state.cancel.is_cancelled() {
         discard_unanswered_tool_calls(ctx);
         return Ok(Vec::new());
+    }
+
+    // Refused calls keep their `tool_use` in the assistant message, so their
+    // error results must follow it — ahead of any note `record_tool_results`
+    // injects after the real results.
+    for call in &refused_calls {
+        let mut message = build_invalid_tool_call_result(call);
+        ctx.estimator.update_message_cache(&mut message);
+        ctx.state.messages.write().push(message);
     }
 
     Ok(record_tool_results(ctx, results).await)
@@ -115,13 +124,20 @@ fn normalized_tool_calls(ctx: &mut LoopContext<'_>) -> (Vec<ToolUseBlock>, Vec<T
 
 async fn process_llm_tool_calls(
     ctx: &mut LoopContext<'_>,
-) -> Result<Vec<ToolUseBlock>, AgentError> {
+) -> Result<(Vec<ToolUseBlock>, Vec<ToolUseBlock>), AgentError> {
     let (mut valid_calls, mut invalid_calls) = normalized_tool_calls(ctx);
     // Normalization has already supplied missing IDs, so a single invalid call
     // can always receive a paired error result.
     let retries = ctx.snapshot.llm_provider.repair_retries();
     for _ in 0..retries {
-        if !valid_calls.is_empty() || invalid_calls.len() != 1 {
+        if !valid_calls.is_empty()
+            || invalid_calls.len() != 1
+            // Truncated arguments mean the stream was cut mid-call: an immediate
+            // retry cannot repair them, and the `tool_result` this loop pushes
+            // would be an orphan because the assistant `tool_use` only enters
+            // history after the loop.
+            || invalid_calls[0].arguments_unparsed
+        {
             break;
         }
         let invalid = &invalid_calls[0];
@@ -144,10 +160,48 @@ async fn process_llm_tool_calls(
 
     valid_calls.sort_by_key(|tc| tc.tool_name == "join_subagent");
 
+    // Refused calls (unparseable arguments) keep their `tool_use` in history so
+    // the error result the caller appends has a pair: the model then sees why
+    // the call was refused and can re-issue it on the next turn. They lead the
+    // history message because the caller records their results first.
+    let (refused_calls, invalid_calls): (Vec<ToolUseBlock>, Vec<ToolUseBlock>) = invalid_calls
+        .into_iter()
+        .partition(|call| call.arguments_unparsed);
+
+    let mut history_calls = refused_calls.clone();
+    history_calls.extend(valid_calls.iter().cloned());
+
     if let Some(msg) = ctx.turn.assistant_message.as_mut() {
-        msg.tool_calls = valid_calls.clone();
+        msg.tool_calls = history_calls;
     }
-    append_assistant_to_history(ctx);
+    let appended = append_assistant_to_history(ctx);
+
+    // Nothing entered history (contentless `MaxTokens` turn): an error result
+    // would be an orphan, so refuse these calls without a paired result.
+    let (refused_calls, invalid_calls) = if appended {
+        (refused_calls, invalid_calls)
+    } else {
+        if let Some(msg) = ctx.turn.assistant_message.as_mut() {
+            msg.tool_calls = valid_calls.clone();
+        }
+        (
+            Vec::new(),
+            invalid_calls.into_iter().chain(refused_calls).collect(),
+        )
+    };
+
+    for call in &refused_calls {
+        tracing::warn!(call_id = %call.call_id, tool_name = %call.tool_name,
+            "Refusing tool call with unparseable arguments; the model gets a paired error result");
+        emit_tool_event(
+            ctx,
+            &call.call_id,
+            &call.tool_name,
+            &call.input,
+            invalid_tool_call_message(call),
+            true,
+        );
+    }
 
     for call in invalid_calls {
         tracing::warn!(call_id = %call.call_id, tool_name = %call.tool_name,
@@ -162,7 +216,7 @@ async fn process_llm_tool_calls(
         );
     }
 
-    Ok(valid_calls)
+    Ok((valid_calls, refused_calls))
 }
 
 // Build errors remain in the same ordered batch as executable calls.
@@ -404,7 +458,9 @@ fn repair_tool_names(
 }
 
 pub(super) fn is_valid_tool_call(tc: &ToolUseBlock) -> bool {
-    is_valid_tool_call_id(&tc.call_id) && is_valid_tool_name(&tc.tool_name)
+    is_valid_tool_call_id(&tc.call_id)
+        && is_valid_tool_name(&tc.tool_name)
+        && !tc.arguments_unparsed
 }
 
 fn is_valid_tool_call_id(call_id: &str) -> bool {
@@ -416,6 +472,11 @@ fn is_valid_tool_name(name: &str) -> bool {
 }
 
 fn invalid_tool_call_message(tc: &ToolUseBlock) -> String {
+    if tc.arguments_unparsed {
+        return "invalid tool call: arguments were truncated or unparseable \
+                (the response stream may have been cut off mid-tool-call)"
+            .to_string();
+    }
     match (
         is_valid_tool_call_id(&tc.call_id),
         is_valid_tool_name(&tc.tool_name),

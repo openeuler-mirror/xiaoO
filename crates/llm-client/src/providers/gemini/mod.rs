@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::convert::{
-    parse_tool_arguments, parsed_chunk_to_stream_chunk, wire_usage_to_usage, DeltaPolicy,
+    parsed_chunk_to_stream_chunk, wire_tool_call_to_block, wire_usage_to_usage, DeltaPolicy,
 };
 use crate::error::{map_api_status_error, map_reqwest_error_raw as map_reqwest_error, LlmError};
 use crate::providers::stream_utf8::StreamUtf8Decoder;
@@ -126,17 +126,18 @@ impl LlmProvider for GeminiProvider {
             let usage = gemini_response
                 .usage_metadata
                 .as_ref()
-                .map(|u| wire_usage_to_usage(&gemini_usage_to_wire(u)))
+                .map(|u| agent_types::Usage {
+                    explicitly_reported: u.prompt_token_count.is_some()
+                        && u.candidates_token_count.is_some()
+                        && u.total_token_count.is_some(),
+                    ..wire_usage_to_usage(&gemini_usage_to_wire(u))
+                })
                 .unwrap_or_default();
 
             let tool_use_blocks: Vec<ToolUseBlock> = tool_calls
                 .unwrap_or_default()
                 .iter()
-                .map(|tc| ToolUseBlock {
-                    call_id: tc.id.clone(),
-                    tool_name: tc.function.name.clone(),
-                    input: parse_tool_arguments(&tc.function.arguments),
-                })
+                .map(wire_tool_call_to_block)
                 .collect();
 
             Ok(LlmResponse {
@@ -380,11 +381,7 @@ impl GeminiProvider {
 
             let tool_use_blocks: Vec<ToolUseBlock> = full_tool_calls
                 .iter()
-                .map(|tc| ToolUseBlock {
-                    call_id: tc.id.clone(),
-                    tool_name: tc.function.name.clone(),
-                    input: parse_tool_arguments(&tc.function.arguments),
-                })
+                .map(wire_tool_call_to_block)
                 .collect();
 
             Ok(LlmResponse {

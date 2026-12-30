@@ -238,13 +238,7 @@ impl GatewayRuntime {
                         if let Some(lane) = state.chat_state.subagent_lanes.get_mut(&agent_id.0) {
                             lane.is_running = false;
                             if let Some(index) = lane.stream_message_index.take() {
-                                if let Some(message) = lane.messages.get_mut(index) {
-                                    if message.role == crate::chat::MessageRole::Assistant
-                                        && message.is_streaming
-                                    {
-                                        message.set_streaming(false);
-                                    }
-                                }
+                                finalize_stream_message_at(&mut lane.messages, index);
                             }
                         }
                     }
@@ -549,30 +543,7 @@ impl GatewayRuntime {
             return;
         };
 
-        let remove_empty_message = state
-            .chat_state
-            .messages
-            .get(index)
-            .map(|message| {
-                message.role == crate::chat::MessageRole::Assistant
-                    && message.is_streaming
-                    && message.content.trim().is_empty()
-                    && message.thinking_content.trim().is_empty()
-                    && message.tool_state.is_none()
-                    && message.completion_check_state.is_none()
-            })
-            .unwrap_or(false);
-
-        if remove_empty_message {
-            state.chat_state.messages.remove(index);
-            return;
-        }
-
-        if let Some(message) = state.chat_state.messages.get_mut(index) {
-            if message.role == crate::chat::MessageRole::Assistant && message.is_streaming {
-                message.set_streaming(false);
-            }
-        }
+        finalize_stream_message_at(&mut state.chat_state.messages, index);
     }
 
     fn apply_tool_update(
@@ -798,29 +769,7 @@ impl GatewayRuntime {
             return;
         };
 
-        let remove_empty_message = lane
-            .messages
-            .get(index)
-            .map(|message| {
-                message.role == crate::chat::MessageRole::Assistant
-                    && message.is_streaming
-                    && message.content.trim().is_empty()
-                    && message.thinking_content.trim().is_empty()
-                    && message.tool_state.is_none()
-                    && message.completion_check_state.is_none()
-            })
-            .unwrap_or(false);
-
-        if remove_empty_message {
-            lane.messages.remove(index);
-            return;
-        }
-
-        if let Some(message) = lane.messages.get_mut(index) {
-            if message.role == crate::chat::MessageRole::Assistant && message.is_streaming {
-                message.set_streaming(false);
-            }
-        }
+        finalize_stream_message_at(&mut lane.messages, index);
     }
 
     fn apply_subagent_tool_update(
@@ -952,9 +901,16 @@ impl GatewayRuntime {
     }
 
     fn finish_stream_done(&mut self, state: &mut AppState, done: PendingStreamDone) {
-        if let Some(message) = self.stream_message_mut(state) {
-            let response_content = message.content.clone();
-            message.set_streaming(false);
+        // 取内容必须先于 finalize：finalize 会清空 `stream_message_index`，
+        // 并可能移除空占位气泡。
+        let response_content = self
+            .stream_message_mut(state)
+            .map(|message| message.content.clone());
+
+        // 回合结束同样落定流消息，否则空占位气泡会残留。
+        self.finalize_stream_message_before_aux(state);
+
+        if let Some(response_content) = response_content {
             let response_preview = response_content.chars().take(120).collect::<String>();
             if response_content.len() > 120 {
                 tracing::info!(
@@ -1052,6 +1008,28 @@ impl GatewayRuntime {
         // per-file totals are retained. In local mode this is a redundant
         // no-op since `LoopEnd` already cleared the maps.
         state.diff_tracker.clear_per_turn_state();
+    }
+}
+
+/// Settles the streaming placeholder at `index`: an empty assistant bubble is
+/// removed, otherwise streaming is turned off. Shared by the root transcript
+/// and every subagent lane.
+fn finalize_stream_message_at(messages: &mut Vec<Message>, index: usize) {
+    let is_empty_placeholder = messages.get(index).is_some_and(|message| {
+        message.role == crate::chat::MessageRole::Assistant
+            && message.is_streaming
+            && message.content.trim().is_empty()
+            && message.thinking_content.trim().is_empty()
+            && message.tool_state.is_none()
+            && message.completion_check_state.is_none()
+    });
+
+    if is_empty_placeholder {
+        messages.remove(index);
+    } else if let Some(message) = messages.get_mut(index) {
+        if message.role == crate::chat::MessageRole::Assistant && message.is_streaming {
+            message.set_streaming(false);
+        }
     }
 }
 

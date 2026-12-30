@@ -43,6 +43,8 @@ pub struct LoopState {
     pub kv_cache_map: KvCacheMap,
     pub cancel: CancellationToken,
     pub plan_nudged: bool,
+    /// 空回合 nudge 已触发过一次；作用域同 `plan_nudged`，随 checkpoint 回滚。
+    pub empty_response_nudged: bool,
     pub last_failure_sig: Option<u64>,
     pub repeated_failure_count: u32,
     pub last_success_sig: Option<u64>,
@@ -142,6 +144,7 @@ impl LoopState {
             kv_cache_map: KvCacheMap::default(),
             cancel,
             plan_nudged: false,
+            empty_response_nudged: false,
             last_failure_sig: None,
             repeated_failure_count: 0,
             last_success_sig: None,

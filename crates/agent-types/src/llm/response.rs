@@ -5,6 +5,14 @@ pub struct ToolUseBlock {
     pub call_id: String,
     pub tool_name: String,
     pub input: serde_json::Value,
+    /// Arguments arrived non-empty but unparseable (stream cut mid-tool-call):
+    /// `input` degraded to `null`, so the call must be rejected, not executed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arguments_unparsed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

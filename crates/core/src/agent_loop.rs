@@ -49,6 +49,11 @@ pub enum LoopDecision {
     ReturnMaxTurns,
     ReturnBudgetExhausted,
     ReturnCancelled,
+    /// 回合产出不可接受（空回合重试耗尽 / ContentFilter）：以 `AgentError` 终止。
+    ReturnFailed {
+        error: AgentError,
+        stop_reason: &'static str,
+    },
 }
 
 struct PendingCompression {
@@ -75,6 +80,10 @@ pub struct TurnState {
     pub tpot_ms: f64,
     pub force_return_complete: bool,
     checkpoint_restored: bool,
+    /// 本轮 LLM 响应的终止语义标签；`None` = 尚未收到响应。
+    llm_stop_reason: Option<&'static str>,
+    /// 本轮响应是否带有 usage 帧；false = 终流疑似被切断。
+    llm_usage_reported: bool,
 }
 
 impl TurnState {
@@ -94,7 +103,18 @@ impl TurnState {
             tpot_ms: 0.0,
             force_return_complete: false,
             checkpoint_restored: false,
+            llm_stop_reason: None,
+            llm_usage_reported: false,
         }
+    }
+}
+
+fn stop_reason_tag(reason: &StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::ToolUse => "tool_use",
+        StopReason::ContentFilter => "content_filter",
     }
 }
 
@@ -145,6 +165,7 @@ async fn append_initial_user_message(
     state.last_token_usage_stale = false;
     state.calibration = None;
     state.pre_check_streak = 0;
+    state.empty_response_nudged = false;
 
     // Detect `/skill-name [args]` prefix and expand skill prompt inline.
     // Expanded content is skill body, not user intent: it must not feed the
@@ -433,7 +454,8 @@ pub async fn run_agent_loop(
         }
         decide(&mut ctx);
 
-        match ctx.turn.decision {
+        // Take by value: `ReturnFailed` carries an owned error.
+        match ctx.turn.decision.take() {
             Some(LoopDecision::Continue) => {
                 end_turn_span(
                     &mut ctx,
@@ -512,6 +534,24 @@ pub async fn run_agent_loop(
                 emit_loop_end(&ctx, "cancelled");
                 return Ok(LoopRunResult::Complete(outcome));
             }
+            Some(LoopDecision::ReturnFailed { error, stop_reason }) => {
+                end_turn_span(
+                    &mut ctx,
+                    TraceOutcome::Error,
+                    json!({"stop_reason": stop_reason}),
+                )
+                .await;
+                finalize_trace_for_ctx(
+                    &ctx,
+                    TraceOutcome::Error,
+                    Some(error.to_string()),
+                    stop_reason,
+                )
+                .await;
+                emit_loop_end(&ctx, stop_reason);
+                ctx.flush_checkpoint().await;
+                return Err(error);
+            }
             None => {
                 let error = AgentError::LlmProvider("loop decision was not set".into());
                 end_turn_span(
@@ -588,6 +628,8 @@ async fn drain_pending_user_messages(ctx: &mut LoopContext<'_>) {
             .map(str::to_owned)
             .unwrap_or(message);
         ctx.state.messages.write().push(final_message);
+        // 中途排入的新用户意图重新获得空回合 nudge 预算。
+        ctx.state.empty_response_nudged = false;
         inject_user_signal_skill_hints(
             ctx.state,
             ctx.estimator,
@@ -684,7 +726,7 @@ async fn update_turn_span_after_llm(ctx: &mut LoopContext<'_>) {
 async fn end_turn_span(
     ctx: &mut LoopContext<'_>,
     outcome: TraceOutcome,
-    fields: serde_json::Value,
+    mut fields: serde_json::Value,
 ) {
     let Some(runtime_view) = ctx.input.runtime_view.clone() else {
         return;
@@ -692,6 +734,11 @@ async fn end_turn_span(
     let Some(span) = ctx.turn.turn_span.take() else {
         return;
     };
+    // LLM 终止诊断；无响应即无 `llm_stop_reason`（如取消回合）。
+    if let Some(stop_reason) = ctx.turn.llm_stop_reason {
+        fields["llm_stop_reason"] = serde_json::json!(stop_reason);
+    }
+    fields["llm_usage_reported"] = serde_json::json!(ctx.turn.llm_usage_reported);
     runtime_view
         .trace_recorder()
         .end_span(span, outcome, fields)
@@ -2013,6 +2060,15 @@ async fn llm_call(ctx: &mut LoopContext<'_>) -> Result<(), LlmError> {
         .token_usage
         .add_assign(&ctx.state.last_token_usage);
 
+    // 网关提前断流常表现为"无 usage 帧"，落进 turn span。
+    ctx.turn.llm_stop_reason = Some(stop_reason_tag(&response.message.stop_reason));
+    ctx.turn.llm_usage_reported = response.message.usage.explicitly_reported;
+    if !ctx.turn.llm_usage_reported {
+        tracing::warn!(
+            "provider returned no usage frame; token accounting for this turn is zeroed"
+        );
+    }
+
     ctx.state.calibration = match ctx.turn.request_estimate {
         Some(estimate)
             if estimate.total_tokens() > 0 && response.message.usage.prompt_tokens > 0 =>
@@ -2421,6 +2477,14 @@ fn filter_secrets_in_text(text: &str, secrets: &[String]) -> String {
     filtered
 }
 
+/// 回合产出不可接受（空回合重试耗尽 / ContentFilter）的统一失败出口。
+fn fail_turn(ctx: &mut LoopContext<'_>, message: &str, stop_reason: &'static str) {
+    ctx.turn.decision = Some(LoopDecision::ReturnFailed {
+        error: AgentError::LlmProvider(message.to_string()),
+        stop_reason,
+    });
+}
+
 fn decide(ctx: &mut LoopContext<'_>) {
     if ctx.state.cancel.is_cancelled() {
         ctx.turn.decision = Some(LoopDecision::ReturnCancelled);
@@ -2446,6 +2510,65 @@ fn decide(ctx: &mut LoopContext<'_>) {
     // Context window pressure is handled by the compression pipeline
     // at the start of each turn.
 
+    // 空回合守卫：无正文、无工具调用（往往只剩半截 reasoning）通常意味上游
+    // 流被提前切断却补发了终止帧——曾以 `reply=""` 静默置 idle。必须先于
+    // max_turns 判定：空响应落在最后一个允许回合时也应以 `empty_response`
+    // 失败。至多 nudge 一次，且只在还有回合预算时 nudge——最后一个允许回合
+    // 不再多发请求（与 `plan_nudged` 的守卫一致）。
+    if let Some(ref msg) = ctx.turn.assistant_message {
+        let empty_turn = msg
+            .text
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+            && !msg.has_tool_calls();
+
+        if empty_turn {
+            if matches!(msg.stop_reason, StopReason::ContentFilter) {
+                // 被过滤的响应重试无意义：直接失败。
+                fail_turn(
+                    ctx,
+                    "assistant response stopped by content filter",
+                    "content_filter",
+                );
+                return;
+            }
+
+            let has_turn_budget =
+                ctx.snapshot.max_turns == 0 || ctx.turn.turn_number < ctx.snapshot.max_turns;
+            if !has_turn_budget {
+                // 最后一个允许回合：nudge 会超出用户配置的回合预算，直接失败。
+                fail_turn(
+                    ctx,
+                    "empty assistant response on the final allowed turn: \
+                     no text and no tool calls",
+                    "empty_response",
+                );
+                return;
+            }
+
+            if !ctx.state.empty_response_nudged {
+                ctx.state.empty_response_nudged = true;
+                let reminder = "The previous assistant response contained no text and no \
+                                 tool calls — its output may have been cut off mid-stream. \
+                                 Continue with the task and produce either a tool call or a \
+                                 text answer."
+                    .to_string();
+                let mut message = ChatMessage::user(reminder);
+                ctx.estimator.update_message_cache(&mut message);
+                ctx.state.messages.write().push(message);
+                ctx.turn.decision = Some(LoopDecision::Continue);
+                return;
+            }
+
+            fail_turn(
+                ctx,
+                "empty assistant response: no text and no tool calls after one retry",
+                "empty_response",
+            );
+            return;
+        }
+    }
+
     // If we've reached the max_turns limit, end the loop now regardless of
     // whether the assistant produced tool calls. On the final turn, tools
     // are withheld during prompt building (see `build_messages`) so the
@@ -2467,9 +2590,20 @@ fn decide(ctx: &mut LoopContext<'_>) {
             && !ctx.input.visible_tools.is_empty()
             && ctx.input.runtime_view.is_some();
 
+        // 到达此处的响应必非空：清掉 nudge 标志（须先于下方提前返回）。
+        ctx.state.empty_response_nudged = false;
+
         if msg.has_tool_calls() && can_execute_tool_calls {
             ctx.turn.decision = Some(LoopDecision::Continue);
             return;
+        }
+
+        if matches!(msg.stop_reason, StopReason::ContentFilter) {
+            // 非空 ContentFilter：半截正文仍按正常完成返回，但留显式告警。
+            tracing::warn!(
+                "assistant response was cut off by the provider content filter; \
+                 the partial text is returned as a complete turn"
+            );
         }
     }
 
@@ -2505,17 +2639,17 @@ fn decide(ctx: &mut LoopContext<'_>) {
     ctx.turn.decision = Some(LoopDecision::ReturnComplete);
 }
 
-fn append_assistant_to_history(ctx: &mut LoopContext<'_>) {
+fn append_assistant_to_history(ctx: &mut LoopContext<'_>) -> bool {
     let msg = match ctx.turn.assistant_message {
         Some(ref msg) => msg,
-        None => return,
+        None => return false,
     };
 
     if matches!(msg.stop_reason, StopReason::MaxTokens)
         && msg.text.as_deref().is_none_or(str::is_empty)
         && msg.reasoning_content.as_deref().is_none_or(str::is_empty)
     {
-        return;
+        return false;
     }
 
     let mut blocks = Vec::new();
@@ -2553,6 +2687,7 @@ fn append_assistant_to_history(ctx: &mut LoopContext<'_>) {
     };
     ctx.estimator.update_message_cache(&mut msg);
     ctx.state.messages.write().push(msg);
+    true
 }
 
 /// Records a cutoff marker around the checkpoint flush: before it so a `Save`
