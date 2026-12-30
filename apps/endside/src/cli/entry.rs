@@ -227,6 +227,22 @@ where
     };
     let mcp_config_path = args.mcp_config;
 
+    // `--config` / `XIAOO_CONFIG` must name an existing file for every
+    // subcommand, including those that do not read the file themselves.
+    if let Some(config_path) = config_path.as_ref() {
+        if let Err(error) = FileConfig::ensure_resolved_present(config_path) {
+            let config_error_format = match &args.command {
+                Some(Command::Run { format, .. }) => Some(format.clone()),
+                _ => None,
+            };
+            if let Some(format) = config_error_format {
+                exit_run_error(error, format == OutputFormat::Json);
+            }
+            eprintln!("[config] {error}");
+            std::process::exit(1);
+        }
+    }
+
     match args.command {
         None => {
             eprintln!("error: 'xiaoo' requires a subcommand but one was not provided");

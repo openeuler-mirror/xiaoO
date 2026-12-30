@@ -691,12 +691,16 @@ fn explicit_missing_config_fails_but_missing_platform_default_is_empty() {
         error.contains("config file not found"),
         "unexpected error: {error}"
     );
+    assert!(FileConfig::ensure_resolved_present(&explicit)
+        .unwrap_err()
+        .contains("config file not found"));
 
     let from_env = xiaoo_shared::config::ResolvedConfigPath {
         path: missing,
         source: xiaoo_shared::config::ConfigPathSource::Environment,
     };
     assert!(FileConfig::try_load_resolved(&from_env, false).is_err());
+    assert!(FileConfig::ensure_resolved_present(&from_env).is_err());
 
     let default = xiaoo_shared::config::ResolvedConfigPath {
         path: temp.path().join("default.toml"),
@@ -704,4 +708,17 @@ fn explicit_missing_config_fails_but_missing_platform_default_is_empty() {
     };
     let config = FileConfig::try_load_resolved(&default, false).expect("missing default is empty");
     assert!(config.llm.is_none());
+    assert!(FileConfig::ensure_resolved_present(&default).is_ok());
+
+    let existing = temp.path().join("existing.toml");
+    std::fs::write(
+        &existing,
+        "[llm]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n",
+    )
+    .unwrap();
+    let explicit_existing = xiaoo_shared::config::ResolvedConfigPath {
+        path: existing,
+        source: xiaoo_shared::config::ConfigPathSource::Explicit,
+    };
+    assert!(FileConfig::ensure_resolved_present(&explicit_existing).is_ok());
 }
