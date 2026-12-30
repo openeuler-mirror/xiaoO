@@ -78,6 +78,48 @@ model = "gpt-4o"
 }
 
 #[test]
+fn daemon_treats_blank_and_padded_default_agent_id_as_unset_or_trimmed() {
+    let (_temp, path) = write_daemon_config(
+        r#"
+[llm]
+provider = "openai"
+model = "gpt-4o"
+
+[agents]
+default_agent_id = ""
+
+[[agents.list]]
+id = "main"
+default = true
+
+[[agents.list]]
+id = "review"
+"#,
+    );
+    let daemon = DaemonConfig::load_from(&path).expect("blank default id is treated as unset");
+    assert_eq!(daemon.resolve_agent().expect("resolve agent").id, "main");
+
+    let (_temp, path) = write_daemon_config(
+        r#"
+[llm]
+provider = "openai"
+model = "gpt-4o"
+
+[agents]
+default_agent_id = " review "
+
+[[agents.list]]
+id = "main"
+
+[[agents.list]]
+id = "review"
+"#,
+    );
+    let daemon = DaemonConfig::load_from(&path).expect("padded default id is trimmed");
+    assert_eq!(daemon.resolve_agent().expect("resolve agent").id, "review");
+}
+
+#[test]
 fn loads_native_active_llm_profile() {
     let temp = TempDir::new().expect("tempdir");
     let config_path = temp.path().join("config.toml");

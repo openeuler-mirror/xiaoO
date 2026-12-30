@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::daemon_config::DaemonConfig;
+use xiaoo_shared::config::defaults;
 
 const SDF_LIBRARY_PATH: &str = "/usr/local/sdf/lib/libsdf.so";
 
@@ -99,12 +100,12 @@ fn collect_effective_service_references(
             (
                 "mcp_server.chatbot.bearer_token_env",
                 config.app.mcp_server.chatbot.bearer_token_env.as_deref(),
-                "XIAOO_MCP_CHATBOT_TOKEN",
+                defaults::DEFAULT_MCP_CHATBOT_BEARER_TOKEN_ENV,
             ),
             (
                 "mcp_server.agent.bearer_token_env",
                 config.app.mcp_server.agent.bearer_token_env.as_deref(),
-                "XIAOO_MCP_AGENT_TOKEN",
+                defaults::DEFAULT_MCP_AGENT_BEARER_TOKEN_ENV,
             ),
         ] {
             let environment = configured

@@ -189,11 +189,42 @@ fn tui_bootstrap_requires_default_agent_id_in_agents_list() {
     let error = require_tui_bootstrap_config(Some(config), Path::new("/tmp/config.toml"))
         .expect_err("default agent id mismatch should fail");
     assert!(
-        error
-            .to_string()
-            .contains("agents.default_agent_id validation failed"),
+        error.to_string().contains("agents validation failed"),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn tui_bootstrap_rejects_invalid_agent_ids_duplicates_and_dangling_default() {
+    let cases = [
+        vec![
+            AgentConfig {
+                id: "main".to_string(),
+                ..AgentConfig::default()
+            },
+            AgentConfig {
+                id: "main".to_string(),
+                ..AgentConfig::default()
+            },
+        ],
+        vec![AgentConfig {
+            id: "bad id".to_string(),
+            ..AgentConfig::default()
+        }],
+        vec![],
+    ];
+
+    for list in cases {
+        let mut config = valid_config();
+        config.agents.default_agent_id = Some("main".to_string());
+        config.agents.list = list;
+        let error = require_tui_bootstrap_config(Some(config), Path::new("/tmp/config.toml"))
+            .expect_err("invalid agents config should fail");
+        assert!(
+            error.to_string().contains("agents validation failed"),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 /// Regression for the TUI/daemon root-agent resolution fork: when the
@@ -263,6 +294,7 @@ fn blank_default_agent_id_treated_as_unset() {
     ];
 
     assert_eq!(config.resolve_default_agent_id(), "review");
+    assert!(config.validate_default_agent_id().is_ok());
 }
 
 #[test]

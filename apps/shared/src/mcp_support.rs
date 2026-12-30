@@ -8,9 +8,8 @@
 //! 故作为配置词汇与配套函数再导出。`McpConfigError` 是这些函数的错误类型，
 //! 随函数签名可达。其余 mcp 内部实现类型不向应用导出。
 //!
-//! 待办：endside 与 serverside 各自复刻了 `load_merged_mcp_servers` 近似
-//! 副本，可进一步合并为 shared 单一粗粒度入口；届时这些函数的再导出可
-//! 移除。
+//! `load_merged_mcp_servers` 是 CLI / TUI / Daemon 共用的合并入口；低层
+//! 函数暂保留导出供仍直接使用路径解析的调用方过渡。
 
 pub use mcp::{
     load_json_servers, load_json_servers_from_path, merge_server_configs, resolve_json_config_path,
