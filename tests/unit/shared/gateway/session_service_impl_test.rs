@@ -681,6 +681,7 @@ async fn parent_join_reports_a_refused_summary_without_leaking_details() {
                 call_id: format!("search-{turn}"),
                 tool_name: "glob".into(),
                 input: json!({"pattern":format!("part-{turn}*.txt")}),
+                arguments_unparsed: false,
             });
             response.message.stop_reason = StopReason::ToolUse;
             Ok(response)

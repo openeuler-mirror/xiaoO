@@ -73,6 +73,7 @@ impl LlmProvider for EmptyCallIdToolCallProvider {
                     call_id: String::new(),
                     tool_name: "bash".to_string(),
                     input: serde_json::json!({"command": "date"}),
+                    arguments_unparsed: false,
                 }],
                 usage: Usage {
                     cache_write_tokens: 0,
@@ -167,6 +168,7 @@ fn assistant_with_tool_calls(calls: &[(&str, &str)]) -> AssistantMessage {
                 call_id: call_id.to_string(),
                 tool_name: tool_name.to_string(),
                 input: serde_json::json!({}),
+                arguments_unparsed: false,
             })
             .collect(),
         usage: Usage::default(),
@@ -201,6 +203,15 @@ fn synthesize_missing_call_ids_does_not_rescue_empty_tool_name() {
     let mut msg = assistant_with_tool_calls(&[("", "")]);
     synthesize_missing_call_ids(&mut msg, 0);
     assert_eq!(msg.tool_calls[0].call_id, "call_0_0");
+    assert!(!is_valid_tool_call(&msg.tool_calls[0]));
+}
+
+#[test]
+fn unparseable_arguments_mark_the_tool_call_invalid() {
+    // 截断的 tool_call 参数会以 `null` 执行，产出误导性的 "expected struct"
+    // 失败并掩盖截断，故必须判为无效调用。
+    let mut msg = assistant_with_tool_calls(&[("call_cut", "bash")]);
+    msg.tool_calls[0].arguments_unparsed = true;
     assert!(!is_valid_tool_call(&msg.tool_calls[0]));
 }
 
@@ -551,11 +562,13 @@ impl LlmProvider for TwoToolCallProvider {
                             call_id: "call_a".to_string(),
                             tool_name: "peek".to_string(),
                             input: serde_json::json!({}),
+                            arguments_unparsed: false,
                         },
                         ToolUseBlock {
                             call_id: "call_b".to_string(),
                             tool_name: "peek".to_string(),
                             input: serde_json::json!({}),
+                            arguments_unparsed: false,
                         },
                     ],
                     usage: Usage {

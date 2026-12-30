@@ -16,6 +16,8 @@ pub(crate) struct ContextState {
     ends_with_response: bool,
     turn_number: u32,
     plan_nudged: bool,
+    #[serde(default)]
+    empty_response_nudged: bool,
     last_failure_sig: Option<u64>,
     repeated_failure_count: u32,
     last_success_sig: Option<u64>,
@@ -38,6 +40,7 @@ impl ContextState {
             ends_with_response,
             turn_number,
             plan_nudged: state.plan_nudged,
+            empty_response_nudged: state.empty_response_nudged,
             last_failure_sig: state.last_failure_sig,
             repeated_failure_count: state.repeated_failure_count,
             last_success_sig: state.last_success_sig,
@@ -94,6 +97,7 @@ impl ContextState {
             .max_turns_reached_message_timestamps_ms
             .clone();
         state.plan_nudged = self.plan_nudged;
+        state.empty_response_nudged = self.empty_response_nudged;
         state.last_failure_sig = self.last_failure_sig;
         state.repeated_failure_count = self.repeated_failure_count;
         state.last_success_sig = self.last_success_sig;

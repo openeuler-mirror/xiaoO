@@ -274,7 +274,11 @@ impl OllamaProvider {
                                 full_text.push_str(content);
                             }
                             if let Some(ref usage) = parsed.usage {
-                                final_usage = Some(wire_usage_to_usage(usage));
+                                // A usage frame arrived, so the counts are reported.
+                                final_usage = Some(Usage {
+                                    explicitly_reported: true,
+                                    ..wire_usage_to_usage(usage)
+                                });
                             }
                             if let Some(ref reason) = parsed.finish_reason {
                                 saw_terminal = true;
@@ -338,7 +342,8 @@ fn usage_from_ollama_json(json: &serde_json::Value) -> Usage {
         reasoning_tokens: 0,
         total_tokens: prompt_tokens + completion_tokens,
         cached_tokens: 0,
-        ..Usage::default()
+        // A response without both counts carries no usage at all.
+        explicitly_reported: json["prompt_eval_count"].is_u64() && json["eval_count"].is_u64(),
     }
 }
 

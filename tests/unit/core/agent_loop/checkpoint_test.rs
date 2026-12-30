@@ -48,6 +48,7 @@ async fn checkpoint_restore_rebuilds_next_llm_request_during_same_run() {
                             call_id: format!("tool-{call}"),
                             tool_name: "bash".into(),
                             input: serde_json::json!({"command":"date"}),
+                            arguments_unparsed: false,
                         }]
                     } else {
                         Vec::new()
@@ -480,6 +481,7 @@ async fn checkpoint_idle_restore_preserves_new_input_or_replays_final_step() {
                             call_id: "discarded_call".into(),
                             tool_name: "bash".into(),
                             input: serde_json::json!({"command":"pwd"}),
+                            arguments_unparsed: false,
                         }],
                         usage: Usage::default(),
                         stop_reason: StopReason::ToolUse,
@@ -703,6 +705,7 @@ async fn checkpoint_current_saved_during_final_response_ignores_next_user_input(
                             call_id: format!("tool-{call}"),
                             tool_name: "bash".into(),
                             input: serde_json::json!({"command":"date"}),
+                            arguments_unparsed: false,
                         }]
                     } else {
                         Vec::new()

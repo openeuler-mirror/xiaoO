@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::convert::{parse_tool_arguments, parsed_chunk_to_stream_chunk, DeltaPolicy};
+use crate::convert::{parsed_chunk_to_stream_chunk, wire_tool_call_to_block, DeltaPolicy};
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error, LlmError,
 };
@@ -309,14 +309,8 @@ impl LlmProvider for AnthropicProvider {
             } else {
                 extract_anthropic_tool_calls(&anthropic_response["content"])
             };
-            let tool_use_blocks = tool_calls
-                .into_iter()
-                .map(|tc| ToolUseBlock {
-                    call_id: tc.id,
-                    tool_name: tc.function.name,
-                    input: parse_tool_arguments(&tc.function.arguments),
-                })
-                .collect::<Vec<_>>();
+            let tool_use_blocks: Vec<ToolUseBlock> =
+                tool_calls.iter().map(wire_tool_call_to_block).collect();
 
             Ok(LlmResponse {
                 message: AssistantMessage {
@@ -519,18 +513,15 @@ impl AnthropicProvider {
                 });
             }
 
-            let tool_use_blocks = if matches!(final_stop_reason, StopReason::MaxTokens) {
-                Vec::new()
-            } else {
-                full_tool_calls
-                    .into_iter()
-                    .map(|tc| ToolUseBlock {
-                        call_id: tc.id,
-                        tool_name: tc.function.name,
-                        input: parse_tool_arguments(&tc.function.arguments),
-                    })
-                    .collect()
-            };
+            let tool_use_blocks: Vec<ToolUseBlock> =
+                if matches!(final_stop_reason, StopReason::MaxTokens) {
+                    Vec::new()
+                } else {
+                    full_tool_calls
+                        .iter()
+                        .map(wire_tool_call_to_block)
+                        .collect()
+                };
 
             Ok(LlmResponse {
                 message: AssistantMessage {

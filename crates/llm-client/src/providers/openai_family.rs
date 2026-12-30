@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use crate::convert::{
-    llm_request_to_wire, parse_tool_arguments, parsed_chunk_to_stream_chunk,
-    wire_response_to_llm_response, wire_usage_to_usage, DeltaPolicy,
+    llm_request_to_wire, map_finish_reason, parsed_chunk_to_stream_chunk,
+    wire_response_to_llm_response, wire_tool_call_to_block, wire_usage_to_usage, DeltaPolicy,
 };
 use crate::error::{
     map_api_status_error, map_reqwest_error_raw as map_reqwest_error, map_serde_error,
@@ -17,7 +17,8 @@ use crate::url_fallback::{
     is_chat_completions_endpoint, is_configuration_error, is_gateway_error,
     is_http_unauthorized_error, should_try_next_candidate, UrlAttemptRecord,
 };
-use crate::wire_types::{ChatCompletionChunk, ParsedChunk, WireUsage};
+use crate::wire_types::response::KvTransferParams;
+use crate::wire_types::{ChatCompletionChunk, ParsedChunk, WireToolCall, WireUsage};
 use agent_contracts::{LlmProvider, ProviderCapabilities};
 use agent_types::{
     AssistantMessage, LlmRequest, LlmResponse, ReasoningEffort, StopReason, StreamChunk,
@@ -287,13 +288,8 @@ impl OpenAiFamilyProvider {
             ));
         }
 
-        let mut full_text = String::new();
-        let mut full_reasoning = String::new();
-        let mut full_tool_calls = Vec::new();
-        let mut final_usage = None;
-        let mut final_finish_reason = None;
+        let mut scan = StreamScanState::default();
         let mut saw_done = false;
-        let mut final_kv_transfer_params = None;
 
         let mut decoder = StreamUtf8Decoder::default();
         let mut buffer = String::new();
@@ -336,31 +332,7 @@ impl OpenAiFamilyProvider {
                     continue;
                 }
 
-                if let Some(parsed) = parse_openai_family_stream_line(line)? {
-                    if let Some(ref content) = parsed.content {
-                        full_text.push_str(content);
-                    }
-                    if let Some(ref reasoning) = parsed.reasoning {
-                        full_reasoning.push_str(reasoning);
-                    }
-                    if let Some(ref usage) = parsed.usage {
-                        final_usage = Some(usage.clone());
-                    }
-                    if let Some(reason) = parsed
-                        .finish_reason
-                        .as_ref()
-                        .filter(|reason| !reason.is_empty())
-                    {
-                        final_finish_reason = Some(reason.clone());
-                    }
-                    if parsed.kv_transfer_params.is_some() {
-                        final_kv_transfer_params = parsed.kv_transfer_params.clone();
-                    }
-                    accumulate_tool_call_deltas(&mut full_tool_calls, &parsed);
-
-                    let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
-                    on_chunk(stream_chunk);
-                } else {
+                if consume_stream_line(line, &mut scan, on_chunk)? {
                     // `[DONE]` is the last frame; a `finish_reason` is not, because
                     // a usage-only chunk may still follow it.
                     saw_done = true;
@@ -374,40 +346,82 @@ impl OpenAiFamilyProvider {
         }
 
         decoder.finish(&mut buffer);
-        if !saw_done && final_finish_reason.is_none() {
-            let message = "stream ended without a finish reason or [DONE]".to_string();
-            return Err(
-                if policy.discards_deltas() || (full_text.is_empty() && full_reasoning.is_empty()) {
-                    LlmError::StreamError { message }
-                } else {
-                    // A retry could append a different completion to the emitted prefix.
-                    LlmError::ParseError(message)
-                },
-            );
+        // A gateway may close without a trailing newline: the leftover is one
+        // last line. Nothing meaningful follows `[DONE]`, so skip the rescan.
+        let leftover = buffer.trim();
+        if !leftover.is_empty() && !saw_done {
+            match consume_stream_line(leftover, &mut scan, on_chunk) {
+                Ok(done) => saw_done = done,
+                Err(LlmError::ParseError(message)) => {
+                    // A `finish_reason` already arrived, so the answer itself is
+                    // complete and only a trailing frame (usually the usage one)
+                    // was cut: failing now would discard an already delivered
+                    // answer. Log and keep the completed response.
+                    if scan.final_finish_reason.is_some() {
+                        tracing::warn!(
+                            "stream ended mid-line after a finish_reason frame; \
+                             ignoring the truncated trailing frame: {message}"
+                        );
+                    } else {
+                        // A half-cut tail line keeps the cut-stream retry
+                        // classification: a raw ParseError would hard-fail a
+                        // stream that emitted nothing.
+                        return Err(scan.unresolved_stream_error(
+                            policy,
+                            &format!("stream ended mid-line: {message}"),
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
 
-        let usage = final_usage.as_ref().map(reported_usage).unwrap_or_default();
+        if scan.saw_error_event {
+            return Err(scan.unresolved_stream_error(
+                policy,
+                "stream signalled `event: error` without a data payload it could report as an error",
+            ));
+        }
 
-        let stop_reason = match final_finish_reason.as_deref() {
-            Some("stop") | Some("end_turn") => StopReason::EndTurn,
-            Some("length") | Some("max_tokens") => StopReason::MaxTokens,
-            Some("tool_calls") | Some("tool_use") => StopReason::ToolUse,
-            Some("content_filter") => StopReason::ContentFilter,
-            _ => StopReason::EndTurn,
+        if !saw_done && scan.final_finish_reason.is_none() {
+            return Err(scan.unresolved_stream_error(
+                policy,
+                "stream ended without a finish reason or [DONE]",
+            ));
+        }
+
+        // Unknown or absent `finish_reason` passes the checks above: log only.
+        let stop_reason = match map_finish_reason(scan.final_finish_reason.as_deref()) {
+            Some(reason) => reason,
+            None => {
+                match scan.final_finish_reason.as_deref() {
+                    Some(reason) => tracing::warn!(
+                        finish_reason = %reason,
+                        "unknown finish_reason; mapping to a normal end turn"
+                    ),
+                    None => tracing::warn!(
+                        "stream ended via [DONE] without a finish_reason frame; assuming a normal end turn"
+                    ),
+                }
+                StopReason::EndTurn
+            }
         };
 
-        let tool_use_blocks: Vec<ToolUseBlock> = full_tool_calls
+        let usage = scan
+            .final_usage
+            .as_ref()
+            .map(reported_usage)
+            .unwrap_or_default();
+
+        let tool_use_blocks: Vec<ToolUseBlock> = scan
+            .full_tool_calls
             .iter()
-            .map(|tc| ToolUseBlock {
-                call_id: tc.id.clone(),
-                tool_name: tc.function.name.clone(),
-                input: parse_tool_arguments(&tc.function.arguments),
-            })
+            .map(wire_tool_call_to_block)
             .collect();
 
         if !matches!(stop_reason, StopReason::MaxTokens)
-            && full_text.is_empty()
-            && full_reasoning.is_empty()
+            && scan.full_text.is_empty()
+            && scan.full_reasoning.is_empty()
             && tool_use_blocks.is_empty()
         {
             return Err(LlmError::ApiError(
@@ -419,21 +433,22 @@ impl OpenAiFamilyProvider {
 
         Ok(LlmResponse {
             message: AssistantMessage {
-                text: if full_text.is_empty() {
+                text: if scan.full_text.is_empty() {
                     None
                 } else {
-                    Some(full_text)
+                    Some(scan.full_text)
                 },
-                reasoning_content: if full_reasoning.is_empty() {
+                reasoning_content: if scan.full_reasoning.is_empty() {
                     None
                 } else {
-                    Some(full_reasoning)
+                    Some(scan.full_reasoning)
                 },
                 tool_calls: tool_use_blocks,
                 usage,
                 stop_reason,
             },
-            kv_cache_chunk_hashes: final_kv_transfer_params
+            kv_cache_chunk_hashes: scan
+                .final_kv_transfer_params
                 .map(|p| p.chunk_hashes)
                 .unwrap_or_default(),
         })
@@ -796,6 +811,83 @@ impl LlmProvider for OpenAiFamilyProvider {
 
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.capabilities
+    }
+}
+
+/// Accumulation state of one SSE stream read, shared by the line scanner and
+/// the trailing-frame rescan.
+#[derive(Default)]
+struct StreamScanState {
+    full_text: String,
+    full_reasoning: String,
+    full_tool_calls: Vec<WireToolCall>,
+    final_usage: Option<WireUsage>,
+    final_finish_reason: Option<String>,
+    final_kv_transfer_params: Option<KvTransferParams>,
+    /// An `event: error` line whose payload raised no error of its own (absent
+    /// or unrecognized): no later frame may forgive it.
+    saw_error_event: bool,
+}
+
+impl StreamScanState {
+    /// Retryable when nothing was emitted, otherwise a parse error: a retry
+    /// could append a different completion to the emitted prefix. Tool-call
+    /// deltas count as emitted — `on_chunk` already surfaced them.
+    fn unresolved_stream_error(&self, policy: DeltaPolicy, message: &str) -> LlmError {
+        let nothing_emitted = self.full_text.is_empty()
+            && self.full_reasoning.is_empty()
+            && self.full_tool_calls.is_empty();
+        if policy.discards_deltas() || nothing_emitted {
+            LlmError::StreamError {
+                message: message.to_string(),
+            }
+        } else {
+            LlmError::ParseError(message.to_string())
+        }
+    }
+}
+
+/// Consume one SSE line into `scan`; returns `true` on the `[DONE]` terminator.
+fn consume_stream_line(
+    line: &str,
+    scan: &mut StreamScanState,
+    on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+) -> Result<bool, LlmError> {
+    let trimmed = line.trim();
+    if let Some(event) = trimmed.strip_prefix("event:").map(str::trim) {
+        if event.eq_ignore_ascii_case("error") {
+            scan.saw_error_event = true;
+        }
+        return Ok(false);
+    }
+
+    if let Some(parsed) = parse_openai_family_stream_line(line)? {
+        if let Some(ref content) = parsed.content {
+            scan.full_text.push_str(content);
+        }
+        if let Some(ref reasoning) = parsed.reasoning {
+            scan.full_reasoning.push_str(reasoning);
+        }
+        if let Some(ref usage) = parsed.usage {
+            scan.final_usage = Some(usage.clone());
+        }
+        if let Some(reason) = parsed
+            .finish_reason
+            .as_ref()
+            .filter(|reason| !reason.is_empty())
+        {
+            scan.final_finish_reason = Some(reason.clone());
+        }
+        if parsed.kv_transfer_params.is_some() {
+            scan.final_kv_transfer_params = parsed.kv_transfer_params.clone();
+        }
+        accumulate_tool_call_deltas(&mut scan.full_tool_calls, &parsed);
+
+        let stream_chunk = parsed_chunk_to_stream_chunk(&parsed);
+        on_chunk(stream_chunk);
+        Ok(false)
+    } else {
+        Ok(true)
     }
 }
 

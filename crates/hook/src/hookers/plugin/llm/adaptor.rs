@@ -444,6 +444,7 @@ impl PluginLlmHookerAdaptor {
                     })?
                     .to_string(),
                 input: tc.get("input").cloned().unwrap_or(Value::Null),
+                arguments_unparsed: false,
             });
         }
 
@@ -483,7 +484,7 @@ impl PluginLlmHookerAdaptor {
                 .get("cached_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
-            ..Usage::default()
+            explicitly_reported: true,
         })
     }
 

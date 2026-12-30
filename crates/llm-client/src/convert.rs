@@ -210,17 +210,29 @@ pub(crate) fn response_format_to_wire(format: &ResponseFormat) -> Option<WireRes
     }
 }
 
-#[inline]
-pub(crate) fn parse_tool_arguments(arguments: &str) -> serde_json::Value {
+/// Parse `arguments` in one pass: `(input, arguments_unparsed)`. `input` degrades
+/// to `null` exactly when `arguments_unparsed`; empty arguments stay a legal
+/// no-arg call.
+pub(crate) fn parse_tool_arguments_with_status(arguments: &str) -> (serde_json::Value, bool) {
     let trimmed = arguments.trim();
     if trimmed.is_empty() {
-        return serde_json::Value::Null;
+        return (serde_json::Value::Null, false);
     }
 
-    parse_tool_arguments_once(trimmed).unwrap_or(serde_json::Value::Null)
+    parse_tool_arguments_once(trimmed).unwrap_or((serde_json::Value::Null, true))
 }
 
-fn parse_tool_arguments_once(arguments: &str) -> Option<serde_json::Value> {
+pub(crate) fn wire_tool_call_to_block(tc: &WireToolCall) -> ToolUseBlock {
+    let (input, arguments_unparsed) = parse_tool_arguments_with_status(&tc.function.arguments);
+    ToolUseBlock {
+        call_id: tc.id.clone(),
+        tool_name: tc.function.name.clone(),
+        input,
+        arguments_unparsed,
+    }
+}
+
+fn parse_tool_arguments_once(arguments: &str) -> Option<(serde_json::Value, bool)> {
     if let Ok(value) = serde_json::from_str(arguments) {
         return Some(normalize_tool_arguments(value));
     }
@@ -231,10 +243,10 @@ fn parse_tool_arguments_once(arguments: &str) -> Option<serde_json::Value> {
         .map(normalize_tool_arguments)
 }
 
-fn normalize_tool_arguments(value: serde_json::Value) -> serde_json::Value {
+fn normalize_tool_arguments(value: serde_json::Value) -> (serde_json::Value, bool) {
     match value {
-        serde_json::Value::String(inner) => parse_tool_arguments(&inner),
-        other => other,
+        serde_json::Value::String(inner) => parse_tool_arguments_with_status(&inner),
+        other => (other, false),
     }
 }
 
@@ -306,6 +318,18 @@ pub(crate) fn wire_response_to_llm_response(wire: &WireResponse) -> LlmResponse 
     }
 }
 
+/// Map a wire `finish_reason` onto its termination semantics; `None` = absent
+/// or unrecognized.
+pub(crate) fn map_finish_reason(reason: Option<&str>) -> Option<StopReason> {
+    match reason {
+        Some("stop") | Some("end_turn") => Some(StopReason::EndTurn),
+        Some("length") | Some("max_tokens") => Some(StopReason::MaxTokens),
+        Some("tool_calls") | Some("tool_use") => Some(StopReason::ToolUse),
+        Some("content_filter") => Some(StopReason::ContentFilter),
+        _ => None,
+    }
+}
+
 pub(crate) fn wire_choice_to_assistant_message(choice: &WireChoice) -> AssistantMessage {
     let text = choice.message.content.clone();
     let reasoning_content = choice.message.reasoning_content.clone();
@@ -314,24 +338,11 @@ pub(crate) fn wire_choice_to_assistant_message(choice: &WireChoice) -> Assistant
         .tool_calls
         .as_ref()
         .or(choice.message.tool_calls.as_ref())
-        .map(|tcs| {
-            tcs.iter()
-                .map(|tc| ToolUseBlock {
-                    call_id: tc.id.clone(),
-                    tool_name: tc.function.name.clone(),
-                    input: parse_tool_arguments(&tc.function.arguments),
-                })
-                .collect()
-        })
+        .map(|tcs| tcs.iter().map(wire_tool_call_to_block).collect())
         .unwrap_or_default();
 
-    let stop_reason = match choice.finish_reason.as_deref() {
-        Some("stop") | Some("end_turn") => StopReason::EndTurn,
-        Some("length") | Some("max_tokens") => StopReason::MaxTokens,
-        Some("tool_calls") | Some("tool_use") => StopReason::ToolUse,
-        Some("content_filter") => StopReason::ContentFilter,
-        _ => StopReason::EndTurn,
-    };
+    let stop_reason =
+        map_finish_reason(choice.finish_reason.as_deref()).unwrap_or(StopReason::EndTurn);
 
     AssistantMessage {
         text,
@@ -396,6 +407,8 @@ pub(crate) fn parsed_chunk_to_stream_chunk(chunk: &ParsedChunk) -> StreamChunk {
                     .as_ref()
                     .and_then(|a| serde_json::from_str(a).ok())
                     .unwrap_or(serde_json::Value::Null),
+                // Deltas are partial by nature: unparseable-so-far is normal.
+                arguments_unparsed: false,
             })
         })
     });

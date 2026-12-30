@@ -908,13 +908,21 @@ fn budget_exhausted_done_surfaces_a_truncation_notice() {
             },
         );
 
-        let last = state.chat_state.messages.last().expect("stream message");
-        assert_eq!(
-            last.role == MessageRole::Error,
-            expect_notice,
-            "turn_outcome={turn_outcome:?}"
-        );
-        assert!(!expect_notice || last.content.contains("max_tokens"));
+        if expect_notice {
+            let last = state.chat_state.messages.last().expect("cutoff notice");
+            assert_eq!(
+                last.role,
+                MessageRole::Error,
+                "turn_outcome={turn_outcome:?}"
+            );
+            assert!(last.content.contains("max_tokens"));
+        } else {
+            assert!(
+                state.chat_state.messages.is_empty(),
+                "turn end must remove the empty streaming placeholder: {:?}",
+                state.chat_state.messages
+            );
+        }
     }
 }
 

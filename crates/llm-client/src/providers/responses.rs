@@ -499,6 +499,7 @@ impl ResponsesProvider {
                         tool_name: tool_name.to_owned(),
                         input: serde_json::from_str(field(item, "arguments")?)
                             .map_err(|_| malformed())?,
+                        arguments_unparsed: false,
                     });
                 }
                 Some("reasoning") => {

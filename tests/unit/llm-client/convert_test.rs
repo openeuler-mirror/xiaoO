@@ -191,22 +191,31 @@ fn tool_to_wire_preserves_existing_object_schema() {
 }
 
 #[test]
-fn parse_tool_arguments_repairs_missing_trailing_brace() {
-    let parsed = parse_tool_arguments(
-        r#"{"description":"count workspace","task_goal":"Count files","task_context":"Use find","output_schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#,
-    );
-
-    assert_eq!(parsed["description"], "count workspace");
-    assert_eq!(parsed["output_schema"]["type"], "object");
-    assert_eq!(parsed["output_schema"]["required"][0], "count");
+fn tool_arguments_status_flags_only_unrepairable_arguments() {
+    for (arguments, unparsed) in [
+        ("", false),
+        ("   ", false),
+        (r#"{"command":"date"}"#, false),
+        // Repairable: clean cut before the closing brace.
+        (r#"{"command":"date""#, false),
+        // Cut mid-string: the repairer refuses to close a dangling string.
+        (r#"{"command":"dat"#, true),
+        (r#"{"command":"date}}}"#, true),
+    ] {
+        assert_eq!(
+            parse_tool_arguments_with_status(arguments).1,
+            unparsed,
+            "arguments: {arguments:?}"
+        );
+    }
 }
 
 #[test]
 fn chat_message_to_wire_null_arguments_becomes_empty_object() {
-    // When the LLM returns a tool call with invalid/empty JSON arguments,
-    // parse_tool_arguments returns Value::Null. When this is sent back to
-    // the LLM API in the conversation history, "null" is rejected by
-    // Dashscope ("function.arguments must be in JSON format").
+    // When the LLM returns a tool call with invalid/empty JSON arguments, the
+    // parsed input is Value::Null. When this is sent back to the LLM API in
+    // the conversation history, "null" is rejected by Dashscope
+    // ("function.arguments must be in JSON format").
     // Fix: serialize Null as "{}" (empty JSON object).
     let msg = ChatMessage::new(
         MessageRole::Assistant,
@@ -262,7 +271,7 @@ fn null_arguments_survive_full_round_trip_as_empty_object() {
     // `repair_unclosed_json` into a valid object, so it would NOT reach
     // Null and must not be used to assert the Null path.
     let broken_arguments = "";
-    let parsed = parse_tool_arguments(broken_arguments);
+    let parsed = parse_tool_arguments_with_status(broken_arguments).0;
     assert!(parsed.is_null(), "blank arguments should parse to Null");
 
     let msg = ChatMessage::new(
@@ -303,9 +312,10 @@ fn wire_choice_repairs_tool_arguments() {
 
     let message = wire_choice_to_assistant_message(&choice);
     assert_eq!(message.tool_calls.len(), 1);
-    assert_eq!(message.tool_calls[0].tool_name, "spawn_subagent");
-    assert_eq!(
-        message.tool_calls[0].input["description"],
-        "count workspace"
-    );
+    let call = &message.tool_calls[0];
+    assert_eq!(call.tool_name, "spawn_subagent");
+    assert!(!call.arguments_unparsed, "repaired arguments stay valid");
+    assert_eq!(call.input["description"], "count workspace");
+    assert_eq!(call.input["output_schema"]["type"], "object");
+    assert_eq!(call.input["output_schema"]["required"][0], "count");
 }

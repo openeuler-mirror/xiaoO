@@ -1,5 +1,6 @@
 use super::*;
 use agent_llm::{ChatMessageExt, LlmRequestExt};
+use serde_json::json;
 
 fn make_provider() -> OpenAiFamilyProvider {
     OpenAiFamilyProvider::new(
@@ -667,27 +668,13 @@ async fn non_streaming_usage_is_explicit_only_for_valid_counts() {
 
 #[tokio::test]
 async fn stream_tool_delta_prevents_probing_another_endpoint() {
-    let mut server = mockito::Server::new_async().await;
     let body = concat!(
         "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test\",",
         "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",",
         "\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n",
         "data: {\"error\":{\"message\":\"gateway failed after tool delta\",\"code\":502}}\n\n",
     );
-    let mock = server
-        .mock("POST", mockito::Matcher::Any)
-        .with_header("content-type", "text/event-stream")
-        .with_body(body)
-        .expect(1)
-        .create_async()
-        .await;
-    let provider = OpenAiFamilyProvider::new(
-        "test-key".into(),
-        server.url(),
-        "test".into(),
-        OpenAiFamilyAuthStyle::Bearer,
-        Default::default(),
-    );
+    let (_server, mock, provider) = sse_server(body.to_string()).await;
     let calls = std::sync::Mutex::new(Vec::new());
     let error = provider
         .complete_stream(
@@ -704,5 +691,92 @@ async fn stream_tool_delta_prevents_probing_another_endpoint() {
         .to_string()
         .contains("gateway failed after tool delta"));
     assert_eq!(*calls.lock().unwrap(), ["call-1"]);
+    mock.assert_async().await;
+}
+
+/// Spin up a mockito SSE server serving `body` plus a provider pointed at it;
+/// the mock is returned for `assert_async`.
+async fn sse_server(body: String) -> (mockito::ServerGuard, mockito::Mock, OpenAiFamilyProvider) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body(body)
+        .expect(1)
+        .create_async()
+        .await;
+    let provider = OpenAiFamilyProvider::new(
+        "test-key".into(),
+        server.url(),
+        "test".into(),
+        OpenAiFamilyAuthStyle::Bearer,
+        Default::default(),
+    );
+    (server, mock, provider)
+}
+
+async fn request_stream(provider: &OpenAiFamilyProvider) -> Result<LlmResponse, LlmError> {
+    provider
+        .complete_stream(
+            &LlmRequest::new(vec![agent_types::ChatMessage::user("hi")]),
+            &|_| {},
+        )
+        .await
+}
+
+/// A tail anomaly must fail the stream instead of ending it as if it had
+/// completed normally.
+#[tokio::test]
+async fn stream_tail_anomalies_fail_the_stream() {
+    let chunk = json!({
+        "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "test",
+        "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+    });
+    for (tail, expected) in [
+        // `event: error` without a `data:` payload, with and without `[DONE]`.
+        (
+            "event: error\ndata: [DONE]\n\n",
+            "`event: error` without a data payload",
+        ),
+        ("event: error\n\n", "`event: error` without a data payload"),
+        // A frame cut mid-line on a response that never delivered a
+        // `finish_reason`: the trailing rescan must not swallow it.
+        (
+            "data: {\"usage\": {\"prompt_tok",
+            "Failed to parse stream chunk",
+        ),
+    ] {
+        let (_server, mock, provider) = sse_server(format!("data: {chunk}\n\n{tail}")).await;
+        let error = request_stream(&provider).await.unwrap_err();
+
+        assert!(
+            matches!(error, LlmError::ParseError(_)),
+            "content was emitted, so the failure must be non-retryable: {error:?}"
+        );
+        assert!(error.to_string().contains(expected), "{error:?}");
+        mock.assert_async().await;
+    }
+}
+
+// A terminal frame without the final newline used to be dropped silently,
+// losing its `finish_reason`; the rescan after `decoder.finish` must recover it.
+#[tokio::test]
+async fn stream_recovers_terminal_frame_missing_trailing_newline() {
+    let head = json!({
+        "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "test",
+        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]
+    });
+    let tail = json!({
+        "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "test",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    });
+    let (_server, mock, provider) = sse_server(format!("data: {head}\n\ndata: {tail}")).await;
+    let response = request_stream(&provider).await.unwrap();
+
+    assert_eq!(response.message.text.as_deref(), Some("ok"));
+    assert!(matches!(response.message.stop_reason, StopReason::EndTurn));
+    assert_eq!(response.message.usage.total_tokens, 7);
+    assert!(response.message.usage.explicitly_reported);
     mock.assert_async().await;
 }
