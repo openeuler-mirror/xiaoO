@@ -15,7 +15,7 @@ pub use kvcache::{spawn_evict, spawn_prefetch, KvCacheMap};
 pub use loop_state::{
     CutoffMarker, LoopState, LoopStateSnapshot, OutputBudgetTruncation, TokenCalibration,
 };
-pub use runtime::{AgentRuntime, AgentRuntimeBuilder, RuntimePatch};
+pub use runtime::{AgentRuntime, AgentRuntimeBuilder, RuntimePatch, DEFAULT_MAX_TURNS};
 pub use runtime_support::{
     BasicAgentContext, BasicRuntimeView, EmptySkillRegistry, NoopInteractionHandle,
     NoopRuntimeView, NoopToolEventSink, OwnedConversationView,

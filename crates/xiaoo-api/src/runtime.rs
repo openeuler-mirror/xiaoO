@@ -26,6 +26,9 @@ use xiaoo_core::{AgentLoopInput, AgentRuntime, LoopRunResult, LoopState};
 
 pub use xiaoo_core::checkpoint;
 
+/// Engine default turn limit, so surfaces that report it need not hard-code a number.
+pub use xiaoo_core::DEFAULT_MAX_TURNS;
+
 // ---- Signature-reachable re-exports (vocabulary appearing in builder/run signatures) ----
 #[doc(inline)]
 pub use agent_contracts::{PromptBuilder, ToolSpecView};

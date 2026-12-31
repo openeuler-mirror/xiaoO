@@ -66,6 +66,14 @@ fn run(
     output
 }
 
+fn json_events(output: &Output) -> Vec<Value> {
+    String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[test]
 fn truncated_json_preserves_partial_response_and_fails() {
     let output = run(
@@ -76,11 +84,7 @@ fn truncated_json_preserves_partial_response_and_fails() {
         &["--format", "json"],
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let events: Vec<Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = json_events(&output);
     assert_eq!(
         events[0]["data"]["token_limits"]["max_output_tokens"],
         24_576
@@ -114,4 +118,41 @@ fn missing_catalog_limit_uses_window_fallback_and_completes() {
     let output = run(8192, None, 819, "stop", &[]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "reply");
+}
+
+#[test]
+fn max_turns_json_reports_the_termination_reason_and_fails() {
+    let output = run(
+        128_000,
+        Some(24_576),
+        24_576,
+        "stop",
+        &["--format", "json", "--max-turns", "1"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response = json_events(&output).pop().unwrap();
+    assert_eq!(response["type"], "response", "{response}");
+    assert_eq!(response["data"]["outcome"], "max_turns_reached");
+    assert_eq!(response["data"]["stop_reason"], "max_turns");
+    assert_eq!(response["data"]["raw_reply"], "reply");
+}
+
+#[test]
+fn max_turns_text_keeps_the_diagnostic_off_stdout() {
+    let output = run(128_000, Some(24_576), 24_576, "stop", &["--max-turns", "1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "reply");
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("max_turns_reached"));
+}
+
+#[test]
+fn completed_json_reports_the_complete_outcome() {
+    let output = run(8192, None, 819, "stop", &["--format", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let response = json_events(&output).pop().unwrap();
+    assert_eq!(response["type"], "response", "{response}");
+    assert_eq!(response["data"]["outcome"], "complete");
+    assert!(response["data"]["stop_reason"].is_null(), "{response}");
 }

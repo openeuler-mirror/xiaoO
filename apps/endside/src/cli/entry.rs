@@ -34,10 +34,9 @@ use xiaoo_api::chat::AgentId;
 use xiaoo_api::chat::FeatureFlags;
 use xiaoo_api::chat::ReasoningEffort;
 use xiaoo_api::chat::{HookerDefaultMode, HookerRegistryConfig};
+use xiaoo_api::runtime::DEFAULT_MAX_TURNS;
 
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompts/cli_default_system_prompt.txt");
-/// Default max turns for one `xiaoo --cli run` invocation.
-const DEFAULT_MAX_TURNS: u32 = 10;
 #[derive(Parser)]
 #[command(name = "xiaoo --cli", about = "XiaoO AgentLoop CLI")]
 struct Args {
@@ -100,9 +99,18 @@ enum Command {
         )]
         system: String,
 
-        /// Max turns per agent loop invocation
-        #[arg(long, default_value_t = DEFAULT_MAX_TURNS)]
-        max_turns: u32,
+        /// Max turns per agent loop invocation (0 = unlimited; unset = engine default; ignored with --attach)
+        #[arg(
+            long,
+            long_help = format!(
+                "Max turns per agent loop invocation.\n\n\
+                 0 = unlimited. Unset uses the engine default ({}). Accepted but ignored \
+                 with --attach: the daemon's session and agent-role configuration decides \
+                 the turn limit.",
+                DEFAULT_MAX_TURNS
+            )
+        )]
+        max_turns: Option<u32>,
 
         /// Context window in tokens (overrides [llm].context_window)
         #[arg(long, alias = "context-limit-tokens", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "attach")]
@@ -465,7 +473,7 @@ async fn run_once(
     } = target;
     if debug {
         eprintln!(
-            "[config] provider={}, model={}, max_turns={}, format={:?}",
+            "[config] provider={}, model={}, max_turns={:?}, format={:?}",
             config.provider, config.model, config.max_turns, format
         );
         if let Some(title) = &title {
@@ -538,7 +546,7 @@ async fn run_once(
             },
             token_budget: budget.token_budget,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            max_turns: Some(config.max_turns),
+            max_turns: config.max_turns,
             subagent_roles: config
                 .subagent
                 .iter()
@@ -729,25 +737,17 @@ async fn run_once(
 
     let is_json = format == OutputFormat::Json;
     let result = turn_result.unwrap_or_else(|abort| exit_abort(abort, is_json));
-    let stop_reason = (result.outcome == TurnOutcome::BudgetExhausted).then_some("max_tokens");
     if is_json {
-        let mut response = json_response(&result, &session_id, &config.model, duration_ms);
-        if let Some(reason) = stop_reason {
-            response["data"]["outcome"] = result.outcome.as_tag().into();
-            response["data"]["stop_reason"] = reason.into();
-        }
-        println!("{response}");
+        println!(
+            "{}",
+            json_response(&result, &session_id, &config.model, duration_ms)
+        );
     } else if !result.raw_reply.is_empty() {
         println!("{}", result.raw_reply);
     }
     let _ = std::io::stdout().flush();
-    if let Some(reason) = stop_reason {
-        if !is_json {
-            eprintln!(
-                "[error] {}: reply truncated ({reason})",
-                result.outcome.as_tag()
-            );
-        }
+    if stop_reason(&result.outcome).is_some() {
+        report_termination(&result.outcome, is_json, RunMode::Local);
         exit_failed_run();
     }
 }
@@ -798,30 +798,78 @@ fn json_response(
         last.cached_tokens as u64,
         last.cache_write_tokens as u64,
     );
+    let mut data = serde_json::json!({
+        "raw_reply": result.raw_reply,
+        "session_id": session_id,
+        "outcome": result.outcome.as_tag(),
+        "usage": {
+            "input_tokens": usage.prompt_tokens,
+            "output_tokens": usage.visible_completion_tokens(),
+            "reasoning_tokens": usage.reasoning_tokens,
+            "total_tokens": usage.total_tokens,
+            "cache_read_tokens": usage.cached_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
+            "model": model,
+            "duration_ms": duration_ms,
+            "token_scope": "agent_task",
+            "total": total,
+            "last": last,
+            "last_stale": result.last_token_usage_stale,
+        }
+    });
+    if let Some(reason) = stop_reason(&result.outcome) {
+        data["stop_reason"] = reason.into();
+    }
     serde_json::json!({
         "type": "response",
-        "data": {
-            "raw_reply": result.raw_reply,
-            "session_id": session_id,
-            "usage": {
-                "input_tokens": usage.prompt_tokens,
-                "output_tokens": usage.visible_completion_tokens(),
-                "reasoning_tokens": usage.reasoning_tokens,
-                "total_tokens": usage.total_tokens,
-                "cache_read_tokens": usage.cached_tokens,
-                "cache_write_tokens": usage.cache_write_tokens,
-                "model": model,
-                "duration_ms": duration_ms,
-                "token_scope": "agent_task",
-                "total": total,
-                "last": last,
-                "last_stale": result.last_token_usage_stale,
-            }
-        }
+        "data": data,
     })
 }
 
-fn exit_failed_run() -> ! {
+/// `data.stop_reason` of a soft termination; `None` for `complete`.
+fn stop_reason(outcome: &TurnOutcome) -> Option<&'static str> {
+    match outcome {
+        TurnOutcome::Complete => None,
+        TurnOutcome::MaxTurnsReached => Some("max_turns"),
+        TurnOutcome::BudgetExhausted => Some("max_tokens"),
+        TurnOutcome::Cancelled => Some("cancelled"),
+    }
+}
+
+/// Whose turn limit a `max_turns` diagnostic may point at.
+pub(super) enum RunMode {
+    /// Local run: `--max-turns` bounds this process's loop.
+    Local,
+    /// Attached run: the daemon's session and agent-role configuration decides.
+    Attach,
+}
+
+/// Text-mode diagnostic for a soft termination; JSON mode carries the reason in
+/// the response instead.
+pub(super) fn report_termination(outcome: &TurnOutcome, is_json: bool, mode: RunMode) {
+    if is_json {
+        return;
+    }
+    let hint = match outcome {
+        TurnOutcome::Complete => return,
+        TurnOutcome::MaxTurnsReached => match mode {
+            RunMode::Local => {
+                "turn stopped at the maximum turn limit, so the task is incomplete \
+                 (raise --max-turns, or pass 0 for unlimited)"
+            }
+            RunMode::Attach => {
+                "turn stopped at the maximum turn limit, so the task is incomplete \
+                 (--max-turns does not apply to an attached run; raise the daemon's \
+                 session or [agent.<role>].max_turns configuration)"
+            }
+        },
+        TurnOutcome::BudgetExhausted => "reply truncated (max_tokens)",
+        TurnOutcome::Cancelled => "turn was cancelled before completion",
+    };
+    eprintln!("[error] {}: {hint}", outcome.as_tag());
+}
+
+pub(super) fn exit_failed_run() -> ! {
     reap_process_groups_within(PROCESS_GROUP_REAP_BUDGET);
     std::process::exit(1)
 }
