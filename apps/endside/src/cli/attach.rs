@@ -3,10 +3,13 @@ use std::path::Path;
 
 use futures_util::StreamExt;
 use serde_json::Value;
-use xiaoo_shared::gateway::{AppTurnRequest, GatewayEntryContext, SessionOpenRequest};
+use xiaoo_shared::gateway::{AppTurnRequest, GatewayEntryContext, SessionOpenRequest, TurnOutcome};
 
 use super::deadline::{RunAbort, CANCEL_RPC_TIMEOUT, DETACH_RPC_TIMEOUT, SESSION_CLOSE_TIMEOUT};
-use super::entry::{exit_abort, exit_run_error, OutputFormat, RunOnceTarget};
+use super::entry::{
+    exit_abort, exit_failed_run, exit_run_error, report_termination, OutputFormat, RunMode,
+    RunOnceTarget,
+};
 
 const DAEMON_TOKEN: &str = "XIAOO_DAEMON_TOKEN";
 
@@ -186,7 +189,7 @@ pub(super) async fn run_with_attach(
                                 }
                             }
                             // Completion does not depend on the SSE connection closing.
-                            return Ok(());
+                            return Ok(done_outcome(&event));
                         }
                         "error" => {
                             let message = event
@@ -209,7 +212,17 @@ pub(super) async fn run_with_attach(
         })
         .await;
     match result {
-        Ok(Ok(())) => attached_session.detach().await,
+        Ok(Ok(outcome)) => {
+            attached_session.detach().await;
+            match outcome {
+                DoneOutcome::Unreported => {}
+                DoneOutcome::Unknown => report_unknown_outcome(is_json),
+                DoneOutcome::Soft(outcome) => {
+                    report_termination(&outcome, is_json, RunMode::Attach);
+                    exit_failed_run();
+                }
+            }
+        }
         Ok(Err(error)) => attached_session.fail(RunAbort::Error(error)).await,
         Err(abort) => attached_session.fail(abort).await,
     }
@@ -306,6 +319,41 @@ fn parse_sse_event(frame: &str) -> Option<Value> {
     }
     let data = data_lines.join("\n");
     serde_json::from_str(&data).ok()
+}
+
+/// Root-turn outcome as reported by the daemon's `done` event.
+enum DoneOutcome {
+    /// No `turn_outcome` tag (older daemon), or `complete`.
+    Unreported,
+    /// A soft termination this build understands.
+    Soft(TurnOutcome),
+    /// A `turn_outcome` tag this build cannot interpret.
+    Unknown,
+}
+
+/// Read the daemon's root-turn `turn_outcome`; the legacy per-lane
+/// `stop_reason` is never used to infer it.
+fn done_outcome(event: &Value) -> DoneOutcome {
+    let Some(tag) = event.get("turn_outcome") else {
+        return DoneOutcome::Unreported;
+    };
+    match tag.as_str().and_then(TurnOutcome::from_tag) {
+        Some(TurnOutcome::Complete) => DoneOutcome::Unreported,
+        Some(outcome) => DoneOutcome::Soft(outcome),
+        None => DoneOutcome::Unknown,
+    }
+}
+
+/// Warn that the root-turn outcome could not be interpreted, so an unrecognized
+/// soft termination is not mistaken for a verified `complete`.
+fn report_unknown_outcome(is_json: bool) {
+    const MESSAGE: &str =
+        "daemon reported an unknown turn_outcome tag; treating it as unreported and exiting 0";
+    if is_json {
+        tracing::warn!("{}", MESSAGE);
+    } else {
+        eprintln!("[warn] {MESSAGE}");
+    }
 }
 
 #[cfg(test)]

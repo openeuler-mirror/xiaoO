@@ -278,4 +278,7 @@ impl AgentRuntimeBuilder {
     }
 }
 
-const DEFAULT_MAX_TURNS: u32 = 128;
+/// Turn limit applied when the caller sets none ([`AgentRuntimeBuilder::max_turns`]
+/// unset). Surfaces that show the limit to users must reference this constant
+/// instead of hard-coding a number.
+pub const DEFAULT_MAX_TURNS: u32 = 128;

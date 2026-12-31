@@ -120,7 +120,7 @@ pub struct CliConfig {
     pub request_headers: xiaoo_api::llm::RequestHeadersConfig,
     pub trace: Value,
     pub system_prompt: String,
-    pub max_turns: u32,
+    pub max_turns: Option<u32>,
     pub context_limit_tokens: Option<u32>,
     pub file_context_window: Option<u32>,
     /// Strict per-completion ceiling from --max-tokens.

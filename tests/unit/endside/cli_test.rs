@@ -17,7 +17,7 @@ pub(super) fn test_config() -> CliConfig {
         api_base: None,
         trace: Value::Object(serde_json::Map::new()),
         system_prompt: "test".to_string(),
-        max_turns: 1,
+        max_turns: Some(1),
         context_limit_tokens: None,
         file_context_window: None,
         max_output_tokens: None,

@@ -119,6 +119,34 @@ fn task_timeout_defaults_to_twelve_hours_and_accepts_override() {
 }
 
 #[test]
+fn max_turns_is_optional_and_accepts_unlimited() {
+    for (extra, expected) in [
+        (vec![], None),
+        (vec!["--max-turns", "0"], Some(0)),
+        (vec!["--max-turns", "5"], Some(5)),
+    ] {
+        let mut arguments = vec!["xiaoo", "run", "--prompt", "hello"];
+        arguments.extend(extra);
+        let args = Args::try_parse_from(arguments).unwrap();
+        assert!(
+            matches!(args.command, Some(Command::Run { max_turns, .. }) if max_turns == expected)
+        );
+    }
+}
+
+#[test]
+fn stop_reason_maps_every_soft_termination_and_skips_complete() {
+    for (outcome, expected) in [
+        (TurnOutcome::Complete, None),
+        (TurnOutcome::MaxTurnsReached, Some("max_turns")),
+        (TurnOutcome::BudgetExhausted, Some("max_tokens")),
+        (TurnOutcome::Cancelled, Some("cancelled")),
+    ] {
+        assert_eq!(stop_reason(&outcome), expected, "{outcome:?}");
+    }
+}
+
+#[test]
 fn run_parses_positive_token_limits() {
     let defaults = Args::try_parse_from(["xiaoo", "run", "--prompt", "hello"]).unwrap();
     assert!(matches!(

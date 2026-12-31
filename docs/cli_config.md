@@ -180,7 +180,7 @@ limits without an additional flag.
 | `--api-key` | Override API key in configuration file / env | - |
 | `--api-base` | Override API base URL in configuration file | - |
 | `--system` | Override default system prompt | built-in `cli_default_system_prompt.txt` |
-| `--max-turns` | Maximum number of turns | 10 |
+| `--max-turns` | Maximum number of turns for a local run; `0` = unlimited. Accepted but ignored with `--attach` (the daemon decides) | Engine default: `DEFAULT_MAX_TURNS` in `crates/core/src/runtime.rs` (128 at the time of writing; `run --help` prints the live value) |
 | `--context-window` | Effective context window for a local run | Dynamically resolved model window, with a static provider fallback |
 | `--max-tokens` | Output ceiling per model completion for a local run | `[llm].max_tokens`, then a usable model catalog limit, then [one tenth of the window](config_file_guide.md#configuration-priority) subject to input and system reserves |
 | `--timeout` | Overall task deadline in seconds, covering startup, tool execution and all turns; never resets | `43200` (12 hours) |
@@ -231,6 +231,8 @@ Both flags take positive integers. Startup rejects a limit above a known model
 maximum, an output reservation that leaves no input budget, and an output
 ceiling the adapter cannot honor. Ollama's adapter does not support an explicit
 output ceiling. Daemon-attached runs use daemon settings and reject both flags.
+`--max-turns` is still accepted with `--attach`, but it has no effect there: the
+daemon's session and agent-role configuration decides the turn limit.
 When model metadata is unavailable, the static provider window supplies the
 default. The provider still enforces its own hard limits.
 
@@ -323,6 +325,8 @@ Notes:
 - **Remote connection**: `xiaoo --cli run --attach <url>` talks to a running
   daemon instead of running locally (flag parsing in
   `apps/endside/src/cli/entry.rs`; implementation in `apps/endside/src/cli/attach.rs`).
+  Local-only limits such as `--max-turns` are accepted but ignored there; the
+  daemon decides them. See [Termination reasons and exit codes](#termination-reasons-and-exit-codes).
 - **Session persistence**: `-s/--session <id>` resumes/continues a session
   (`entry.rs`), and
   `xiaoo --cli export <session_id>` is intended to export a transcript from a
@@ -571,22 +575,50 @@ started is not covered by that sweep.
 Tool commands run in their own process groups, so a terminal Ctrl+C does not
 reach them directly — the explicit reap above is what stops them.
 
-## Truncated replies
+## Termination reasons and exit codes
 
-When the model reaches its output limit, local `run` exits with status 1.
-Text mode writes any partial reply to stdout and a `budget_exhausted`
-diagnostic to stderr. In JSON mode the final `response` keeps the partial
-`data.raw_reply` and usage, and adds `data.outcome = "budget_exhausted"`
-and `data.stop_reason = "max_tokens"`. Use the final response to distinguish
-a truncated root reply from a subagent's `loop_end` event.
+A local `run` reports how its root turn ended in the final `response` event and
+in the process exit status:
+
+| `data.outcome` | `data.stop_reason` | Exit status | Meaning |
+|---|---|---|---|
+| `complete` | — | 0 | The turn finished normally |
+| `max_turns_reached` | `max_turns` | 1 | The loop stopped at the turn limit, so the task is incomplete |
+| `budget_exhausted` | `max_tokens` | 1 | The reply was cut off by the output token limit |
+| `cancelled` | `cancelled` | 1 | The turn was cancelled before completion |
+
+`data.outcome` is always present and uses the same tags as the daemon's
+`turn_outcome` and the `*.Session.lifecycle.state` hook `outcome`.
+`data.stop_reason` appears only for the three soft terminations. Text mode keeps
+any partial reply on stdout and writes one `[error] <outcome>: …` diagnostic to
+stderr. Use the final `response` for the root turn's reason: a `loop_end` event
+carries a per-lane `stop_reason` that any subagent can overwrite, so it must not
+be used to infer the root outcome.
+
+`--max-turns` bounds the loop for a local run; `0` means unlimited and an unset
+value uses the engine default, which is the `DEFAULT_MAX_TURNS` constant in
+`crates/core/src/runtime.rs` — `run --help` prints its current value, so this
+page never has to be the source of truth for the number. Reaching the limit
+reports `max_turns_reached` even when the last allowed turn produced a text
+answer, because tools are withheld on that final turn.
+
+`--attach` forwards the daemon's SSE events unchanged, so JSON consumers read
+`turn_outcome` from the `done` event. It exits with status 1 for the three soft
+terminations and 0 when the daemon reports `complete`; a daemon that omits
+`turn_outcome` or reports an unknown tag is treated as unreported and exits 0.
+An omitted tag (older daemon) stays silent, while a tag this build cannot
+interpret also warns — `[warn] daemon reported an unknown turn_outcome tag …` on
+stderr in text mode, a `tracing` warning in JSON mode — so an unrecognized soft
+termination is not mistaken for a verified `complete`.
 
 ## JSON response usage
 
 Local `run --format json` includes a `data.usage` object in its final `response`
-event, alongside the existing `raw_reply` and `session_id` fields:
+event, alongside the existing `raw_reply`, `session_id`, `outcome`, and
+`stop_reason` fields:
 
 ```json
-{"type":"response","data":{"raw_reply":"done","session_id":"session-1","usage":{"input_tokens":100,"output_tokens":20,"reasoning_tokens":5,"total_tokens":125,"cache_read_tokens":60,"cache_write_tokens":10,"model":"test-model","duration_ms":1234,"token_scope":"agent_task","total":{"input_tokens":100,"output_tokens":20,"reasoning_tokens":5,"total_tokens":125,"cache_read_tokens":60,"cache_write_tokens":10},"last":{"input_tokens":10,"output_tokens":2,"reasoning_tokens":0,"total_tokens":12,"cache_read_tokens":6,"cache_write_tokens":1}}}}
+{"type":"response","data":{"raw_reply":"done","session_id":"session-1","usage":{"input_tokens":100,"output_tokens":20,"reasoning_tokens":5,"total_tokens":125,"cache_read_tokens":60,"cache_write_tokens":10,"model":"test-model","duration_ms":1234,"token_scope":"agent_task","total":{"input_tokens":100,"output_tokens":20,"reasoning_tokens":5,"total_tokens":125,"cache_read_tokens":60,"cache_write_tokens":10},"last":{"input_tokens":10,"output_tokens":2,"reasoning_tokens":0,"total_tokens":12,"cache_read_tokens":6,"cache_write_tokens":1}},"outcome":"complete"}}
 ```
 
 Token counts are provider-reported, not estimates. `token_scope` is `agent_task`:
@@ -617,7 +649,7 @@ to stderr. The final `response` event and its usage fields remain available.
 | `turn_started` | `turn`: agent-local loop turn number |
 | `tool_call` | `call_id`, `tool_name`, `args_preview`, `status` |
 | `tool_result` | `call_id`, `tool_name`, `args_preview`, `output_preview`, `is_error` |
-| `loop_end` | `turn_count`, `total_tokens`, `stop_reason` |
+| `loop_end` | `turn_count`, `total_tokens`, `stop_reason` (per lane; read the root turn's reason from the final `response`) |
 
 ```json
 {"type":"turn_started","data":{"session_id":"s1","agent_id":"defaultagent","turn":1}}

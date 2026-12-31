@@ -1,4 +1,7 @@
-use super::{attach_token, parse_sse_event, take_sse_frame, DAEMON_TOKEN};
+use super::{
+    attach_token, done_outcome, parse_sse_event, take_sse_frame, DoneOutcome, TurnOutcome,
+    DAEMON_TOKEN,
+};
 
 #[test]
 fn attach_uses_the_selected_store_only_when_the_token_is_unset() {
@@ -57,4 +60,34 @@ fn parse_sse_event_ignores_comments_and_blank_lines() {
 #[test]
 fn parse_sse_event_returns_none_for_malformed_json() {
     assert!(parse_sse_event("data: {not json").is_none());
+}
+
+#[test]
+fn done_outcome_reads_only_the_root_turn_outcome() {
+    let outcome = |frame: &str| done_outcome(&parse_sse_event(frame).unwrap());
+    assert!(matches!(
+        outcome(
+            "data: {\"type\":\"done\",\"turn_outcome\":\"max_turns_reached\",\"stop_reason\":\"complete\"}"
+        ),
+        DoneOutcome::Soft(TurnOutcome::MaxTurnsReached)
+    ));
+    assert!(matches!(
+        outcome("data: {\"type\":\"done\",\"turn_outcome\":\"budget_exhausted\"}"),
+        DoneOutcome::Soft(TurnOutcome::BudgetExhausted)
+    ));
+
+    // The per-lane `stop_reason` never decides the root outcome.
+    for frame in [
+        "data: {\"type\":\"done\",\"reply\":\"ok\"}",
+        "data: {\"type\":\"done\",\"turn_outcome\":\"complete\"}",
+        "data: {\"type\":\"done\",\"stop_reason\":\"max_turns\"}",
+    ] {
+        assert!(matches!(outcome(frame), DoneOutcome::Unreported), "{frame}");
+    }
+    for frame in [
+        "data: {\"type\":\"done\",\"turn_outcome\":\"\"}",
+        "data: {\"type\":\"done\",\"turn_outcome\":\"bogus\",\"stop_reason\":\"max_turns\"}",
+    ] {
+        assert!(matches!(outcome(frame), DoneOutcome::Unknown), "{frame}");
+    }
 }
